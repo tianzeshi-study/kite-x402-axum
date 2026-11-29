@@ -430,6 +430,16 @@ async fn main() {
             axum::routing::get(metrics_endpoint).with_state(metrics_state),
         );
 
+    let prometheus_router = Router::new()
+        .route(
+            "/metrics/prometheus",
+            axum::routing::get(metrics_prometheus_endpoint),
+        )
+        .with_state(PrometheusState {
+            service: Arc::clone(&service_metrics),
+            payments: Arc::clone(&metrics),
+        });
+
     let security_enabled = match env::var("SECURITY_HEADERS_ENABLED") {
         Ok(v) => v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"),
         Err(_) => true,
@@ -463,6 +473,7 @@ async fn main() {
         )
         .merge(metrics_router)
         .merge(diag_router)
+        .merge(prometheus_router)
         .nest("/v1", paid)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
@@ -614,6 +625,57 @@ impl ServiceMetrics {
             server_errors: AtomicU64::new(0),
             active_requests: AtomicI64::new(0),
         }
+    }
+
+    /// Renders the process counters in the Prometheus text exposition format.
+    pub fn to_prometheus(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let mut metric = |name: &str, kind: &str, help: &str, value: String| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} {kind}");
+            let _ = writeln!(out, "{name} {value}");
+        };
+        metric(
+            "kite_x402_service_uptime_seconds",
+            "gauge",
+            "Seconds since the service started.",
+            self.start_time.elapsed().as_secs().to_string(),
+        );
+        metric(
+            "kite_x402_service_requests_total",
+            "counter",
+            "Requests received.",
+            self.total_requests.load(Ordering::SeqCst).to_string(),
+        );
+        metric(
+            "kite_x402_service_active_requests",
+            "gauge",
+            "Requests currently in flight.",
+            self.active_requests
+                .load(Ordering::SeqCst)
+                .max(0)
+                .to_string(),
+        );
+        metric(
+            "kite_x402_service_paid_challenges_total",
+            "counter",
+            "402 Payment Required challenges issued.",
+            self.paid_challenges.load(Ordering::SeqCst).to_string(),
+        );
+        metric(
+            "kite_x402_service_successful_requests_total",
+            "counter",
+            "Requests answered with a status below 400.",
+            self.successful_requests.load(Ordering::SeqCst).to_string(),
+        );
+        metric(
+            "kite_x402_service_server_errors_total",
+            "counter",
+            "Requests answered with a status of 500 or above.",
+            self.server_errors.load(Ordering::SeqCst).to_string(),
+        );
+        out
     }
 
     /// Returns a JSON snapshot of the current counters.
@@ -807,6 +869,33 @@ async fn livez(State(metrics): State<Arc<ServiceMetrics>>) -> Json<serde_json::V
         "status": "ok",
         "uptime_seconds": metrics.start_time.elapsed().as_secs(),
     }))
+}
+
+/// State for `/metrics/prometheus`: process counters plus payment counters.
+#[derive(Clone)]
+struct PrometheusState {
+    service: Arc<ServiceMetrics>,
+    payments: Arc<PaymentMetrics>,
+}
+
+async fn metrics_prometheus_endpoint(State(state): State<PrometheusState>) -> Response {
+    tracing::debug!("Handling /metrics/prometheus request");
+    let body = format!(
+        "{}{}",
+        state.service.to_prometheus(),
+        state.payments.snapshot().to_prometheus()
+    );
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                kite_x402_axum::PROMETHEUS_CONTENT_TYPE,
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn metrics_endpoint(
