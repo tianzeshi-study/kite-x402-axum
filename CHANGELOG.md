@@ -53,6 +53,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `service` reconciliation script rejects boolean JSON-RPC response IDs, which
+  Python otherwise compares equal to numeric request ID `1` and could misreport an
+  untrusted RPC response as confirmed.
 - `service`: `SETTLEMENT_QUERY_PORT` equal to `PORT` is now refused at startup.
   The gate binds `0.0.0.0:PORT`, which already covers loopback, so the query
   listener could never take the same number: the process died on the second

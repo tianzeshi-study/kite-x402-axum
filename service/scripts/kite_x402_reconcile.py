@@ -53,7 +53,12 @@ def rpc_call(http, url, method, *params):
         message = reply.json()
     except (requests.RequestException, ValueError) as error:
         raise QueryError(f"{method} request failed ({type(error).__name__})") from None
-    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0" or message.get("id") != 1:
+    if (
+        not isinstance(message, dict)
+        or message.get("jsonrpc") != "2.0"
+        or isinstance(message.get("id"), bool)
+        or message.get("id") != 1
+    ):
         raise QueryError(f"{method} returned an invalid RPC response")
     if "error" in message:
         error = message["error"]
