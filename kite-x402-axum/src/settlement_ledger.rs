@@ -291,8 +291,28 @@ impl SettlementLedger {
         &self,
         limit: usize,
     ) -> Vec<(SettlementRecord, Option<SettlementReconciliation>)> {
+        self.recent_with_reconciliation_matching(limit, |_| true)
+    }
+
+    /// Returns up to `limit` matching records with their reconciliation details,
+    /// newest first. The predicate runs under the ledger lock and must not
+    /// access the ledger itself.
+    #[must_use]
+    pub fn recent_with_reconciliation_matching(
+        &self,
+        limit: usize,
+        matches: impl FnMut(&SettlementRecord) -> bool,
+    ) -> Vec<(SettlementRecord, Option<SettlementReconciliation>)> {
         let inner = self.inner.lock().expect("settlement ledger mutex poisoned");
-        inner.records.iter().rev().take(limit).cloned().collect()
+        let mut matches = matches;
+        inner
+            .records
+            .iter()
+            .rev()
+            .filter(|(record, _)| matches(record))
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     /// Number of entries currently stored in the ledger.

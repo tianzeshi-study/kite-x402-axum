@@ -9,6 +9,7 @@ use kite_x402_axum::{
     },
     settlement_store::{SettlementStorageError, SettlementStore},
 };
+use serde::Serialize;
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
     ConnectOptions, PgPool, Row,
@@ -40,7 +41,26 @@ pub(crate) struct Attempt {
 }
 
 const COLUMNS: &str = "id, network, asset, payer, pay_to, nonce, amount_atomic::text AS amount, \
-                      state, transaction_hash, EXTRACT(EPOCH FROM updated_at)::bigint AS timestamp, scan_from";
+                      state, transaction_hash, FLOOR(EXTRACT(EPOCH FROM updated_at))::bigint AS timestamp, scan_from";
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct StatusCounts {
+    pub(crate) executing: u64,
+    pub(crate) settling: u64,
+    pub(crate) reported_success: u64,
+    pub(crate) confirmed: u64,
+    pub(crate) upstream_failed: u64,
+    pub(crate) canceled: u64,
+    pub(crate) transfer_mismatch: u64,
+    pub(crate) unconfirmed: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct QuerySummary {
+    #[serde(flatten)]
+    pub(crate) totals: LedgerSummary,
+    pub(crate) status_counts: StatusCounts,
+}
 
 impl Attempt {
     fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
@@ -90,10 +110,41 @@ impl DurableStore {
         Ok(Self { pool, rpc })
     }
 
-    pub(crate) async fn recent(&self, limit: i64) -> Result<Vec<Attempt>, sqlx::Error> {
-        let sql = format!("SELECT {COLUMNS} FROM kite_x402_settlement_v1 WHERE state <> 'verifying' ORDER BY updated_at DESC, id DESC LIMIT $1");
-        let rows = sqlx::query(&sql).bind(limit).fetch_all(&self.pool).await?;
+    pub(crate) async fn recent(
+        &self,
+        limit: i64,
+        status: Option<&str>,
+        since: Option<i64>,
+        before: Option<i64>,
+    ) -> Result<Vec<Attempt>, sqlx::Error> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM kite_x402_settlement_v1 WHERE state <> 'verifying'
+             AND ($2::text IS NULL OR state = $2)
+             AND ($3::bigint IS NULL OR updated_at >= to_timestamp($3::bigint::double precision))
+             AND ($4::bigint IS NULL OR updated_at < to_timestamp($4::bigint::double precision))
+             ORDER BY updated_at DESC, id DESC LIMIT $1"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(limit)
+            .bind(status)
+            .bind(since)
+            .bind(before)
+            .fetch_all(&self.pool)
+            .await?;
         rows.iter().map(Attempt::from_row).collect()
+    }
+
+    pub(crate) async fn by_id(&self, id: i64) -> Result<Option<Attempt>, sqlx::Error> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM kite_x402_settlement_v1 WHERE id = $1 AND state <> 'verifying'"
+        );
+        sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(Attempt::from_row)
+            .transpose()
     }
 
     pub(crate) async fn by_transaction(
@@ -112,34 +163,53 @@ impl DurableStore {
             .transpose()
     }
 
-    pub(crate) async fn summary(&self) -> Result<LedgerSummary, sqlx::Error> {
+    pub(crate) async fn summary(&self) -> Result<QuerySummary, sqlx::Error> {
         // PostgreSQL NUMERIC has enough precision for each uint256 and SUM
         // yields unconstrained NUMERIC, so the sum may exceed uint256.
         let rows = sqlx::query(
             "SELECT network, asset, \
              (SUM(amount_atomic) FILTER (WHERE state IN ('reported_success', 'confirmed')))::text AS amount, \
-             COUNT(*) FILTER (WHERE state IN ('reported_success', 'confirmed')) AS successes, \
-             COUNT(*) FILTER (WHERE state IN ('settling', 'upstream_failed', 'canceled', 'transfer_mismatch')) AS failures \
-             FROM kite_x402_settlement_v1 WHERE state NOT IN ('verifying', 'executing') \
+             COUNT(*) FILTER (WHERE state = 'executing') AS executing, \
+             COUNT(*) FILTER (WHERE state = 'settling') AS settling, \
+             COUNT(*) FILTER (WHERE state = 'reported_success') AS reported_success, \
+             COUNT(*) FILTER (WHERE state = 'confirmed') AS confirmed, \
+             COUNT(*) FILTER (WHERE state = 'upstream_failed') AS upstream_failed, \
+             COUNT(*) FILTER (WHERE state = 'canceled') AS canceled, \
+             COUNT(*) FILTER (WHERE state = 'transfer_mismatch') AS transfer_mismatch \
+             FROM kite_x402_settlement_v1 WHERE state <> 'verifying' \
              GROUP BY network, asset ORDER BY network, asset",
         ).fetch_all(&self.pool).await?;
-        let mut summary = LedgerSummary {
-            volumes: Vec::with_capacity(rows.len()),
-            successful_count: 0,
-            failed_count: 0,
-        };
+        let mut volumes = Vec::with_capacity(rows.len());
+        let mut status_counts = StatusCounts::default();
         for row in rows {
-            summary.successful_count += row.try_get::<i64, _>("successes")?.unsigned_abs();
-            summary.failed_count += row.try_get::<i64, _>("failures")?.unsigned_abs();
+            status_counts.executing += row.try_get::<i64, _>("executing")?.unsigned_abs();
+            status_counts.settling += row.try_get::<i64, _>("settling")?.unsigned_abs();
+            status_counts.reported_success +=
+                row.try_get::<i64, _>("reported_success")?.unsigned_abs();
+            status_counts.confirmed += row.try_get::<i64, _>("confirmed")?.unsigned_abs();
+            status_counts.upstream_failed +=
+                row.try_get::<i64, _>("upstream_failed")?.unsigned_abs();
+            status_counts.canceled += row.try_get::<i64, _>("canceled")?.unsigned_abs();
+            status_counts.transfer_mismatch +=
+                row.try_get::<i64, _>("transfer_mismatch")?.unsigned_abs();
             if let Some(amount) = row.try_get::<Option<String>, _>("amount")? {
-                summary.volumes.push(SettlementVolume {
+                volumes.push(SettlementVolume {
                     network: row.try_get("network")?,
                     asset: row.try_get("asset")?,
                     amount_atomic: amount,
                 });
             }
         }
-        Ok(summary)
+        Ok(QuerySummary {
+            totals: LedgerSummary {
+                volumes,
+                successful_count: status_counts.reported_success + status_counts.confirmed,
+                failed_count: status_counts.upstream_failed
+                    + status_counts.canceled
+                    + status_counts.transfer_mismatch,
+            },
+            status_counts,
+        })
     }
 
     async fn claim(&self) -> Result<Option<Attempt>, sqlx::Error> {
