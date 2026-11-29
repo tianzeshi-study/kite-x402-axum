@@ -44,6 +44,82 @@ pub struct PaymentMetricsSnapshot {
     pub settlement_success_rate: f64,
 }
 
+impl PaymentMetricsSnapshot {
+    /// Renders the snapshot in the Prometheus text exposition format
+    /// (version 0.0.4), ready to serve with the content type
+    /// [`PROMETHEUS_CONTENT_TYPE`].
+    ///
+    /// Everything is exposed as a monotonic counter, so rates and averages
+    /// are computed by the monitoring system (for example mean settlement
+    /// latency is `rate(..._sum) / rate(..._count)`); the precomputed
+    /// averages in the JSON snapshot are deliberately not repeated.
+    #[must_use]
+    pub fn to_prometheus(&self) -> String {
+        let mut out = String::new();
+        prometheus_family(
+            &mut out,
+            "kite_x402_requests_total",
+            "Requests seen by the payment middleware.",
+            &[("", self.requests_total)],
+        );
+        prometheus_family(
+            &mut out,
+            "kite_x402_challenges_total",
+            "402 Payment Required challenges issued.",
+            &[("", self.challenges_total)],
+        );
+        prometheus_family(
+            &mut out,
+            "kite_x402_verifications_total",
+            "Payment verifications by result.",
+            &[
+                ("result=\"success\"", self.verifications_success),
+                ("result=\"failed\"", self.verifications_failed),
+            ],
+        );
+        prometheus_family(
+            &mut out,
+            "kite_x402_settlements_total",
+            "Settlement attempts by result.",
+            &[
+                ("result=\"success\"", self.settlements_success),
+                ("result=\"failed\"", self.settlements_failed),
+            ],
+        );
+        prometheus_family(
+            &mut out,
+            "kite_x402_settlement_latency_milliseconds_sum",
+            "Cumulative settlement latency in milliseconds.",
+            &[("", self.total_settlement_latency_ms)],
+        );
+        prometheus_family(
+            &mut out,
+            "kite_x402_settlement_latency_milliseconds_count",
+            "Settlement attempts contributing to the latency sum.",
+            &[("", self.settlements_success + self.settlements_failed)],
+        );
+        out
+    }
+}
+
+/// `Content-Type` for [`PaymentMetricsSnapshot::to_prometheus`] output.
+pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// Appends one counter family: `# HELP`, `# TYPE`, then one sample per
+/// `(labels, value)` pair (`labels` is the inside of the braces, or empty).
+fn prometheus_family(out: &mut String, name: &str, help: &str, samples: &[(&str, u64)]) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "# HELP {name} {help}");
+    let _ = writeln!(out, "# TYPE {name} counter");
+    for (labels, value) in samples {
+        if labels.is_empty() {
+            let _ = writeln!(out, "{name} {value}");
+        } else {
+            let _ = writeln!(out, "{name}{{{labels}}} {value}");
+        }
+    }
+}
+
 impl PaymentMetrics {
     /// Creates a new metrics collector with zeroed counters.
     #[must_use]
@@ -177,5 +253,58 @@ mod tests {
         assert_eq!(snap.requests_total, 0);
         assert_eq!(snap.settlements_success, 0);
         assert_eq!(snap.total_settlement_latency_ms, 0);
+    }
+
+    #[test]
+    fn prometheus_output_is_well_formed_and_matches_the_snapshot() {
+        let metrics = PaymentMetrics::new();
+        metrics.record_request();
+        metrics.record_request();
+        metrics.record_challenge();
+        metrics.record_verification(true);
+        metrics.record_verification(false);
+        metrics.record_settlement(true, Duration::from_millis(40));
+        metrics.record_settlement(false, Duration::from_millis(60));
+        let text = metrics.snapshot().to_prometheus();
+
+        assert!(text.ends_with('\n'));
+        assert!(text.contains("kite_x402_requests_total 2\n"));
+        assert!(text.contains("kite_x402_challenges_total 1\n"));
+        assert!(text.contains("kite_x402_verifications_total{result=\"success\"} 1\n"));
+        assert!(text.contains("kite_x402_verifications_total{result=\"failed\"} 1\n"));
+        assert!(text.contains("kite_x402_settlements_total{result=\"success\"} 1\n"));
+        assert!(text.contains("kite_x402_settlements_total{result=\"failed\"} 1\n"));
+        assert!(text.contains("kite_x402_settlement_latency_milliseconds_sum 100\n"));
+        assert!(text.contains("kite_x402_settlement_latency_milliseconds_count 2\n"));
+    }
+
+    #[test]
+    fn prometheus_output_has_one_help_and_type_per_family_before_its_samples() {
+        let text = PaymentMetrics::new().snapshot().to_prometheus();
+        let mut seen_type = std::collections::HashSet::new();
+        let mut current = String::new();
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("# HELP ") {
+                current = rest.split(' ').next().unwrap().to_owned();
+            } else if let Some(rest) = line.strip_prefix("# TYPE ") {
+                let (name, kind) = rest.split_once(' ').unwrap();
+                assert_eq!(name, current, "TYPE must follow its HELP");
+                assert_eq!(kind, "counter");
+                assert!(seen_type.insert(name.to_owned()), "duplicate family {name}");
+            } else {
+                let name = line.split(['{', ' ']).next().unwrap();
+                assert_eq!(name, current, "sample outside its family: {line}");
+                let value = line.rsplit(' ').next().unwrap();
+                assert!(value.parse::<u64>().is_ok(), "bad value in {line}");
+            }
+        }
+        assert_eq!(seen_type.len(), 6);
+    }
+
+    #[test]
+    fn prometheus_zero_state_exports_zeroes_not_nothing() {
+        let text = PaymentMetrics::new().snapshot().to_prometheus();
+        assert!(text.contains("kite_x402_requests_total 0\n"));
+        assert!(text.contains("kite_x402_settlements_total{result=\"failed\"} 0\n"));
     }
 }

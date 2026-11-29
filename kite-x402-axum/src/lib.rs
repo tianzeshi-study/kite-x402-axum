@@ -99,7 +99,7 @@ pub use idempotency::{
     LeaseAcquire,
 };
 pub use kite::{kite_chain_by_name, KiteChain, KiteError, KITE_MAINNET, KITE_TESTNET};
-pub use metrics::{PaymentMetrics, PaymentMetricsSnapshot};
+pub use metrics::{PaymentMetrics, PaymentMetricsSnapshot, PROMETHEUS_CONTENT_TYPE};
 pub use middleware::{x402_payment, x402_payment_multi, MultiPaymentConfig, PaymentConfig};
 pub use nonce_guard::{NonceReplayError, PaymentNonceReplayGuard, PaymentNonceReservation};
 pub use payment_options::{find_matching_requirements, requirements_all, PaymentOption};
