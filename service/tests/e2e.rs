@@ -998,6 +998,24 @@ fn settlement_queries_refuse_invalid_listener_ports() {
     }
 }
 
+#[test]
+fn settlement_queries_refuse_to_share_the_gate_port() {
+    // The gate binds 0.0.0.0:PORT, which already covers loopback, so a query
+    // listener on the same number can never bind. The process must say that up
+    // front instead of failing as a socket error after the gate is listening.
+    let (status, stderr) = run_expecting_failure(vec![
+        ("PAY_TO", PAY_TO),
+        ("UPSTREAM_URL", "http://127.0.0.1:1"),
+        ("PORT", "8402"),
+        ("SETTLEMENT_QUERY_PORT", "8402"),
+    ]);
+    assert!(!status.success(), "a shared port must refuse to start");
+    assert!(
+        stderr.contains("SETTLEMENT_QUERY_PORT must differ from PORT (8402)"),
+        "{stderr}"
+    );
+}
+
 #[tokio::test]
 async fn settlement_queries_are_disabled_on_the_payment_port() {
     let mocks = Mocks::start().await;

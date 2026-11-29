@@ -236,7 +236,8 @@ async fn main() {
         health::parse_interval(env::var("FACILITATOR_HEALTH_INTERVAL_SECS").ok().as_deref())
             .unwrap_or_else(|message| panic!("{message}"));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let settlement_port = settlement_query::configured_port().unwrap_or_else(|err| panic!("{err}"));
+    let settlement_port =
+        settlement_query::configured_port(port).unwrap_or_else(|err| panic!("{err}"));
     let durable_store = if env_or("SETTLEMENT_DATABASE_URL", "").is_empty() {
         None
     } else {
