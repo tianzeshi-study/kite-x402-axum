@@ -785,24 +785,44 @@ async fn payment_gate_inner(
     });
 
     if settle.success {
+        let expected_payer = durable
+            .as_ref()
+            .map(|payment| payment.details.payer.as_str())
+            .or_else(|| {
+                verify
+                    .payer
+                    .as_deref()
+                    .filter(|payer| !payer.trim().is_empty())
+            });
+        // Durable settlement already requires the authorization amount to match this option.
+        let detail_error = if settle.amount.as_deref().is_some_and(|amount| {
+            decimal_uint256(amount).as_deref() != Some(requirements.amount.as_str())
+        }) {
+            Some("Settlement receipt amount does not match the selected payment option")
+        } else if settle
+            .payer
+            .as_deref()
+            .zip(expected_payer)
+            .is_some_and(|(reported, expected)| !reported.eq_ignore_ascii_case(expected))
+        {
+            Some("Settlement receipt payer does not match the verified payment")
+        } else {
+            None
+        };
         let receipt_error = if settle.network != requirements.network {
             Some("Settlement receipt network does not match the selected payment option")
-        } else if durable.as_ref().is_some_and(|payment| {
+        } else if durable.is_some() && {
             let tx = settle.transaction.strip_prefix("0x");
-            !tx.is_some_and(|digits| {
-                digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit())
-            }) || settle.amount.as_deref().is_some_and(|amount| {
-                decimal_uint256(amount).as_deref() != Some(&payment.details.amount_atomic)
-            }) || settle
-                .payer
-                .as_deref()
-                .is_some_and(|payer| !payer.eq_ignore_ascii_case(&payment.details.payer))
-        }) {
+            detail_error.is_some()
+                || !tx.is_some_and(|digits| {
+                    digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        } {
             Some("Settlement receipt does not match the journaled authorization")
         } else if settle.transaction.trim().is_empty() {
             Some("Settlement receipt is missing a transaction ID")
         } else {
-            None
+            detail_error
         };
         if let Some(message) = receipt_error {
             // Preserve the reported network and transaction for reconciliation.
