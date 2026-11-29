@@ -1116,9 +1116,51 @@ async fn settlement_queries_show_recent_and_hash_indexed_attempts() {
         ["verify", "upstream", "settle", "verify", "upstream", "settle"]
     );
 
+    let timestamp = stored["timestamp_secs"].as_u64().unwrap();
+    let successful = svc
+        .http
+        .get(format!(
+            "{recent_url}?status=reported_success&since={timestamp}&before={}&limit=1",
+            timestamp + 1,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(successful, json!([stored]));
+    let summary = svc
+        .http
+        .get(format!("{recent_url}/summary"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(summary["status_counts"]["unconfirmed"], 1);
+    assert_eq!(summary["status_counts"]["reported_success"], 1);
+    assert_eq!(summary["status_counts"]["confirmed"], 0);
+    assert_eq!(
+        svc.http
+            .get(format!("{recent_url}/id/1"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404,
+    );
+
     for url in [
         format!("{recent_url}?limit=0"),
         format!("{recent_url}?limit=101"),
+        format!("{recent_url}?since=10&before=10"),
+        format!("{recent_url}?since=-1"),
+        format!("{recent_url}?before=253402300800"),
+        format!("{recent_url}?status=verifying"),
+        format!("{recent_url}/id/0"),
+        format!("{recent_url}/id/invalid"),
         format!("{recent_url}/eip155:2368/bad-hash"),
     ] {
         assert_eq!(svc.http.get(url).send().await.unwrap().status(), 400);
@@ -1273,6 +1315,37 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     statuses.sort_unstable();
     assert_eq!(statuses, [402, 409]);
     assert_eq!(mocks.timeline(), ["verify", "upstream", "settle"]);
+    let recent_url = format!("http://127.0.0.1:{query_a}/settlements");
+    let pending = a
+        .http
+        .get(format!("{recent_url}?status=settling"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["status"], "settling");
+    assert!(pending[0]["transaction"].is_null());
+    assert_eq!(pending[0]["reconciliation"]["amount_atomic"], AMOUNT);
+    let attempt_url = format!("{recent_url}/id/{}", pending[0]["id"].as_i64().unwrap());
+    let by_id = a.http.get(&attempt_url).send().await.unwrap();
+    assert_eq!(by_id.headers()["cache-control"], "no-store");
+    assert_eq!(by_id.json::<Value>().await.unwrap(), pending[0]);
+    let pending_summary = a
+        .http
+        .get(format!("{recent_url}/summary"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(pending_summary["status_counts"]["settling"], 1);
+    assert_eq!(pending_summary["status_counts"]["confirmed"], 0);
+    assert_eq!(pending_summary["failed_count"], 0);
+    assert_eq!(pending_summary["successful_count"], 0);
     wait_for_webhook_count(&receiver, 1).await;
     {
         let requests = receiver.requests.lock().unwrap();
@@ -1306,7 +1379,6 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     .unwrap();
     assert_eq!(scheduled.rows_affected(), 2);
     let restarted = Service::start(settings(port_a, query_a, "500")).await;
-    let recent_url = format!("http://127.0.0.1:{query_a}/settlements");
     let entries = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let entries = restarted
@@ -1328,6 +1400,42 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     .unwrap();
     assert!(entries.iter().any(|entry| entry["transaction"] == TX_HASH));
     assert!(entries.iter().all(|entry| entry["amount_atomic"] == AMOUNT));
+    let confirmed = restarted
+        .http
+        .get(&attempt_url)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(confirmed["id"], pending[0]["id"]);
+    assert_eq!(confirmed["status"], "confirmed");
+    assert_eq!(confirmed["transaction"], TX_HASH);
+    let timestamp = confirmed["timestamp_secs"].as_u64().unwrap();
+    let filtered = restarted
+        .http
+        .get(format!(
+            "{recent_url}?status=confirmed&since={timestamp}&before={}",
+            timestamp + 1,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert!(filtered.contains(&confirmed));
+    let no_longer_pending = restarted
+        .http
+        .get(format!("{recent_url}?status=settling"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(no_longer_pending, json!([]));
     for payment in [first, second] {
         let response = restarted
             .http
@@ -1348,6 +1456,9 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
         .await
         .unwrap();
     assert_eq!(summary["successful_count"], 2);
+    assert_eq!(summary["status_counts"]["settling"], 0);
+    assert_eq!(summary["status_counts"]["reported_success"], 0);
+    assert_eq!(summary["status_counts"]["confirmed"], 2);
     assert_eq!(
         summary["volumes"][0]["amount_atomic"],
         "40000000000000000000"
@@ -1357,6 +1468,42 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
         mocks.timeline(),
         ["verify", "upstream", "settle", "verify", "upstream", "settle"]
     );
+
+    // A successful facilitator receipt is tracked separately from the two
+    // attempts the reconciliation worker confirmed with chain proof.
+    chain_has_payment.store(false, Ordering::SeqCst);
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true,
+        "network": req.network,
+        "transaction": format!("0x{:064x}", 19),
+        "payer": SIGNER,
+        "amount": AMOUNT,
+    })));
+    let receipt = restarted
+        .http
+        .get(restarted.url(path))
+        .header("PAYMENT-SIGNATURE", signed(19))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(receipt.status(), 200);
+    let summary = restarted
+        .http
+        .get(format!("{recent_url}/summary"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(summary["status_counts"]["reported_success"], 1);
+    assert_eq!(summary["status_counts"]["confirmed"], 2);
+    assert_eq!(summary["successful_count"], 3);
+    assert_eq!(
+        summary["volumes"][0]["amount_atomic"],
+        "60000000000000000000"
+    );
+
     drop(restarted);
     journal.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))

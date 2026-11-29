@@ -597,11 +597,22 @@ only in a trusted network namespace.
 ```sh
 curl --fail-with-body 'http://127.0.0.1:8412/settlements?limit=20'
 curl --fail-with-body "http://127.0.0.1:8412/settlements/eip155:2368/$TX_HASH"
+curl --fail-with-body 'http://127.0.0.1:8412/settlements?status=settling&since=1700000000&before=1700086400'
+curl --fail-with-body 'http://127.0.0.1:8412/settlements/id/42'
 ```
 
 `GET /settlements` returns a JSON array, newest entries first. `limit` defaults
-to 20 and accepts 1 through 100. `GET /settlements/{network}/{transaction}`
-returns one record for an `eip155` chain ID and a 32-byte `0x` transaction hash.
+to 20 and accepts 1 through 100. Filter by an exact `status` and by Unix
+timestamps in whole seconds with `since` (inclusive) and `before` (exclusive).
+The filters apply before `limit`, using the record's `timestamp_secs`. In
+PostgreSQL mode this is the last status update time. In memory it is the
+time the outcome was recorded. Memory mode lists `reported_success` and
+`unconfirmed`. PostgreSQL mode lists the statuses in the table below.
+
+`GET /settlements/{network}/{transaction}` returns one record for an `eip155`
+chain ID and a 32-byte `0x` transaction hash. With PostgreSQL,
+`GET /settlements/id/{id}` looks up the stable numeric ID returned by the list,
+including attempts whose transaction hash is still unknown.
 Invalid input returns `400`, an unrecognized host returns `403`, and a missing
 record returns `404`. Responses use `Cache-Control: no-store`.
 
@@ -635,9 +646,15 @@ The ledger retains up to 5,000 entries per process and clears on restart.
 Requests that never reach settlement create no record. To disable recording
 and querying, unset the port and restart the service.
 
-`GET /settlements/summary` returns success and failure counts and exact
-settled volumes. Every `volumes` entry has `network`, `asset` and a decimal
-`amount_atomic` string. A volume is reported in its own token's atomic units.
+`GET /settlements/summary` includes `status_counts` with separate counts for
+each status. In PostgreSQL mode `failed_count` counts `upstream_failed`,
+`canceled`, and `transfer_mismatch`. Attempts in `settling` appear in
+`status_counts.settling` while they await a result. In memory mode
+`failed_count` retains its original meaning and counts all `unconfirmed`
+records. Use `status_counts.confirmed` for the count backed by chain proof.
+`successful_count` and `volumes` include both `reported_success` and
+`confirmed`. Every `volumes` entry has `network`, `asset` and a decimal
+`amount_atomic` string in that token's atomic units.
 
 ### Durable settlement and automatic reconciliation
 

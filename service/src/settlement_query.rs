@@ -8,11 +8,9 @@ use axum::{
     routing::get,
     Json, Router,
 };
-use kite_x402_axum::{
-    settlement_ledger::LedgerSummary, SettlementLedger, SettlementReconciliation, SettlementRecord,
-};
+use kite_x402_axum::{SettlementLedger, SettlementReconciliation, SettlementRecord};
 
-use crate::durable_settlement::{Attempt, DurableStore};
+use crate::durable_settlement::{Attempt, DurableStore, QuerySummary, StatusCounts};
 use serde::{Deserialize, Serialize};
 
 pub(crate) fn configured_port() -> Result<Option<u16>, &'static str> {
@@ -41,6 +39,7 @@ pub(crate) fn router(source: Source, addr: SocketAddrV4) -> Router {
     Router::new()
         .route("/settlements", get(recent))
         .route("/settlements/summary", get(summary))
+        .route("/settlements/id/{id}", get(by_id))
         .route("/settlements/{network}/{transaction}", get(by_transaction))
         .with_state(source)
         .layer(middleware::from_fn_with_state(addr.to_string(), local_host))
@@ -85,6 +84,7 @@ struct Entry {
 impl From<SettlementRecord> for Entry {
     fn from(record: SettlementRecord) -> Self {
         let transaction = record.tx_hash.trim();
+        let status = local_status(&record).to_owned();
         Self {
             id: None,
             network: record.network,
@@ -94,14 +94,17 @@ impl From<SettlementRecord> for Entry {
             pay_to: record.pay_to,
             amount_atomic: record.amount,
             timestamp_secs: record.timestamp_secs,
-            status: if record.success {
-                "reported_success"
-            } else {
-                "unconfirmed"
-            }
-            .to_owned(),
+            status,
             reconciliation: None,
         }
+    }
+}
+
+fn local_status(record: &SettlementRecord) -> &'static str {
+    if record.success {
+        "reported_success"
+    } else {
+        "unconfirmed"
     }
 }
 
@@ -128,9 +131,19 @@ fn query_error(error: &sqlx::Error) -> StatusCode {
     StatusCode::SERVICE_UNAVAILABLE
 }
 
-async fn summary(State(source): State<Source>) -> Result<Json<LedgerSummary>, StatusCode> {
+async fn summary(State(source): State<Source>) -> Result<Json<QuerySummary>, StatusCode> {
     match source {
-        Source::Local(ledger) => Ok(Json(ledger.summary())),
+        Source::Local(ledger) => {
+            let totals = ledger.summary();
+            Ok(Json(QuerySummary {
+                status_counts: StatusCounts {
+                    reported_success: totals.successful_count,
+                    unconfirmed: totals.failed_count,
+                    ..StatusCounts::default()
+                },
+                totals,
+            }))
+        }
         Source::Durable(store) => store
             .summary()
             .await
@@ -142,19 +155,54 @@ async fn summary(State(source): State<Source>) -> Result<Json<LedgerSummary>, St
 #[derive(Deserialize)]
 struct RecentQuery {
     limit: Option<usize>,
+    status: Option<String>,
+    since: Option<u64>,
+    before: Option<u64>,
 }
 
 async fn recent(
     State(source): State<Source>,
     Query(query): Query<RecentQuery>,
 ) -> Result<Json<Vec<Entry>>, StatusCode> {
+    // Bound timestamps to the final second of year 9999, within PostgreSQL's
+    // supported range and exactly representable by to_timestamp's float input.
+    const MAX_UNIX_SECONDS: u64 = 253_402_300_799;
     let limit = query.limit.unwrap_or(20);
-    if !(1..=100).contains(&limit) {
+    let status = query.status.as_deref();
+    if !(1..=100).contains(&limit)
+        || query.since.is_some_and(|since| since > MAX_UNIX_SECONDS)
+        || query.before.is_some_and(|before| before > MAX_UNIX_SECONDS)
+        || query
+            .since
+            .zip(query.before)
+            .is_some_and(|(since, before)| since >= before)
+        || status.is_some_and(|status| {
+            !matches!(
+                status,
+                "executing"
+                    | "settling"
+                    | "reported_success"
+                    | "confirmed"
+                    | "upstream_failed"
+                    | "canceled"
+                    | "transfer_mismatch"
+                    | "unconfirmed"
+            )
+        })
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let entries = match source {
         Source::Local(ledger) => ledger
-            .recent_with_reconciliation(limit)
+            .recent_with_reconciliation_matching(limit, |record| {
+                status.is_none_or(|status| status == local_status(record))
+                    && query
+                        .since
+                        .is_none_or(|since| record.timestamp_secs >= since)
+                    && query
+                        .before
+                        .is_none_or(|before| record.timestamp_secs < before)
+            })
             .into_iter()
             .map(|(record, reconciliation)| Entry {
                 reconciliation,
@@ -162,7 +210,16 @@ async fn recent(
             })
             .collect(),
         Source::Durable(store) => store
-            .recent(i64::try_from(limit).expect("validated limit"))
+            .recent(
+                i64::try_from(limit).expect("validated limit"),
+                status,
+                query
+                    .since
+                    .map(|value| i64::try_from(value).expect("validated since")),
+                query
+                    .before
+                    .map(|value| i64::try_from(value).expect("validated before")),
+            )
             .await
             .map_err(|error| query_error(&error))?
             .into_iter()
@@ -170,6 +227,24 @@ async fn recent(
             .collect(),
     };
     Ok(Json(entries))
+}
+
+async fn by_id(
+    State(source): State<Source>,
+    Path(id): Path<i64>,
+) -> Result<Json<Entry>, StatusCode> {
+    if id <= 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let Source::Durable(store) = source else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    store
+        .by_id(id)
+        .await
+        .map_err(|error| query_error(&error))?
+        .map(|attempt| Json(Entry::from(attempt)))
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 async fn by_transaction(
