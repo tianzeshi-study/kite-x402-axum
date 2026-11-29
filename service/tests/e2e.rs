@@ -1562,6 +1562,11 @@ async fn settlement_receipt_must_match_the_selected_amount_and_verified_payer() 
             json!({"amount": format!("0{}", chosen.amount), "payer": PAYER.to_ascii_lowercase()}),
             true,
         ),
+        (
+            "amount with surrounding whitespace",
+            json!({"amount": format!(" {} ", chosen.amount), "payer": PAYER}),
+            true,
+        ),
         ("omitted optional fields", json!({}), true),
     ];
     for (case, mut reported, success) in cases {
@@ -1594,7 +1599,7 @@ async fn settlement_receipt_must_match_the_selected_amount_and_verified_payer() 
 
     let metrics: kite_x402_axum::PaymentMetricsSnapshot =
         svc.get("/metrics/x402").await.json().await.unwrap();
-    assert_eq!(metrics.settlements_success, 2);
+    assert_eq!(metrics.settlements_success, 3);
     assert_eq!(metrics.settlements_failed, 3);
 }
 

@@ -812,8 +812,12 @@ async fn payment_gate_inner(
                     .filter(|payer| !payer.trim().is_empty())
             });
         // Durable settlement already requires the authorization amount to match this option.
+        // Normalize both sides before comparing: `atomic_amount` already trims and
+        // canonicalizes the receipt amount, so a receipt reporting " 500 " for a
+        // "500" option must be accepted just as "0500" is. Comparing the raw
+        // strings here would reject an otherwise valid settlement with a 402.
         let detail_error = if settle.amount.as_deref().is_some_and(|amount| {
-            decimal_uint256(amount).as_deref() != Some(requirements.amount.as_str())
+            decimal_uint256(amount.trim()).as_deref() != Some(requirements.amount.as_str())
         }) {
             Some("Settlement receipt amount does not match the selected payment option")
         } else if settle
