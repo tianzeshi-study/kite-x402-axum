@@ -56,6 +56,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `service` reconciliation script rejects boolean JSON-RPC response IDs, which
   Python otherwise compares equal to numeric request ID `1` and could misreport an
   untrusted RPC response as confirmed.
+- `service`: `SETTLEMENT_QUERY_PORT` equal to `PORT` is now refused at startup.
+  The gate binds `0.0.0.0:PORT`, which already covers loopback, so the query
+  listener could never take the same number: the process died on the second
+  `bind` with an `EADDRINUSE` that named neither variable. The port is now
+  validated where it is read and the message shows both binds. The end-to-end
+  test that picks two ports already had to loop until they differed; the
+  configuration is now explicit about it.
 - `kite-x402-axum`: the payment gate rejects successful settlement receipts
   whose reported amount differs from the selected quote or whose reported payer
   conflicts with the verified payer, including without a durable ledger.
