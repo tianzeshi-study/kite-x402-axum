@@ -709,6 +709,26 @@ The signature format is the same one the live facilitator at
 `examples/facilitator-livecheck`), so a green run here means only the
 on-chain funds transfer is left untested.
 
+### Inspect a route's payment quote
+
+With `eth-account` and `requests` installed, run the Python client against a
+running wrapper to read the price advertised for the target method and URL:
+
+```bash
+python service/scripts/kite_x402_client.py --quote-only \
+  --url 'http://localhost:8402/v1/forecast?latitude=52.52&longitude=13.41' \
+  --network eip155:2368
+```
+
+The command sends the requested method and optional JSON `--body` once without
+a payment header. On a valid x402 v2 `exact` challenge it prints the selected
+option's `network`, `asset`, `amount` in atomic token units, and `payTo`. For
+example, `50000000000000000` atomic units represent `0.05` pieUSD on Kite testnet.
+Without `--network`, the client shows the first advertised option. The command
+needs no payer key and skips the `--max-usd` payment cap. Redirects, missing
+challenges, and invalid quotes return a nonzero status. Use a target and method
+you are prepared to invoke, since the request still reaches the target.
+
 ### Verify a payment on Kite testnet
 
 The manual smoke test sends one paid GET through the live Kite facilitator.

@@ -392,6 +392,87 @@ class ClientOptionAndCapTests(unittest.TestCase):
     def signed_header(self, send):
         return json.loads(base64.b64decode(send.call_args.kwargs["headers"]["PAYMENT-SIGNATURE"]))
 
+    def run_quote(self, challenge, *argv, env=None):
+        output = io.StringIO()
+        errors = io.StringIO()
+        with (
+            patch.object(sys, "argv", ["kite_x402_client.py", "--url", URL, "--quote-only", *argv]),
+            patch.dict(os.environ, env or {}, clear=True),
+            patch.object(requests, "request", return_value=challenge) as send,
+            patch.object(client.Account, "from_key") as load_key,
+            patch.object(client, "build_payment_header") as sign,
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            status = client.main()
+        load_key.assert_not_called()
+        sign.assert_not_called()
+        return status, output.getvalue(), errors.getvalue(), send
+
+    def test_quote_uses_the_target_method_and_selects_the_requested_network(self):
+        amount = "50000000000000000"
+        route_option = {**self.testnet_option, "amount": amount}
+        status, output, errors, send = self.run_quote(
+            self.challenge(self.mainnet_option, route_option),
+            "--method", "POST", "--body", '{"units": 2}',
+            "--network", NETWORK, "--max-usd", "0.01",
+        )
+
+        self.assertEqual((status, errors), (0, ""))
+        send.assert_called_once_with(
+            "POST", URL, json={"units": 2}, headers={}, timeout=30, allow_redirects=False,
+        )
+        self.assertEqual(json.loads(output.split("payment quote (amount in atomic units):\n")[1]), {
+            "network": NETWORK,
+            "asset": route_option["asset"],
+            "amount": amount,
+            "payTo": route_option["payTo"],
+        })
+
+    def test_quote_defaults_to_first_option_and_ignores_payer_settings(self):
+        status, output, errors, send = self.run_quote(
+            self.challenge(self.mainnet_option, self.testnet_option),
+            env={"X402_PRIVATE_KEY": "invalid-key", "X402_MAX_PAYMENT_USD": "invalid-cap"},
+        )
+
+        self.assertEqual((status, errors, send.call_count), (0, "", 1))
+        quote = json.loads(output.split("payment quote (amount in atomic units):\n")[1])
+        self.assertEqual(quote["network"], MAINNET)
+        self.assertEqual(quote["amount"], self.mainnet_option["amount"])
+
+    def test_quote_rejects_malformed_options(self):
+        invalid_options = (
+            ("amount", "0"), ("amount", "-1"), ("amount", 12), ("amount", str(1 << 256)),
+            ("asset", None), ("payTo", "not-an-address"), ("network", []), ("scheme", "upto"),
+        )
+        for field, value in invalid_options:
+            with self.subTest(field=field, value=value):
+                bad_option = {**self.testnet_option, field: value}
+                status, output, errors, send = self.run_quote(self.challenge(bad_option))
+                self.assertEqual((status, send.call_count), (1, 1))
+                self.assertIn(field if field != "scheme" else "exact payment option", errors)
+                self.assertNotIn("payment quote", output)
+
+    def test_quote_rejects_responses_without_a_usable_challenge(self):
+        cases = (
+            (response(302, Location="http://localhost:8403/"), (), "redirect"),
+            (response(200), (), ""),
+            (response(402), (), "no PAYMENT-REQUIRED"),
+            (response(402, **{"Payment-Required": "invalid-base64"}), (), "invalid PAYMENT-REQUIRED"),
+            (response(402, **{"Payment-Required": encode_header({
+                "x402Version": 1, "accepts": [self.testnet_option],
+            })}), (), "x402 v2"),
+            (self.challenge(), (), "accepts"),
+            (self.challenge(self.testnet_option), ("--network", MAINNET), "no payment option"),
+        )
+        for challenge, argv, expected_error in cases:
+            with self.subTest(challenge=challenge, argv=argv, expected_error=expected_error):
+                status, output, errors, send = self.run_quote(challenge, *argv)
+                self.assertEqual((status, send.call_count), (1, 1))
+                self.assertIs(send.call_args.kwargs["allow_redirects"], False)
+                self.assertIn(expected_error or "Expected 402", errors or output)
+                self.assertNotIn("payment quote", output)
+
     def test_network_selects_the_option_advertised_there(self):
         challenge = self.challenge(self.mainnet_option, self.testnet_option)
 
