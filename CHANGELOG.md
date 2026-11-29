@@ -53,6 +53,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `service` reconciliation script rejects boolean JSON-RPC response IDs, which
+  Python otherwise compares equal to numeric request ID `1` and could misreport an
+  untrusted RPC response as confirmed.
 - `kite-x402-axum`: the payment gate rejects successful settlement receipts
   whose reported amount differs from the selected quote or whose reported payer
   conflicts with the verified payer, including without a durable ledger.
