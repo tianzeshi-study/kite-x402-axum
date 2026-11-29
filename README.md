@@ -303,7 +303,7 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 | `FACILITATOR_VERIFY_RETRIES` | `0` | Retries for facilitator verify on transient failures. |
 | `FACILITATOR_VERIFY_BACKOFF_MS` | `150` | Backoff between verify retries in milliseconds. |
 | `FACILITATOR_SETTLE_RETRIES` | `0` | Must be 0 — settlement is never retried (indeterminate outcomes stay visible). |
-| `SETTLEMENT_QUERY_PORT` | Empty (off) | Enables [local settlement queries](#merchant-settlement-queries) on a separate IPv4 loopback port. |
+| `SETTLEMENT_QUERY_PORT` | Empty (off) | Enables [local settlement queries](#merchant-settlement-queries) on a separate IPv4 loopback port; must differ from `PORT`. |
 | `SETTLEMENT_DATABASE_URL` | Empty (off) | PostgreSQL connection URL for the [shared settlement journal](#durable-settlement-and-automatic-reconciliation). |
 | `SETTLEMENT_MAINNET_RPC_URL` / `SETTLEMENT_TESTNET_RPC_URL` | Kite public RPCs | Optional trusted JSON-RPC endpoints for automatic reconciliation. |
 | `FACILITATOR_HEALTH_INTERVAL_SECS` | Empty (off) | Background facilitator probe interval; 1..=86400 enables, 0 or empty keeps live per-request probes. |
@@ -587,7 +587,10 @@ SDK-disagreement decision that may need revisiting, a live testnet run, etc.).
 ### Merchant settlement queries
 
 Set `SETTLEMENT_QUERY_PORT=8412` to enable the query listener on
-`127.0.0.1:8412`. This also enables in-memory recording when the database
+`127.0.0.1:8412`. It must differ from `PORT`: the gate already binds
+`0.0.0.0:PORT`, which covers loopback, so a shared number cannot bind and the
+service now refuses to start with a message naming both variables instead of a
+socket error. This also enables in-memory recording when the database
 URL is unset. Use the numeric address in requests. The
 listener only accepts the configured loopback address and port as the HTTP
 host. In a container, run the query from within its network namespace. Local

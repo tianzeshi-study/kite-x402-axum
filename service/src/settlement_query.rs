@@ -13,18 +13,39 @@ use kite_x402_axum::{SettlementLedger, SettlementReconciliation, SettlementRecor
 use crate::durable_settlement::{Attempt, DurableStore, QuerySummary, StatusCounts};
 use serde::{Deserialize, Serialize};
 
-pub(crate) fn configured_port() -> Result<Option<u16>, &'static str> {
+pub(crate) fn configured_port(main_port: u16) -> Result<Option<u16>, String> {
+    parse_port(
+        std::env::var("SETTLEMENT_QUERY_PORT").ok().as_deref(),
+        main_port,
+    )
+}
+
+/// Read `SETTLEMENT_QUERY_PORT` against the gate's port.
+///
+/// The gate binds `0.0.0.0:PORT`, which already covers loopback, so a query
+/// listener asking for the same number can never bind — whichever platform,
+/// one of the two listeners owns the port and the other exits. That is a
+/// configuration mistake, not a runtime condition, so it is rejected here with
+/// a message naming both variables instead of surfacing later as a socket error
+/// from the second `bind`.
+fn parse_port(raw: Option<&str>, main_port: u16) -> Result<Option<u16>, String> {
     const INVALID: &str = "SETTLEMENT_QUERY_PORT must be an integer between 1 and 65535";
-    let Some(value) = std::env::var_os("SETTLEMENT_QUERY_PORT") else {
+    let Some(value) = raw else {
         return Ok(None);
     };
-    let value = value.to_str().ok_or(INVALID)?.trim();
+    let value = value.trim();
     if value.is_empty() {
         return Ok(None);
     }
-    let port = value.parse::<u16>().map_err(|_| INVALID)?;
+    let port = value.parse::<u16>().map_err(|_| INVALID.to_owned())?;
     if port == 0 {
-        return Err(INVALID);
+        return Err(INVALID.to_owned());
+    }
+    if port == main_port {
+        return Err(format!(
+            "SETTLEMENT_QUERY_PORT must differ from PORT ({main_port}): the gate already binds \
+             0.0.0.0:{main_port}, so a query listener on 127.0.0.1:{main_port} could never bind"
+        ));
     }
     Ok(Some(port))
 }
@@ -292,5 +313,32 @@ mod tests {
             error_reason: None,
         });
         assert_eq!(entry.amount_atomic.as_deref(), Some("20000000000000000000"));
+    }
+
+    #[test]
+    fn the_query_port_is_off_by_default_and_rejects_anything_unusable() {
+        assert_eq!(parse_port(None, 8402), Ok(None));
+        assert_eq!(parse_port(Some(""), 8402), Ok(None));
+        assert_eq!(parse_port(Some("   "), 8402), Ok(None));
+        assert_eq!(parse_port(Some(" 8500 "), 8402), Ok(Some(8500)));
+        for rejected in ["0", "65536", "-1", "http", "8402.0"] {
+            let error = parse_port(Some(rejected), 8402)
+                .expect_err("port settings other than 1..=65535 must be refused");
+            assert!(error.contains("between 1 and 65535"), "{rejected}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_query_port_must_not_reuse_the_gate_port() {
+        let error = parse_port(Some("8402"), 8402)
+            .expect_err("the gate port and the query port cannot be the same");
+        assert!(error.contains("must differ from PORT (8402)"), "{error}");
+        // The message names both binds so an operator can see why, not just
+        // that something went wrong.
+        assert!(error.contains("0.0.0.0:8402"), "{error}");
+        assert!(error.contains("127.0.0.1:8402"), "{error}");
+        // A different port is still accepted, including the gate's port number
+        // used by a deployment that moved the gate elsewhere.
+        assert_eq!(parse_port(Some("8403"), 8402), Ok(Some(8403)));
     }
 }
