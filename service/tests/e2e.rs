@@ -4097,3 +4097,92 @@ fn refuses_invalid_webhook_configuration() {
         "the secret must not be echoed"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Prometheus exposition (/metrics/prometheus)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn prometheus_endpoint_is_free_typed_and_reflects_traffic() {
+    let mocks = Mocks::start().await;
+    let svc = Service::start(Service::base_env(&mocks, free_port())).await;
+
+    assert_eq!(svc.get("/v1/forecast").await.status(), 402);
+    assert_eq!(svc.pay_get("/v1/forecast").await.status(), 200);
+
+    // Payment counters must agree with the JSON endpoint (read first; the
+    // payment counters are not touched by diagnostics requests).
+    let json = svc
+        .get("/metrics/x402")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let challenges = json["challenges_total"].as_u64().unwrap();
+    let settled = json["settlements_success"].as_u64().unwrap();
+    assert!(challenges >= 1 && settled == 1, "{json}");
+
+    let resp = svc.get("/metrics/prometheus").await;
+    assert_eq!(resp.status(), 200, "diagnostics are free");
+    assert_eq!(
+        resp.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let text = resp.text().await.unwrap();
+
+    assert!(
+        text.contains(&format!(
+            "kite_x402_settlements_total{{result=\"success\"}} {settled}\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("kite_x402_challenges_total {challenges}\n")),
+        "{text}"
+    );
+    // Process counters from the service: the paid call and its challenge(s)
+    // were all counted, and the types are declared.
+    assert!(text.contains("# TYPE kite_x402_service_requests_total counter\n"));
+    assert!(text.contains("# TYPE kite_x402_service_active_requests gauge\n"));
+    let sample = |name: &str| -> u64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .parse()
+            .unwrap()
+    };
+    assert!(sample("kite_x402_service_requests_total") >= 3);
+    assert!(sample("kite_x402_service_paid_challenges_total") >= 1);
+
+    // Every non-comment line is `name[{labels}] <number>`.
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let value = line.rsplit(' ').next().unwrap();
+        assert!(value.parse::<i64>().is_ok(), "bad sample line: {line}");
+    }
+    // One TYPE line per family, no duplicates.
+    let mut families: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("# TYPE "))
+        .map(|l| l.split(' ').next().unwrap())
+        .collect();
+    let total = families.len();
+    families.sort_unstable();
+    families.dedup();
+    assert_eq!(families.len(), total, "duplicate metric family");
+}
+
+#[tokio::test]
+async fn the_json_metrics_endpoints_are_unchanged() {
+    let mocks = Mocks::start().await;
+    let svc = Service::start(Service::base_env(&mocks, free_port())).await;
+    let json = svc.get("/metrics").await.json::<Value>().await.unwrap();
+    assert_eq!(json["status"], "ok");
+    let payments = svc
+        .get("/metrics/x402")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(payments.get("settlements_success").is_some());
+}
