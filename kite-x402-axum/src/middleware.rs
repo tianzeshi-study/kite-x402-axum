@@ -1473,34 +1473,18 @@ mod tests {
     #[test]
     fn settle_payer_is_trimmed_before_it_becomes_a_ledger_key() {
         use crate::settlement_ledger::SettlementLedger;
-        use std::sync::Arc;
 
-        let ledger = Arc::new(SettlementLedger::new(100));
-        let cfg = PaymentConfig {
-            pay_to: PAY_TO.to_owned(),
-            chain: KITE_TESTNET,
-            price_usd: "0.001".to_owned(),
-            description: "test".to_owned(),
-            facilitator: dead_facilitator(),
-            expiration_guard: None,
-            metrics: None,
-            nonce_guard: None,
-            settlement_ledger: Some(ledger.clone()),
-        };
+        let ledger = SettlementLedger::new(100);
         let req = requirements();
         let settle = SettleResponse {
             success: false,
             error_reason: Some("boom".to_owned()),
             error_message: None,
-            // Padded payer: the emptiness filter calls trim(), so whitespace
-            // is meant to be insignificant — but the raw value is stored.
             payer: Some("  0xABC  ".to_owned()),
             transaction: "0xdead".to_owned(),
             network: req.network.clone(),
             amount: None,
         };
-        // #152 added the decoded payload argument; it is required even when
-        // this settlement has a transaction hash.
         let payload = PaymentPayload {
             x402_version: 2,
             resource: None,
@@ -1508,7 +1492,8 @@ mod tests {
             payload: serde_json::Value::Null,
             extensions: None,
         };
-        record_settlement(&cfg, &payload, &req, Some("0xabc"), &settle);
+        let record = settlement_record(&req, Some("0xabc"), &settle);
+        record_local_settlement(&ledger, &payload, &req, record);
 
         // payer_key() only lowercases; it does not trim. Looking up the clean
         // address must still find the record.
