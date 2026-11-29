@@ -53,6 +53,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `kite-x402-axum`: the payment gate rejects successful settlement receipts
+  whose reported amount differs from the selected quote or whose reported payer
+  conflicts with the verified payer, including without a durable ledger.
 - README: `FACILITATOR_HEALTH_INTERVAL_SECS` accepts `1..=86400`, not
   `60..=86400`.
 - `service` now declares the workspace license.

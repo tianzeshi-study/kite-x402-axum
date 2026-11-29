@@ -1534,6 +1534,71 @@ async fn an_invalid_successful_settlement_receipt_withholds_the_upstream_data() 
 }
 
 #[tokio::test]
+async fn settlement_receipt_must_match_the_selected_amount_and_verified_payer() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.push(("EXTRA_PAYMENT_OPTIONS".into(), "mainnet:$0.05".into()));
+    let svc = Service::start(env).await;
+    let challenge = svc.get("/v1/forecast").await;
+    let challenge = header_json(&challenge, "payment-required");
+    let chosen: PaymentRequirements =
+        serde_json::from_value(challenge["accepts"][1].clone()).unwrap();
+    let payment = payment_header(&chosen);
+
+    let cases = [
+        (
+            "different amount",
+            json!({"amount": "1", "payer": PAYER}),
+            false,
+        ),
+        ("invalid amount", json!({"amount": "invalid"}), false),
+        (
+            "different payer",
+            json!({"amount": chosen.amount, "payer": PAY_TO}),
+            false,
+        ),
+        (
+            "equivalent values",
+            json!({"amount": format!("0{}", chosen.amount), "payer": PAYER.to_ascii_lowercase()}),
+            true,
+        ),
+        ("omitted optional fields", json!({}), true),
+    ];
+    for (case, mut reported, success) in cases {
+        reported["success"] = json!(true);
+        reported["network"] = json!(chosen.network);
+        reported["transaction"] = json!(TX_HASH);
+        mocks.facilitator.set_settle(Reply::Json(reported));
+        let response = svc
+            .http
+            .get(svc.url("/v1/forecast"))
+            .header("PAYMENT-SIGNATURE", &payment)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), if success { 200 } else { 402 }, "{case}");
+        let receipt = header_json(&response, "payment-response");
+        assert_eq!(receipt["success"], success, "{case}");
+        if success {
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({"upstream": true})
+            );
+        } else {
+            assert_eq!(receipt["errorReason"], "invalid_settlement_receipt");
+            assert_eq!(receipt["transaction"], TX_HASH);
+            assert_eq!(response.json::<Value>().await.unwrap(), json!({}));
+        }
+    }
+
+    let metrics: kite_x402_axum::PaymentMetricsSnapshot =
+        svc.get("/metrics/x402").await.json().await.unwrap();
+    assert_eq!(metrics.settlements_success, 2);
+    assert_eq!(metrics.settlements_failed, 3);
+}
+
+#[tokio::test]
 async fn an_unreachable_facilitator_is_a_402_and_the_upstream_is_never_called() {
     let mocks = Mocks::start().await;
     let mut env = Service::base_env(&mocks, free_port());
