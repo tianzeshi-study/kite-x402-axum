@@ -286,7 +286,11 @@ def main() -> int:
         print("error: --body must be valid JSON", file=sys.stderr)
         return 2
 
-    account = Account.from_key(args.private_key)
+    try:
+        account = Account.from_key(args.private_key)
+    except ValueError:
+        print("error: invalid private key supplied via --private-key or X402_PRIVATE_KEY", file=sys.stderr)
+        return 2
     print(f"payer address: {account.address}")
 
     headers = {}

@@ -107,6 +107,15 @@ class ClientSettlementTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(send.call_count, 2)
 
+    def test_invalid_payer_key_is_reported_without_echoing_it(self):
+        for key in ("not-a-hex-test-key", "0x1234", "0x" + "ff" * 32):
+            with self.subTest(key=key):
+                status, errors, send = self.run_client(env={"X402_PRIVATE_KEY": key})
+                self.assertEqual(status, 2)
+                self.assertIn("invalid private key", errors)
+                self.assertNotIn(key, errors)
+                send.assert_not_called()
+
     def test_invalid_json_body_stops_before_any_request(self):
         for body in ('{"message":}', ""):
             with self.subTest(body=body):
