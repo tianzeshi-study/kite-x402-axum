@@ -1,6 +1,10 @@
 //! Shared PostgreSQL settlement journal. SQL transitions fence replicas by ID.
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use kite_x402_axum::{
@@ -18,10 +22,17 @@ use tokio::sync::watch;
 
 use crate::chain_reconciliation::{normalized_hex, ChainRpc, ScanResult};
 
-#[derive(Clone)]
 pub(crate) struct DurableStore {
     pool: PgPool,
     rpc: ChainRpc,
+    pending_metrics: watch::Sender<Option<PendingMetrics>>,
+    rpc_scan_errors: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PendingMetrics {
+    pub(crate) count: i64,
+    pub(crate) oldest_age_seconds: i64,
 }
 
 impl fmt::Debug for DurableStore {
@@ -107,7 +118,60 @@ impl DurableStore {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(Self { pool, rpc })
+        Ok(Self {
+            pool,
+            rpc,
+            pending_metrics: watch::channel(None).0,
+            rpc_scan_errors: AtomicU64::new(0),
+        })
+    }
+
+    pub(crate) fn metrics(&self) -> (Option<PendingMetrics>, u64) {
+        (
+            *self.pending_metrics.borrow(),
+            self.rpc_scan_errors.load(Ordering::Relaxed),
+        )
+    }
+
+    async fn collect_pending_metrics(&self) -> Result<PendingMetrics, sqlx::Error> {
+        // Older attempts lack a start time. Their last status update is the
+        // closest available estimate. Scan leases leave both times untouched.
+        let (count, oldest_age_seconds) = sqlx::query_as(
+            "SELECT COUNT(*), GREATEST(0, FLOOR(EXTRACT(EPOCH FROM
+                (NOW() - MIN(COALESCE(settlement_started_at, updated_at))))))::bigint
+             FROM kite_x402_settlement_v1 WHERE state = 'settling'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(PendingMetrics {
+            count,
+            oldest_age_seconds,
+        })
+    }
+
+    pub(crate) async fn run_metrics(&self, mut shutdown: watch::Receiver<bool>) {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.wait_for(|stopping| *stopping) => return,
+                () = async {
+                    interval.tick().await;
+                    let snapshot = match tokio::time::timeout(Duration::from_secs(3), self.collect_pending_metrics()).await {
+                        Ok(Ok(metrics)) => Some(metrics),
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "Could not collect reconciliation metrics");
+                            None
+                        }
+                        Err(_) => {
+                            tracing::warn!("Timed out collecting reconciliation metrics");
+                            None
+                        }
+                    };
+                    self.pending_metrics.send_replace(snapshot);
+                } => {}
+            }
+        }
     }
 
     pub(crate) async fn recent(
@@ -231,7 +295,14 @@ impl DurableStore {
         let Some(from) = attempt.scan_from else {
             return Ok(());
         };
-        match self.rpc.scan(&attempt.payment, from).await? {
+        let scan = self
+            .rpc
+            .scan(&attempt.payment, from)
+            .await
+            .inspect_err(|_| {
+                self.rpc_scan_errors.fetch_add(1, Ordering::Relaxed);
+            })?;
+        match scan {
             ScanResult::Wait => {}
             ScanResult::Advance(to) => {
                 sqlx::query(
@@ -273,7 +344,7 @@ impl DurableStore {
         Ok(())
     }
 
-    pub(crate) async fn run(self, mut shutdown: watch::Receiver<bool>) {
+    pub(crate) async fn run(&self, mut shutdown: watch::Receiver<bool>) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -352,7 +423,7 @@ impl SettlementStore for DurableStore {
     async fn begin_settlement(&self, id: i64) -> Result<(), SettlementStorageError> {
         let result = sqlx::query(
             "UPDATE kite_x402_settlement_v1 SET state = 'settling', \
-             next_check_at = NOW(), updated_at = NOW() \
+             next_check_at = NOW(), updated_at = NOW(), settlement_started_at = NOW() \
              WHERE id = $1 AND state = 'executing' AND scan_from IS NOT NULL",
         )
         .bind(id)

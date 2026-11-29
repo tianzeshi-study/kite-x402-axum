@@ -273,6 +273,9 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
     abandoned; abandoned deliveries include retry exhaustion and queue-capacity
     drops. The snapshot contains no endpoint URLs or payment event data. Counters
     reset when the process restarts.
+- **`GET /metrics/prometheus`** serves process and payment metrics in Prometheus
+  text format, plus [reconciliation and webhook metrics](#reconciliation-alerts)
+  for the corresponding enabled features.
 
 ## Timeouts & Configuration
 
@@ -706,6 +709,36 @@ separate schema and mock upstream, facilitator, and RPC endpoints:
 ```sh
 SETTLEMENT_TEST_DATABASE_URL=postgres://kite:password@127.0.0.1:5432/kite \
   cargo test -p kite-x402-service --locked --test e2e durable_settlement -- --ignored
+```
+
+### Reconciliation alerts
+
+Scrape `/metrics/prometheus` on each service replica. Use one Prometheus `job`
+per logical service and shared settlement schema. The example rules group by
+`job` and use the maximum age across replicas because they share the same journal.
+
+With `SETTLEMENT_DATABASE_URL` configured, the service samples PostgreSQL
+every five seconds in the background. The scrape reads the cached sample.
+
+| Metric | Meaning |
+| --- | --- |
+| `kite_x402_reconciliation_pending` | Number of journal records in `settling`. |
+| `kite_x402_reconciliation_oldest_pending_age_seconds` | Seconds since the oldest pending attempt entered `settling`, or zero when the queue is empty. Records created before this metric use their last status update as an estimate. |
+| `kite_x402_reconciliation_snapshot_up` | `1` after a successful database sample and `0` before the first sample or after a collection failure. The pending count and age are omitted when this is `0`. |
+| `kite_x402_reconciliation_rpc_errors_total` | Process-local counter of background reconciliation scans that failed to query or validate chain RPC data. |
+| `kite_x402_webhook_abandoned_total` | Process-local counter of deliveries abandoned after retry exhaustion or a queue capacity drop. Exposed when `WEBHOOK_URLS` is configured. |
+
+Add [`monitoring/alerts.yml`](monitoring/alerts.yml) to Prometheus `rule_files`
+and configure an Alertmanager receiver for notifications. The example rules
+fire when the oldest pending settlement stays above 15 minutes for 5 minutes,
+or when any webhook delivery has been abandoned in the past 10 minutes. Adjust
+the time thresholds for your deployment. If the settlement alert fires, list
+the affected records with `GET /settlements?status=settling` on the local
+settlement query port and check the reconciliation worker logs.
+
+```sh
+promtool check rules monitoring/alerts.yml
+promtool test rules monitoring/alerts.test.yml
 ```
 
 ### Paying the service end to end, no Passport agent needed

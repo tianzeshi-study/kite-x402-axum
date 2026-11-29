@@ -346,6 +346,41 @@ fn webhook_env(mocks: &Mocks, url: String) -> Vec<(String, String)> {
     env
 }
 
+fn prometheus_sample(body: &str, name: &str) -> Option<u64> {
+    body.lines()
+        .filter_map(|line| line.split_once(' '))
+        .find_map(|(metric, value)| (metric == name).then(|| value.parse().unwrap()))
+}
+
+async fn wait_for_prometheus(svc: &Service, matches: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let text = svc.get("/metrics/prometheus").await.text().await.unwrap();
+        if matches(&text) {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "unexpected metrics:\n{text}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn prometheus_counts_webhook_delivery_abandoned_after_failure() {
+    const METRIC: &str = "kite_x402_webhook_abandoned_total";
+    let mocks = Mocks::start().await;
+    let (url, receiver) = start_webhook_receiver(true).await;
+    let mut env = webhook_env(&mocks, url);
+    env.push(("WEBHOOK_MAX_RETRIES".into(), "0".into()));
+    let svc = Service::start(env).await;
+
+    let text = svc.get("/metrics/prometheus").await.text().await.unwrap();
+    assert_eq!(prometheus_sample(&text, METRIC), Some(0));
+    assert_eq!(svc.pay_get("/v1/forecast").await.status(), 200);
+    let text = wait_for_prometheus(&svc, |text| prometheus_sample(text, METRIC) == Some(1)).await;
+    assert!(text.contains(&format!("# TYPE {METRIC} counter\n")));
+    assert_eq!(receiver.requests.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn webhook_events_are_signed_retried_and_isolated_from_payment_responses() {
     let mocks = Mocks::start().await;
@@ -1228,7 +1263,11 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rpc_url = format!("http://{}", rpc_listener.local_addr().unwrap());
     let chain_has_payment = Arc::new(AtomicBool::new(false));
-    let rpc = Router::new().route("/", post(|State(has_payment): State<Arc<AtomicBool>>, Json(req): Json<Value>| async move {
+    let rpc_unavailable = Arc::new(AtomicBool::new(false));
+    let rpc = Router::new().route("/", post(|State((has_payment, unavailable)): State<(Arc<AtomicBool>, Arc<AtomicBool>)>, Json(req): Json<Value>| async move {
+        if unavailable.load(Ordering::SeqCst) {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+        }
         let signer_topic = format!("0x{:0>64}", &SIGNER[2..]);
         let pay_to = PAY_TO.to_ascii_lowercase();
         let pay_to_topic = format!("0x{:0>64}", &pay_to[2..]);
@@ -1268,8 +1307,8 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
                 ]}),
             _ => panic!("unexpected RPC method: {method}"),
         };
-        Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
-    })).with_state(Arc::clone(&chain_has_payment));
+        (StatusCode::OK, Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result})))
+    })).with_state((Arc::clone(&chain_has_payment), Arc::clone(&rpc_unavailable)));
     let rpc_task = tokio::spawn(async move { axum::serve(rpc_listener, rpc).await.unwrap() });
 
     let mocks = Mocks::start().await;
@@ -1387,16 +1426,47 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     assert!(paid_task.await.unwrap().is_err());
     drop(a);
     chain_has_payment.store(true, Ordering::SeqCst);
-    // Simulate the passage of a worker retry lease, with both service processes down.
+    rpc_unavailable.store(true, Ordering::SeqCst);
+    // Age the pending attempts while both replicas are down, including one
+    // legacy attempt with no separate settlement start time.
     let journal = sqlx::PgPool::connect(db_url.as_str()).await.unwrap();
     let scheduled = sqlx::query(
-        "UPDATE kite_x402_settlement_v1 SET next_check_at = NOW() WHERE state = 'settling'",
+        "UPDATE kite_x402_settlement_v1 SET next_check_at = NOW(),
+         settlement_started_at = CASE WHEN nonce = $1 THEN NULL ELSE NOW() - INTERVAL '20 minutes' END,
+         updated_at = CASE WHEN nonce = $1 THEN NOW() - INTERVAL '16 minutes' ELSE NOW() END
+         WHERE state = 'settling'",
     )
+    .bind(format!("0x{:064x}", 17))
     .execute(&journal)
     .await
     .unwrap();
     assert_eq!(scheduled.rows_affected(), 2);
     let restarted = Service::start(settings(port_a, query_a, "500")).await;
+    let metrics = wait_for_prometheus(&restarted, |text| {
+        prometheus_sample(text, "kite_x402_reconciliation_pending") == Some(2)
+            && prometheus_sample(text, "kite_x402_reconciliation_rpc_errors_total") == Some(2)
+    })
+    .await;
+    assert_eq!(
+        prometheus_sample(&metrics, "kite_x402_reconciliation_snapshot_up"),
+        Some(1)
+    );
+    assert!(
+        prometheus_sample(
+            &metrics,
+            "kite_x402_reconciliation_oldest_pending_age_seconds"
+        )
+        .unwrap()
+            >= 1200
+    );
+    rpc_unavailable.store(false, Ordering::SeqCst);
+    // Expire the retry lease to exercise recovery without waiting 90 seconds.
+    sqlx::query(
+        "UPDATE kite_x402_settlement_v1 SET next_check_at = NOW() WHERE state = 'settling'",
+    )
+    .execute(&journal)
+    .await
+    .unwrap();
     let entries = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let entries = restarted
@@ -1418,6 +1488,21 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     .unwrap();
     assert!(entries.iter().any(|entry| entry["transaction"] == TX_HASH));
     assert!(entries.iter().all(|entry| entry["amount_atomic"] == AMOUNT));
+    let metrics = wait_for_prometheus(&restarted, |text| {
+        prometheus_sample(text, "kite_x402_reconciliation_pending") == Some(0)
+    })
+    .await;
+    assert_eq!(
+        prometheus_sample(
+            &metrics,
+            "kite_x402_reconciliation_oldest_pending_age_seconds"
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        prometheus_sample(&metrics, "kite_x402_reconciliation_rpc_errors_total"),
+        Some(2)
+    );
     let confirmed = restarted
         .http
         .get(&attempt_url)
@@ -4300,6 +4385,9 @@ async fn prometheus_endpoint_is_free_typed_and_reflects_traffic() {
     );
     assert_eq!(resp.headers()["cache-control"], "no-store");
     let text = resp.text().await.unwrap();
+
+    assert!(!text.contains("kite_x402_reconciliation_"));
+    assert!(!text.contains("kite_x402_webhook_abandoned_total"));
 
     assert!(
         text.contains(&format!(
