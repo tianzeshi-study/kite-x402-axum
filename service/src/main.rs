@@ -266,8 +266,13 @@ async fn main() {
             .clone()
             .map(settlement_query::Source::Local),
     };
-    if let Some(store) = durable_store {
-        tokio::spawn((*store).clone().run(shutdown_rx.clone()));
+    if let Some(store) = &durable_store {
+        let worker = Arc::clone(store);
+        let worker_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move { worker.run(worker_shutdown).await });
+        let collector = Arc::clone(store);
+        let collector_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move { collector.run_metrics(collector_shutdown).await });
     }
 
     let health = health_info(chain, &price_usd);
@@ -438,6 +443,8 @@ async fn main() {
         .with_state(PrometheusState {
             service: Arc::clone(&service_metrics),
             payments: Arc::clone(&metrics),
+            durable_store,
+            webhooks: webhook_dispatcher,
         });
 
     let security_enabled = match env::var("SECURITY_HEADERS_ENABLED") {
@@ -871,20 +878,66 @@ async fn livez(State(metrics): State<Arc<ServiceMetrics>>) -> Json<serde_json::V
     }))
 }
 
-/// State for `/metrics/prometheus`: process counters plus payment counters.
+/// State for `/metrics/prometheus`.
 #[derive(Clone)]
 struct PrometheusState {
     service: Arc<ServiceMetrics>,
     payments: Arc<PaymentMetrics>,
+    durable_store: Option<Arc<durable_settlement::DurableStore>>,
+    webhooks: Option<Arc<WebhookDispatcher>>,
 }
 
 async fn metrics_prometheus_endpoint(State(state): State<PrometheusState>) -> Response {
     tracing::debug!("Handling /metrics/prometheus request");
-    let body = format!(
+    let mut body = format!(
         "{}{}",
         state.service.to_prometheus(),
         state.payments.snapshot().to_prometheus()
     );
+    let mut metric = |name: &str, kind: &str, help: &str, value: &dyn std::fmt::Display| {
+        use std::fmt::Write as _;
+        let _ = write!(
+            body,
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        );
+    };
+    if let Some(store) = state.durable_store {
+        let (pending, rpc_scan_errors) = store.metrics();
+        metric(
+            "kite_x402_reconciliation_snapshot_up",
+            "gauge",
+            "Whether the latest PostgreSQL reconciliation metrics collection succeeded.",
+            &u8::from(pending.is_some()),
+        );
+        metric(
+            "kite_x402_reconciliation_rpc_errors_total",
+            "counter",
+            "Background reconciliation scans that failed while querying or validating chain RPC data on this replica.",
+            &rpc_scan_errors,
+        );
+        if let Some(pending) = pending {
+            metric(
+                "kite_x402_reconciliation_pending",
+                "gauge",
+                "Attempts awaiting reconciliation in the shared PostgreSQL journal.",
+                &pending.count,
+            );
+            metric(
+                "kite_x402_reconciliation_oldest_pending_age_seconds",
+                "gauge",
+                "Seconds since the oldest pending attempt entered settlement, or zero when there is no pending attempt.",
+                &pending.oldest_age_seconds,
+            );
+        }
+    }
+    if let Some(dispatcher) = state.webhooks {
+        metric(
+            "kite_x402_webhook_abandoned_total",
+            "counter",
+            "Webhook deliveries abandoned on this replica after retry exhaustion or a full queue.",
+            &dispatcher.metrics_snapshot().abandoned_total,
+        );
+    }
     (
         [
             (

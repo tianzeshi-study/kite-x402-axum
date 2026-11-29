@@ -15,6 +15,8 @@ CREATE TABLE IF NOT EXISTS kite_x402_settlement_v1 (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (network, asset, payer, nonce)
 );
+ALTER TABLE kite_x402_settlement_v1
+    ADD COLUMN IF NOT EXISTS settlement_started_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS kite_x402_settlement_v1_pending
     ON kite_x402_settlement_v1 (next_check_at, id) WHERE state = 'settling';
 CREATE INDEX IF NOT EXISTS kite_x402_settlement_v1_verifying

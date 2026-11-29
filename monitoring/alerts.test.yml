@@ -1,0 +1,43 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 1m
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'kite_x402_reconciliation_oldest_pending_age_seconds{job="kite-x402",instance="a"}'
+        values: '900 901+60x5 0'
+      - series: 'kite_x402_reconciliation_oldest_pending_age_seconds{job="kite-x402",instance="b"}'
+        values: '900 901+60x5 0'
+      - series: 'kite_x402_webhook_abandoned_total{job="kite-x402",instance="a"}'
+        values: '0 0 1 0 0+0x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: KiteX402SettlementReconciliationStalled
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: KiteX402SettlementReconciliationStalled
+        exp_alerts:
+          - exp_labels:
+              job: kite-x402
+              severity: warning
+            exp_annotations:
+              summary: "A Kite x402 settlement has awaited reconciliation for over 15 minutes."
+              description: "Check the local settlement query endpoint with status=settling and review the reconciliation RPC and worker logs."
+      - eval_time: 7m
+        alertname: KiteX402SettlementReconciliationStalled
+        exp_alerts: []
+      - eval_time: 1m
+        alertname: KiteX402WebhookDeliveryAbandoned
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: KiteX402WebhookDeliveryAbandoned
+        exp_alerts:
+          - exp_labels:
+              job: kite-x402
+              severity: warning
+            exp_annotations:
+              summary: "Kite x402 abandoned a payment webhook delivery in the last 10 minutes."
+              description: "Check the webhook receiver and service logs for retry exhaustion or queue capacity drops."
+      - eval_time: 12m
+        alertname: KiteX402WebhookDeliveryAbandoned
+        exp_alerts: []
