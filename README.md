@@ -276,6 +276,8 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 - **`GET /metrics/prometheus`** serves process and payment metrics in Prometheus
   text format, plus [reconciliation and webhook metrics](#reconciliation-alerts)
   for the corresponding enabled features.
+- **`GET /metrics/x402`**: JSON snapshot of the payment counters: requests, challenges issued, verification and settlement successes/failures, cumulative and mean settlement latency (ms) and the settlement success rate.
+- **`GET /metrics/prometheus`**: Both sets of counters in the Prometheus text exposition format (`text/plain; version=0.0.4`), for scraping. Payment counters are monotonic counters (`kite_x402_requests_total`, `kite_x402_challenges_total`, `kite_x402_verifications_total{result}`, `kite_x402_settlements_total{result}`, and `kite_x402_settlement_latency_milliseconds_sum` / `_count`); process figures are prefixed `kite_x402_service_`. Mean settlement latency is `rate(..._sum[5m]) / rate(..._count[5m])`. Like the other diagnostics routes it is free and unauthenticated, so keep it on an internal network or behind your proxy if the figures are sensitive.
 
 ## Timeouts & Configuration
 
