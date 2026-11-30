@@ -377,7 +377,10 @@ fn settlement_record(
         settle.network.trim().to_owned()
     };
     SettlementRecord {
-        tx_hash: settle.transaction.clone(),
+        // `is_transaction_hash` trims, and the durable journal names the
+        // transaction through `normalized_hex`, which does not. Keeping raw
+        // padding here would journal the receipt without a transaction hash.
+        tx_hash: settle.transaction.trim().to_owned(),
         // The emptiness filter above already trims, and `payer_key` only
         // lowercases. Store the trimmed form so find_by_payer(clean_address)
         // can actually find this record.
@@ -835,13 +838,12 @@ async fn payment_gate_inner(
         };
         let receipt_error = if settle.network != requirements.network {
             Some("Settlement receipt network does not match the selected payment option")
-        } else if durable.is_some() && {
-            let tx = settle.transaction.strip_prefix("0x");
-            detail_error.is_some()
-                || !tx.is_some_and(|digits| {
-                    digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit())
-                })
-        } {
+        } else if durable.is_some()
+            && (detail_error.is_some() || !is_transaction_hash(&settle.transaction))
+        {
+            // Same predicate as the ledger path below: the journal is keyed by
+            // the same hash, so a shape the ledger accepts must not be refused
+            // here for a reason the ledger does not share (surrounding space).
             Some("Settlement receipt does not match the journaled authorization")
         } else if settle.transaction.trim().is_empty() {
             Some("Settlement receipt is missing a transaction ID")
@@ -1502,6 +1504,42 @@ mod tests {
             1,
             "a settle payer with surrounding whitespace must be stored trimmed, \
              otherwise find_by_payer with the clean address misses the record"
+        );
+    }
+
+    #[test]
+    fn settle_transaction_is_stored_trimmed_so_the_journal_can_name_it() {
+        use crate::settlement_ledger::SettlementLedger;
+
+        const HASH: &str = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let ledger = SettlementLedger::new(100);
+        let req = requirements();
+        let settle = SettleResponse {
+            success: true,
+            error_reason: None,
+            error_message: None,
+            payer: Some("0xabc".to_owned()),
+            // A padded hash that is_transaction_hash() already accepts.
+            transaction: format!("  {HASH}  "),
+            network: req.network.clone(),
+            amount: Some(req.amount.clone()),
+        };
+        let payload = PaymentPayload {
+            x402_version: 2,
+            resource: None,
+            accepted: req.clone(),
+            payload: serde_json::Value::Null,
+            extensions: None,
+        };
+        let record = settlement_record(&req, Some("0xabc"), &settle);
+        // The durable journal names the transaction with normalized_hex(), which
+        // does not trim: storing the padded value journals NULL and the receipt
+        // can never be matched to its chain transaction.
+        assert_eq!(record.tx_hash, HASH);
+        record_local_settlement(&ledger, &payload, &req, record);
+        assert!(
+            ledger.get_by_network_tx(&req.network, HASH).is_some(),
+            "the trimmed hash must be the one the ledger can look up"
         );
     }
 

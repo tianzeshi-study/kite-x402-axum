@@ -53,6 +53,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `kite-x402-axum`: the durable settlement path refused a successful receipt
+  whose transaction hash carried surrounding whitespace, while the ledger-only
+  path accepted the same hash. `is_transaction_hash` trims and the inline copy
+  of that predicate in the durable branch did not, so an already-settled payment
+  was answered with a failure. The gate now uses the one shape predicate, and
+  the recorded hash is stored trimmed, because the journal normalizes it
+  through `normalized_hex`, which does not trim: a padded hash was journaled as
+  `NULL` and the record could never be matched to its chain transaction.
 - `service` reconciliation script rejects boolean JSON-RPC response IDs, which
   Python otherwise compares equal to numeric request ID `1` and could misreport an
   untrusted RPC response as confirmed.
