@@ -273,6 +273,9 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
     abandoned; abandoned deliveries include retry exhaustion and queue-capacity
     drops. The snapshot contains no endpoint URLs or payment event data. Counters
     reset when the process restarts.
+- **`GET /metrics/prometheus`** serves process and payment metrics in Prometheus
+  text format, plus [reconciliation and webhook metrics](#reconciliation-alerts)
+  for the corresponding enabled features.
 
 ## Timeouts & Configuration
 
@@ -303,7 +306,7 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 | `FACILITATOR_VERIFY_RETRIES` | `0` | Retries for facilitator verify on transient failures. |
 | `FACILITATOR_VERIFY_BACKOFF_MS` | `150` | Backoff between verify retries in milliseconds. |
 | `FACILITATOR_SETTLE_RETRIES` | `0` | Must be 0 — settlement is never retried (indeterminate outcomes stay visible). |
-| `SETTLEMENT_QUERY_PORT` | Empty (off) | Enables [local settlement queries](#merchant-settlement-queries) on a separate IPv4 loopback port. |
+| `SETTLEMENT_QUERY_PORT` | Empty (off) | Enables [local settlement queries](#merchant-settlement-queries) on a separate IPv4 loopback port; must differ from `PORT`. |
 | `SETTLEMENT_DATABASE_URL` | Empty (off) | PostgreSQL connection URL for the [shared settlement journal](#durable-settlement-and-automatic-reconciliation). |
 | `SETTLEMENT_MAINNET_RPC_URL` / `SETTLEMENT_TESTNET_RPC_URL` | Kite public RPCs | Optional trusted JSON-RPC endpoints for automatic reconciliation. |
 | `FACILITATOR_HEALTH_INTERVAL_SECS` | Empty (off) | Background facilitator probe interval; 1..=86400 enables, 0 or empty keeps live per-request probes. |
@@ -587,7 +590,10 @@ SDK-disagreement decision that may need revisiting, a live testnet run, etc.).
 ### Merchant settlement queries
 
 Set `SETTLEMENT_QUERY_PORT=8412` to enable the query listener on
-`127.0.0.1:8412`. This also enables in-memory recording when the database
+`127.0.0.1:8412`. It must differ from `PORT`: the gate already binds
+`0.0.0.0:PORT`, which covers loopback, so a shared number cannot bind and the
+service now refuses to start with a message naming both variables instead of a
+socket error. This also enables in-memory recording when the database
 URL is unset. Use the numeric address in requests. The
 listener only accepts the configured loopback address and port as the HTTP
 host. In a container, run the query from within its network namespace. Local
@@ -597,11 +603,22 @@ only in a trusted network namespace.
 ```sh
 curl --fail-with-body 'http://127.0.0.1:8412/settlements?limit=20'
 curl --fail-with-body "http://127.0.0.1:8412/settlements/eip155:2368/$TX_HASH"
+curl --fail-with-body 'http://127.0.0.1:8412/settlements?status=settling&since=1700000000&before=1700086400'
+curl --fail-with-body 'http://127.0.0.1:8412/settlements/id/42'
 ```
 
 `GET /settlements` returns a JSON array, newest entries first. `limit` defaults
-to 20 and accepts 1 through 100. `GET /settlements/{network}/{transaction}`
-returns one record for an `eip155` chain ID and a 32-byte `0x` transaction hash.
+to 20 and accepts 1 through 100. Filter by an exact `status` and by Unix
+timestamps in whole seconds with `since` (inclusive) and `before` (exclusive).
+The filters apply before `limit`, using the record's `timestamp_secs`. In
+PostgreSQL mode this is the last status update time. In memory it is the
+time the outcome was recorded. Memory mode lists `reported_success` and
+`unconfirmed`. PostgreSQL mode lists the statuses in the table below.
+
+`GET /settlements/{network}/{transaction}` returns one record for an `eip155`
+chain ID and a 32-byte `0x` transaction hash. With PostgreSQL,
+`GET /settlements/id/{id}` looks up the stable numeric ID returned by the list,
+including attempts whose transaction hash is still unknown.
 Invalid input returns `400`, an unrecognized host returns `403`, and a missing
 record returns `404`. Responses use `Cache-Control: no-store`.
 
@@ -635,9 +652,15 @@ The ledger retains up to 5,000 entries per process and clears on restart.
 Requests that never reach settlement create no record. To disable recording
 and querying, unset the port and restart the service.
 
-`GET /settlements/summary` returns success and failure counts and exact
-settled volumes. Every `volumes` entry has `network`, `asset` and a decimal
-`amount_atomic` string. A volume is reported in its own token's atomic units.
+`GET /settlements/summary` includes `status_counts` with separate counts for
+each status. In PostgreSQL mode `failed_count` counts `upstream_failed`,
+`canceled`, and `transfer_mismatch`. Attempts in `settling` appear in
+`status_counts.settling` while they await a result. In memory mode
+`failed_count` retains its original meaning and counts all `unconfirmed`
+records. Use `status_counts.confirmed` for the count backed by chain proof.
+`successful_count` and `volumes` include both `reported_success` and
+`confirmed`. Every `volumes` entry has `network`, `asset` and a decimal
+`amount_atomic` string in that token's atomic units.
 
 ### Durable settlement and automatic reconciliation
 
@@ -686,6 +709,36 @@ separate schema and mock upstream, facilitator, and RPC endpoints:
 ```sh
 SETTLEMENT_TEST_DATABASE_URL=postgres://kite:password@127.0.0.1:5432/kite \
   cargo test -p kite-x402-service --locked --test e2e durable_settlement -- --ignored
+```
+
+### Reconciliation alerts
+
+Scrape `/metrics/prometheus` on each service replica. Use one Prometheus `job`
+per logical service and shared settlement schema. The example rules group by
+`job` and use the maximum age across replicas because they share the same journal.
+
+With `SETTLEMENT_DATABASE_URL` configured, the service samples PostgreSQL
+every five seconds in the background. The scrape reads the cached sample.
+
+| Metric | Meaning |
+| --- | --- |
+| `kite_x402_reconciliation_pending` | Number of journal records in `settling`. |
+| `kite_x402_reconciliation_oldest_pending_age_seconds` | Seconds since the oldest pending attempt entered `settling`, or zero when the queue is empty. Records created before this metric use their last status update as an estimate. |
+| `kite_x402_reconciliation_snapshot_up` | `1` after a successful database sample and `0` before the first sample or after a collection failure. The pending count and age are omitted when this is `0`. |
+| `kite_x402_reconciliation_rpc_errors_total` | Process-local counter of background reconciliation scans that failed to query or validate chain RPC data. |
+| `kite_x402_webhook_abandoned_total` | Process-local counter of deliveries abandoned after retry exhaustion or a queue capacity drop. Exposed when `WEBHOOK_URLS` is configured. |
+
+Add [`monitoring/alerts.yml`](monitoring/alerts.yml) to Prometheus `rule_files`
+and configure an Alertmanager receiver for notifications. The example rules
+fire when the oldest pending settlement stays above 15 minutes for 5 minutes,
+or when any webhook delivery has been abandoned in the past 10 minutes. Adjust
+the time thresholds for your deployment. If the settlement alert fires, list
+the affected records with `GET /settlements?status=settling` on the local
+settlement query port and check the reconciliation worker logs.
+
+```sh
+promtool check rules monitoring/alerts.yml
+promtool test rules monitoring/alerts.test.yml
 ```
 
 ### Paying the service end to end, no Passport agent needed

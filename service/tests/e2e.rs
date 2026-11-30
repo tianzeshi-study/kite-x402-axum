@@ -346,6 +346,41 @@ fn webhook_env(mocks: &Mocks, url: String) -> Vec<(String, String)> {
     env
 }
 
+fn prometheus_sample(body: &str, name: &str) -> Option<u64> {
+    body.lines()
+        .filter_map(|line| line.split_once(' '))
+        .find_map(|(metric, value)| (metric == name).then(|| value.parse().unwrap()))
+}
+
+async fn wait_for_prometheus(svc: &Service, matches: impl Fn(&str) -> bool) -> String {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        let text = svc.get("/metrics/prometheus").await.text().await.unwrap();
+        if matches(&text) {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "unexpected metrics:\n{text}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn prometheus_counts_webhook_delivery_abandoned_after_failure() {
+    const METRIC: &str = "kite_x402_webhook_abandoned_total";
+    let mocks = Mocks::start().await;
+    let (url, receiver) = start_webhook_receiver(true).await;
+    let mut env = webhook_env(&mocks, url);
+    env.push(("WEBHOOK_MAX_RETRIES".into(), "0".into()));
+    let svc = Service::start(env).await;
+
+    let text = svc.get("/metrics/prometheus").await.text().await.unwrap();
+    assert_eq!(prometheus_sample(&text, METRIC), Some(0));
+    assert_eq!(svc.pay_get("/v1/forecast").await.status(), 200);
+    let text = wait_for_prometheus(&svc, |text| prometheus_sample(text, METRIC) == Some(1)).await;
+    assert!(text.contains(&format!("# TYPE {METRIC} counter\n")));
+    assert_eq!(receiver.requests.lock().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn webhook_events_are_signed_retried_and_isolated_from_payment_responses() {
     let mocks = Mocks::start().await;
@@ -998,6 +1033,24 @@ fn settlement_queries_refuse_invalid_listener_ports() {
     }
 }
 
+#[test]
+fn settlement_queries_refuse_to_share_the_gate_port() {
+    // The gate binds 0.0.0.0:PORT, which already covers loopback, so a query
+    // listener on the same number can never bind. The process must say that up
+    // front instead of failing as a socket error after the gate is listening.
+    let (status, stderr) = run_expecting_failure(vec![
+        ("PAY_TO", PAY_TO),
+        ("UPSTREAM_URL", "http://127.0.0.1:1"),
+        ("PORT", "8402"),
+        ("SETTLEMENT_QUERY_PORT", "8402"),
+    ]);
+    assert!(!status.success(), "a shared port must refuse to start");
+    assert!(
+        stderr.contains("SETTLEMENT_QUERY_PORT must differ from PORT (8402)"),
+        "{stderr}"
+    );
+}
+
 #[tokio::test]
 async fn settlement_queries_are_disabled_on_the_payment_port() {
     let mocks = Mocks::start().await;
@@ -1116,9 +1169,51 @@ async fn settlement_queries_show_recent_and_hash_indexed_attempts() {
         ["verify", "upstream", "settle", "verify", "upstream", "settle"]
     );
 
+    let timestamp = stored["timestamp_secs"].as_u64().unwrap();
+    let successful = svc
+        .http
+        .get(format!(
+            "{recent_url}?status=reported_success&since={timestamp}&before={}&limit=1",
+            timestamp + 1,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(successful, json!([stored]));
+    let summary = svc
+        .http
+        .get(format!("{recent_url}/summary"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(summary["status_counts"]["unconfirmed"], 1);
+    assert_eq!(summary["status_counts"]["reported_success"], 1);
+    assert_eq!(summary["status_counts"]["confirmed"], 0);
+    assert_eq!(
+        svc.http
+            .get(format!("{recent_url}/id/1"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404,
+    );
+
     for url in [
         format!("{recent_url}?limit=0"),
         format!("{recent_url}?limit=101"),
+        format!("{recent_url}?since=10&before=10"),
+        format!("{recent_url}?since=-1"),
+        format!("{recent_url}?before=253402300800"),
+        format!("{recent_url}?status=verifying"),
+        format!("{recent_url}/id/0"),
+        format!("{recent_url}/id/invalid"),
         format!("{recent_url}/eip155:2368/bad-hash"),
     ] {
         assert_eq!(svc.http.get(url).send().await.unwrap().status(), 400);
@@ -1168,7 +1263,11 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rpc_url = format!("http://{}", rpc_listener.local_addr().unwrap());
     let chain_has_payment = Arc::new(AtomicBool::new(false));
-    let rpc = Router::new().route("/", post(|State(has_payment): State<Arc<AtomicBool>>, Json(req): Json<Value>| async move {
+    let rpc_unavailable = Arc::new(AtomicBool::new(false));
+    let rpc = Router::new().route("/", post(|State((has_payment, unavailable)): State<(Arc<AtomicBool>, Arc<AtomicBool>)>, Json(req): Json<Value>| async move {
+        if unavailable.load(Ordering::SeqCst) {
+            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+        }
         let signer_topic = format!("0x{:0>64}", &SIGNER[2..]);
         let pay_to = PAY_TO.to_ascii_lowercase();
         let pay_to_topic = format!("0x{:0>64}", &pay_to[2..]);
@@ -1208,8 +1307,8 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
                 ]}),
             _ => panic!("unexpected RPC method: {method}"),
         };
-        Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
-    })).with_state(Arc::clone(&chain_has_payment));
+        (StatusCode::OK, Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result})))
+    })).with_state((Arc::clone(&chain_has_payment), Arc::clone(&rpc_unavailable)));
     let rpc_task = tokio::spawn(async move { axum::serve(rpc_listener, rpc).await.unwrap() });
 
     let mocks = Mocks::start().await;
@@ -1273,6 +1372,37 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     statuses.sort_unstable();
     assert_eq!(statuses, [402, 409]);
     assert_eq!(mocks.timeline(), ["verify", "upstream", "settle"]);
+    let recent_url = format!("http://127.0.0.1:{query_a}/settlements");
+    let pending = a
+        .http
+        .get(format!("{recent_url}?status=settling"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0]["status"], "settling");
+    assert!(pending[0]["transaction"].is_null());
+    assert_eq!(pending[0]["reconciliation"]["amount_atomic"], AMOUNT);
+    let attempt_url = format!("{recent_url}/id/{}", pending[0]["id"].as_i64().unwrap());
+    let by_id = a.http.get(&attempt_url).send().await.unwrap();
+    assert_eq!(by_id.headers()["cache-control"], "no-store");
+    assert_eq!(by_id.json::<Value>().await.unwrap(), pending[0]);
+    let pending_summary = a
+        .http
+        .get(format!("{recent_url}/summary"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(pending_summary["status_counts"]["settling"], 1);
+    assert_eq!(pending_summary["status_counts"]["confirmed"], 0);
+    assert_eq!(pending_summary["failed_count"], 0);
+    assert_eq!(pending_summary["successful_count"], 0);
     wait_for_webhook_count(&receiver, 1).await;
     {
         let requests = receiver.requests.lock().unwrap();
@@ -1296,17 +1426,47 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     assert!(paid_task.await.unwrap().is_err());
     drop(a);
     chain_has_payment.store(true, Ordering::SeqCst);
-    // Simulate the passage of a worker retry lease, with both service processes down.
+    rpc_unavailable.store(true, Ordering::SeqCst);
+    // Age the pending attempts while both replicas are down, including one
+    // legacy attempt with no separate settlement start time.
     let journal = sqlx::PgPool::connect(db_url.as_str()).await.unwrap();
     let scheduled = sqlx::query(
-        "UPDATE kite_x402_settlement_v1 SET next_check_at = NOW() WHERE state = 'settling'",
+        "UPDATE kite_x402_settlement_v1 SET next_check_at = NOW(),
+         settlement_started_at = CASE WHEN nonce = $1 THEN NULL ELSE NOW() - INTERVAL '20 minutes' END,
+         updated_at = CASE WHEN nonce = $1 THEN NOW() - INTERVAL '16 minutes' ELSE NOW() END
+         WHERE state = 'settling'",
     )
+    .bind(format!("0x{:064x}", 17))
     .execute(&journal)
     .await
     .unwrap();
     assert_eq!(scheduled.rows_affected(), 2);
     let restarted = Service::start(settings(port_a, query_a, "500")).await;
-    let recent_url = format!("http://127.0.0.1:{query_a}/settlements");
+    let metrics = wait_for_prometheus(&restarted, |text| {
+        prometheus_sample(text, "kite_x402_reconciliation_pending") == Some(2)
+            && prometheus_sample(text, "kite_x402_reconciliation_rpc_errors_total") == Some(2)
+    })
+    .await;
+    assert_eq!(
+        prometheus_sample(&metrics, "kite_x402_reconciliation_snapshot_up"),
+        Some(1)
+    );
+    assert!(
+        prometheus_sample(
+            &metrics,
+            "kite_x402_reconciliation_oldest_pending_age_seconds"
+        )
+        .unwrap()
+            >= 1200
+    );
+    rpc_unavailable.store(false, Ordering::SeqCst);
+    // Expire the retry lease to exercise recovery without waiting 90 seconds.
+    sqlx::query(
+        "UPDATE kite_x402_settlement_v1 SET next_check_at = NOW() WHERE state = 'settling'",
+    )
+    .execute(&journal)
+    .await
+    .unwrap();
     let entries = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             let entries = restarted
@@ -1328,6 +1488,57 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     .unwrap();
     assert!(entries.iter().any(|entry| entry["transaction"] == TX_HASH));
     assert!(entries.iter().all(|entry| entry["amount_atomic"] == AMOUNT));
+    let metrics = wait_for_prometheus(&restarted, |text| {
+        prometheus_sample(text, "kite_x402_reconciliation_pending") == Some(0)
+    })
+    .await;
+    assert_eq!(
+        prometheus_sample(
+            &metrics,
+            "kite_x402_reconciliation_oldest_pending_age_seconds"
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        prometheus_sample(&metrics, "kite_x402_reconciliation_rpc_errors_total"),
+        Some(2)
+    );
+    let confirmed = restarted
+        .http
+        .get(&attempt_url)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(confirmed["id"], pending[0]["id"]);
+    assert_eq!(confirmed["status"], "confirmed");
+    assert_eq!(confirmed["transaction"], TX_HASH);
+    let timestamp = confirmed["timestamp_secs"].as_u64().unwrap();
+    let filtered = restarted
+        .http
+        .get(format!(
+            "{recent_url}?status=confirmed&since={timestamp}&before={}",
+            timestamp + 1,
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json::<Vec<Value>>()
+        .await
+        .unwrap();
+    assert!(filtered.contains(&confirmed));
+    let no_longer_pending = restarted
+        .http
+        .get(format!("{recent_url}?status=settling"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(no_longer_pending, json!([]));
     for payment in [first, second] {
         let response = restarted
             .http
@@ -1348,6 +1559,9 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
         .await
         .unwrap();
     assert_eq!(summary["successful_count"], 2);
+    assert_eq!(summary["status_counts"]["settling"], 0);
+    assert_eq!(summary["status_counts"]["reported_success"], 0);
+    assert_eq!(summary["status_counts"]["confirmed"], 2);
     assert_eq!(
         summary["volumes"][0]["amount_atomic"],
         "40000000000000000000"
@@ -1357,6 +1571,42 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
         mocks.timeline(),
         ["verify", "upstream", "settle", "verify", "upstream", "settle"]
     );
+
+    // A successful facilitator receipt is tracked separately from the two
+    // attempts the reconciliation worker confirmed with chain proof.
+    chain_has_payment.store(false, Ordering::SeqCst);
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true,
+        "network": req.network,
+        "transaction": format!("0x{:064x}", 19),
+        "payer": SIGNER,
+        "amount": AMOUNT,
+    })));
+    let receipt = restarted
+        .http
+        .get(restarted.url(path))
+        .header("PAYMENT-SIGNATURE", signed(19))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(receipt.status(), 200);
+    let summary = restarted
+        .http
+        .get(format!("{recent_url}/summary"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(summary["status_counts"]["reported_success"], 1);
+    assert_eq!(summary["status_counts"]["confirmed"], 2);
+    assert_eq!(summary["successful_count"], 3);
+    assert_eq!(
+        summary["volumes"][0]["amount_atomic"],
+        "60000000000000000000"
+    );
+
     drop(restarted);
     journal.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
@@ -1531,6 +1781,76 @@ async fn an_invalid_successful_settlement_receipt_withholds_the_upstream_data() 
     assert_eq!(metrics.settlements_failed, invalid_receipts.len() as u64);
     assert_eq!(mocks.upstream.count(), invalid_receipts.len());
     assert_eq!(mocks.facilitator.settle_count(), invalid_receipts.len());
+}
+
+#[tokio::test]
+async fn settlement_receipt_must_match_the_selected_amount_and_verified_payer() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.push(("EXTRA_PAYMENT_OPTIONS".into(), "mainnet:$0.05".into()));
+    let svc = Service::start(env).await;
+    let challenge = svc.get("/v1/forecast").await;
+    let challenge = header_json(&challenge, "payment-required");
+    let chosen: PaymentRequirements =
+        serde_json::from_value(challenge["accepts"][1].clone()).unwrap();
+    let payment = payment_header(&chosen);
+
+    let cases = [
+        (
+            "different amount",
+            json!({"amount": "1", "payer": PAYER}),
+            false,
+        ),
+        ("invalid amount", json!({"amount": "invalid"}), false),
+        (
+            "different payer",
+            json!({"amount": chosen.amount, "payer": PAY_TO}),
+            false,
+        ),
+        (
+            "equivalent values",
+            json!({"amount": format!("0{}", chosen.amount), "payer": PAYER.to_ascii_lowercase()}),
+            true,
+        ),
+        (
+            "amount with surrounding whitespace",
+            json!({"amount": format!(" {} ", chosen.amount), "payer": PAYER}),
+            true,
+        ),
+        ("omitted optional fields", json!({}), true),
+    ];
+    for (case, mut reported, success) in cases {
+        reported["success"] = json!(true);
+        reported["network"] = json!(chosen.network);
+        reported["transaction"] = json!(TX_HASH);
+        mocks.facilitator.set_settle(Reply::Json(reported));
+        let response = svc
+            .http
+            .get(svc.url("/v1/forecast"))
+            .header("PAYMENT-SIGNATURE", &payment)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), if success { 200 } else { 402 }, "{case}");
+        let receipt = header_json(&response, "payment-response");
+        assert_eq!(receipt["success"], success, "{case}");
+        if success {
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({"upstream": true})
+            );
+        } else {
+            assert_eq!(receipt["errorReason"], "invalid_settlement_receipt");
+            assert_eq!(receipt["transaction"], TX_HASH);
+            assert_eq!(response.json::<Value>().await.unwrap(), json!({}));
+        }
+    }
+
+    let metrics: kite_x402_axum::PaymentMetricsSnapshot =
+        svc.get("/metrics/x402").await.json().await.unwrap();
+    assert_eq!(metrics.settlements_success, 3);
+    assert_eq!(metrics.settlements_failed, 3);
 }
 
 #[tokio::test]
@@ -4031,4 +4351,96 @@ fn refuses_invalid_webhook_configuration() {
         !stderr.contains("too-short"),
         "the secret must not be echoed"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Prometheus exposition (/metrics/prometheus)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn prometheus_endpoint_is_free_typed_and_reflects_traffic() {
+    let mocks = Mocks::start().await;
+    let svc = Service::start(Service::base_env(&mocks, free_port())).await;
+
+    assert_eq!(svc.get("/v1/forecast").await.status(), 402);
+    assert_eq!(svc.pay_get("/v1/forecast").await.status(), 200);
+
+    // Payment counters must agree with the JSON endpoint (read first; the
+    // payment counters are not touched by diagnostics requests).
+    let json = svc
+        .get("/metrics/x402")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let challenges = json["challenges_total"].as_u64().unwrap();
+    let settled = json["settlements_success"].as_u64().unwrap();
+    assert!(challenges >= 1 && settled == 1, "{json}");
+
+    let resp = svc.get("/metrics/prometheus").await;
+    assert_eq!(resp.status(), 200, "diagnostics are free");
+    assert_eq!(
+        resp.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    assert_eq!(resp.headers()["cache-control"], "no-store");
+    let text = resp.text().await.unwrap();
+
+    assert!(!text.contains("kite_x402_reconciliation_"));
+    assert!(!text.contains("kite_x402_webhook_abandoned_total"));
+
+    assert!(
+        text.contains(&format!(
+            "kite_x402_settlements_total{{result=\"success\"}} {settled}\n"
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("kite_x402_challenges_total {challenges}\n")),
+        "{text}"
+    );
+    // Process counters from the service: the paid call and its challenge(s)
+    // were all counted, and the types are declared.
+    assert!(text.contains("# TYPE kite_x402_service_requests_total counter\n"));
+    assert!(text.contains("# TYPE kite_x402_service_active_requests gauge\n"));
+    let sample = |name: &str| -> u64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .parse()
+            .unwrap()
+    };
+    assert!(sample("kite_x402_service_requests_total") >= 3);
+    assert!(sample("kite_x402_service_paid_challenges_total") >= 1);
+
+    // Every non-comment line is `name[{labels}] <number>`.
+    for line in text.lines().filter(|l| !l.starts_with('#')) {
+        let value = line.rsplit(' ').next().unwrap();
+        assert!(value.parse::<i64>().is_ok(), "bad sample line: {line}");
+    }
+    // One TYPE line per family, no duplicates.
+    let mut families: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("# TYPE "))
+        .map(|l| l.split(' ').next().unwrap())
+        .collect();
+    let total = families.len();
+    families.sort_unstable();
+    families.dedup();
+    assert_eq!(families.len(), total, "duplicate metric family");
+}
+
+#[tokio::test]
+async fn the_json_metrics_endpoints_are_unchanged() {
+    let mocks = Mocks::start().await;
+    let svc = Service::start(Service::base_env(&mocks, free_port())).await;
+    let json = svc.get("/metrics").await.json::<Value>().await.unwrap();
+    assert_eq!(json["status"], "ok");
+    let payments = svc
+        .get("/metrics/x402")
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(payments.get("settlements_success").is_some());
 }

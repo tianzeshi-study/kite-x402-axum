@@ -236,7 +236,8 @@ async fn main() {
         health::parse_interval(env::var("FACILITATOR_HEALTH_INTERVAL_SECS").ok().as_deref())
             .unwrap_or_else(|message| panic!("{message}"));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-    let settlement_port = settlement_query::configured_port().unwrap_or_else(|err| panic!("{err}"));
+    let settlement_port =
+        settlement_query::configured_port(port).unwrap_or_else(|err| panic!("{err}"));
     let durable_store = if env_or("SETTLEMENT_DATABASE_URL", "").is_empty() {
         None
     } else {
@@ -266,8 +267,13 @@ async fn main() {
             .clone()
             .map(settlement_query::Source::Local),
     };
-    if let Some(store) = durable_store {
-        tokio::spawn((*store).clone().run(shutdown_rx.clone()));
+    if let Some(store) = &durable_store {
+        let worker = Arc::clone(store);
+        let worker_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move { worker.run(worker_shutdown).await });
+        let collector = Arc::clone(store);
+        let collector_shutdown = shutdown_rx.clone();
+        tokio::spawn(async move { collector.run_metrics(collector_shutdown).await });
     }
 
     let health = health_info(chain, &price_usd);
@@ -430,6 +436,18 @@ async fn main() {
             axum::routing::get(metrics_endpoint).with_state(metrics_state),
         );
 
+    let prometheus_router = Router::new()
+        .route(
+            "/metrics/prometheus",
+            axum::routing::get(metrics_prometheus_endpoint),
+        )
+        .with_state(PrometheusState {
+            service: Arc::clone(&service_metrics),
+            payments: Arc::clone(&metrics),
+            durable_store,
+            webhooks: webhook_dispatcher,
+        });
+
     let security_enabled = match env::var("SECURITY_HEADERS_ENABLED") {
         Ok(v) => v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"),
         Err(_) => true,
@@ -463,6 +481,7 @@ async fn main() {
         )
         .merge(metrics_router)
         .merge(diag_router)
+        .merge(prometheus_router)
         .nest("/v1", paid)
         .fallback(not_found)
         .layer(middleware::from_fn_with_state(
@@ -614,6 +633,57 @@ impl ServiceMetrics {
             server_errors: AtomicU64::new(0),
             active_requests: AtomicI64::new(0),
         }
+    }
+
+    /// Renders the process counters in the Prometheus text exposition format.
+    pub fn to_prometheus(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let mut metric = |name: &str, kind: &str, help: &str, value: String| {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} {kind}");
+            let _ = writeln!(out, "{name} {value}");
+        };
+        metric(
+            "kite_x402_service_uptime_seconds",
+            "gauge",
+            "Seconds since the service started.",
+            self.start_time.elapsed().as_secs().to_string(),
+        );
+        metric(
+            "kite_x402_service_requests_total",
+            "counter",
+            "Requests received.",
+            self.total_requests.load(Ordering::SeqCst).to_string(),
+        );
+        metric(
+            "kite_x402_service_active_requests",
+            "gauge",
+            "Requests currently in flight.",
+            self.active_requests
+                .load(Ordering::SeqCst)
+                .max(0)
+                .to_string(),
+        );
+        metric(
+            "kite_x402_service_paid_challenges_total",
+            "counter",
+            "402 Payment Required challenges issued.",
+            self.paid_challenges.load(Ordering::SeqCst).to_string(),
+        );
+        metric(
+            "kite_x402_service_successful_requests_total",
+            "counter",
+            "Requests answered with a status below 400.",
+            self.successful_requests.load(Ordering::SeqCst).to_string(),
+        );
+        metric(
+            "kite_x402_service_server_errors_total",
+            "counter",
+            "Requests answered with a status of 500 or above.",
+            self.server_errors.load(Ordering::SeqCst).to_string(),
+        );
+        out
     }
 
     /// Returns a JSON snapshot of the current counters.
@@ -807,6 +877,79 @@ async fn livez(State(metrics): State<Arc<ServiceMetrics>>) -> Json<serde_json::V
         "status": "ok",
         "uptime_seconds": metrics.start_time.elapsed().as_secs(),
     }))
+}
+
+/// State for `/metrics/prometheus`.
+#[derive(Clone)]
+struct PrometheusState {
+    service: Arc<ServiceMetrics>,
+    payments: Arc<PaymentMetrics>,
+    durable_store: Option<Arc<durable_settlement::DurableStore>>,
+    webhooks: Option<Arc<WebhookDispatcher>>,
+}
+
+async fn metrics_prometheus_endpoint(State(state): State<PrometheusState>) -> Response {
+    tracing::debug!("Handling /metrics/prometheus request");
+    let mut body = format!(
+        "{}{}",
+        state.service.to_prometheus(),
+        state.payments.snapshot().to_prometheus()
+    );
+    let mut metric = |name: &str, kind: &str, help: &str, value: &dyn std::fmt::Display| {
+        use std::fmt::Write as _;
+        let _ = write!(
+            body,
+            "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
+        );
+    };
+    if let Some(store) = state.durable_store {
+        let (pending, rpc_scan_errors) = store.metrics();
+        metric(
+            "kite_x402_reconciliation_snapshot_up",
+            "gauge",
+            "Whether the latest PostgreSQL reconciliation metrics collection succeeded.",
+            &u8::from(pending.is_some()),
+        );
+        metric(
+            "kite_x402_reconciliation_rpc_errors_total",
+            "counter",
+            "Background reconciliation scans that failed while querying or validating chain RPC data on this replica.",
+            &rpc_scan_errors,
+        );
+        if let Some(pending) = pending {
+            metric(
+                "kite_x402_reconciliation_pending",
+                "gauge",
+                "Attempts awaiting reconciliation in the shared PostgreSQL journal.",
+                &pending.count,
+            );
+            metric(
+                "kite_x402_reconciliation_oldest_pending_age_seconds",
+                "gauge",
+                "Seconds since the oldest pending attempt entered settlement, or zero when there is no pending attempt.",
+                &pending.oldest_age_seconds,
+            );
+        }
+    }
+    if let Some(dispatcher) = state.webhooks {
+        metric(
+            "kite_x402_webhook_abandoned_total",
+            "counter",
+            "Webhook deliveries abandoned on this replica after retry exhaustion or a full queue.",
+            &dispatcher.metrics_snapshot().abandoned_total,
+        );
+    }
+    (
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                kite_x402_axum::PROMETHEUS_CONTENT_TYPE,
+            ),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn metrics_endpoint(

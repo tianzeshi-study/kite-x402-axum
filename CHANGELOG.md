@@ -56,6 +56,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `service` reconciliation script rejects boolean JSON-RPC response IDs, which
+  Python otherwise compares equal to numeric request ID `1` and could misreport an
+  untrusted RPC response as confirmed.
+- `service`: `SETTLEMENT_QUERY_PORT` equal to `PORT` is now refused at startup.
+  The gate binds `0.0.0.0:PORT`, which already covers loopback, so the query
+  listener could never take the same number: the process died on the second
+  `bind` with an `EADDRINUSE` that named neither variable. The port is now
+  validated where it is read and the message shows both binds. The end-to-end
+  test that picks two ports already had to loop until they differed; the
+  configuration is now explicit about it.
+- `kite-x402-axum`: the payment gate rejects successful settlement receipts
+  whose reported amount differs from the selected quote or whose reported payer
+  conflicts with the verified payer, including without a durable ledger.
 - README: `FACILITATOR_HEALTH_INTERVAL_SECS` accepts `1..=86400`, not
   `60..=86400`.
 - `service` now declares the workspace license.
@@ -68,6 +81,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `kite-x402-axum`: `CorsSecurityGuard` now advertises the legacy `X-PAYMENT`
   header in `Access-Control-Allow-Headers`, and sends `Vary: Origin` whenever it
   echoes the caller's origin.
+- `kite-x402-axum`: when a settlement ledger is configured, a settlement
+  receipt whose `transaction` is not `0x` plus 64 hex digits is now recorded as
+  `invalid_settlement_receipt` instead of claiming a successful settlement
+  under a key no chain transaction can match. The ledger indexes records by
+  that string, so the shape only matters once a ledger is present; without one
+  the receipt is still echoed untouched.
 
 ### Removed
 

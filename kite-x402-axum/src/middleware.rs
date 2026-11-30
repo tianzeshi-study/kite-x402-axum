@@ -283,6 +283,23 @@ fn forwarded_scheme(req: &Request) -> Option<&'static str> {
     }
 }
 
+/// Whether `value` is a 32-byte hash in `0x` form: the prefix plus exactly 64
+/// hex digits, surrounding whitespace ignored.
+///
+/// The settlement ledger keys each successful record by network plus this
+/// string, so a receipt that carries anything else — "settled", "pending" or a
+/// truncated hash — would occupy a key that can never match a chain
+/// transaction. The gate therefore only enforces the shape when a ledger is
+/// configured: with no ledger the string is echoed back untouched (callers and
+/// the kx402 client contract rely on that pass-through), while with a ledger
+/// the attempt is recorded as unconfirmed instead of poisoning the index.
+fn is_transaction_hash(value: &str) -> bool {
+    let Some(hex) = value.trim().strip_prefix("0x") else {
+        return false;
+    };
+    hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn unix_now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -361,7 +378,10 @@ fn settlement_record(
     };
     SettlementRecord {
         tx_hash: settle.transaction.clone(),
-        payer: payer.to_owned(),
+        // The emptiness filter above already trims, and `payer_key` only
+        // lowercases. Store the trimmed form so find_by_payer(clean_address)
+        // can actually find this record.
+        payer: payer.trim().to_owned(),
         pay_to: requirements.pay_to.clone(),
         amount: atomic_amount(requirements, settle),
         asset: requirements.asset.to_ascii_lowercase(),
@@ -785,24 +805,50 @@ async fn payment_gate_inner(
     });
 
     if settle.success {
+        let expected_payer = durable
+            .as_ref()
+            .map(|payment| payment.details.payer.as_str())
+            .or_else(|| {
+                verify
+                    .payer
+                    .as_deref()
+                    .filter(|payer| !payer.trim().is_empty())
+            });
+        // Durable settlement already requires the authorization amount to match this option.
+        // Normalize both sides before comparing: `atomic_amount` already trims and
+        // canonicalizes the receipt amount, so a receipt reporting " 500 " for a
+        // "500" option must be accepted just as "0500" is. Comparing the raw
+        // strings here would reject an otherwise valid settlement with a 402.
+        let detail_error = if settle.amount.as_deref().is_some_and(|amount| {
+            decimal_uint256(amount.trim()).as_deref() != Some(requirements.amount.as_str())
+        }) {
+            Some("Settlement receipt amount does not match the selected payment option")
+        } else if settle
+            .payer
+            .as_deref()
+            .zip(expected_payer)
+            .is_some_and(|(reported, expected)| !reported.eq_ignore_ascii_case(expected))
+        {
+            Some("Settlement receipt payer does not match the verified payment")
+        } else {
+            None
+        };
         let receipt_error = if settle.network != requirements.network {
             Some("Settlement receipt network does not match the selected payment option")
-        } else if durable.as_ref().is_some_and(|payment| {
+        } else if durable.is_some() && {
             let tx = settle.transaction.strip_prefix("0x");
-            !tx.is_some_and(|digits| {
-                digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit())
-            }) || settle.amount.as_deref().is_some_and(|amount| {
-                decimal_uint256(amount).as_deref() != Some(&payment.details.amount_atomic)
-            }) || settle
-                .payer
-                .as_deref()
-                .is_some_and(|payer| !payer.eq_ignore_ascii_case(&payment.details.payer))
-        }) {
+            detail_error.is_some()
+                || !tx.is_some_and(|digits| {
+                    digits.len() == 64 && digits.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+        } {
             Some("Settlement receipt does not match the journaled authorization")
         } else if settle.transaction.trim().is_empty() {
             Some("Settlement receipt is missing a transaction ID")
+        } else if cfg.settlement_ledger.is_some() && !is_transaction_hash(&settle.transaction) {
+            Some("Settlement receipt transaction ID is not a 32-byte 0x hash")
         } else {
-            None
+            detail_error
         };
         if let Some(message) = receipt_error {
             // Preserve the reported network and transaction for reconciliation.
@@ -948,7 +994,9 @@ async fn payment_gate_inner(
 /// 5. If it answers `< 400`, `/settle` is called. With a durable store, the
 ///    EIP-3009 identity is reserved across replicas, and the settlement intent
 ///    is journaled before the facilitator request. A successful receipt must
-///    identify the selected network and carry a nonblank transaction ID. It
+///    identify the selected network and carry a nonblank transaction ID —
+///    and, when a settlement ledger is configured, a full 32-byte `0x` hash,
+///    since that is the key the ledger indexes on. It
 ///    is attached as `PAYMENT-RESPONSE` and `Cache-Control` gets `private`
 ///    merged in. On failure, a `402` with `PAYMENT-RESPONSE` (`success: false`)
 ///    is returned instead of the handler's response.
@@ -1302,6 +1350,31 @@ mod tests {
     }
 
     #[test]
+    fn a_transaction_hash_must_be_a_full_32_byte_hex_id() {
+        assert!(is_transaction_hash(
+            "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+        ));
+        assert!(is_transaction_hash(
+            "0xDEADBEEFdeadbeefDEADBEEFdeadbeefDEADBEEFdeadbeefDEADBEEFdeadbeef"
+        ));
+        assert!(is_transaction_hash(
+            "  0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef  "
+        ));
+        // What a facilitator actually sends when it cannot name a transaction.
+        for rejected in [
+            "settled",
+            "pending",
+            "0x",
+            "0xdeadbeef",
+            "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+            "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeeg",
+            "0Xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        ] {
+            assert!(!is_transaction_hash(rejected), "accepted {rejected:?}");
+        }
+    }
+
+    #[test]
     fn atomic_amount_preserves_uint256_and_falls_back_without_a_sentinel() {
         let mut req = requirements();
         let advertised = req.amount.clone();
@@ -1394,6 +1467,41 @@ mod tests {
             ledger.get_by_network_tx(&clean_network, "0xdead").is_some(),
             "a settle network with surrounding whitespace must be stored trimmed, \
              otherwise the same network produces two different ledger identities"
+        );
+    }
+
+    #[test]
+    fn settle_payer_is_trimmed_before_it_becomes_a_ledger_key() {
+        use crate::settlement_ledger::SettlementLedger;
+
+        let ledger = SettlementLedger::new(100);
+        let req = requirements();
+        let settle = SettleResponse {
+            success: false,
+            error_reason: Some("boom".to_owned()),
+            error_message: None,
+            payer: Some("  0xABC  ".to_owned()),
+            transaction: "0xdead".to_owned(),
+            network: req.network.clone(),
+            amount: None,
+        };
+        let payload = PaymentPayload {
+            x402_version: 2,
+            resource: None,
+            accepted: req.clone(),
+            payload: serde_json::Value::Null,
+            extensions: None,
+        };
+        let record = settlement_record(&req, Some("0xabc"), &settle);
+        record_local_settlement(&ledger, &payload, &req, record);
+
+        // payer_key() only lowercases; it does not trim. Looking up the clean
+        // address must still find the record.
+        assert_eq!(
+            ledger.find_by_payer("0xabc").len(),
+            1,
+            "a settle payer with surrounding whitespace must be stored trimmed, \
+             otherwise find_by_payer with the clean address misses the record"
         );
     }
 

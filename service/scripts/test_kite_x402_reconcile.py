@@ -47,6 +47,7 @@ class ReconciliationTests(unittest.TestCase):
             "eth_getLogs": {"result": [self.event]},
             "eth_getTransactionReceipt": {"result": self.receipt},
         }
+        self.response_ids = {}
         self.calls = {}
 
     def run_query(self, *extra):
@@ -55,7 +56,9 @@ class ReconciliationTests(unittest.TestCase):
             self.calls[method] = json["params"]
             reply = requests.Response()
             reply.status_code = 200
-            reply._content = encode_response(self.responses[method])
+            reply._content = encode_response(
+                self.responses[method], response_id=self.response_ids.get(method, 1)
+            )
             return reply
 
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -69,6 +72,30 @@ class ReconciliationTests(unittest.TestCase):
                 "--pay-to", PAYEE, "--nonce", NONCE, "--amount", "1000", *extra,
             ])
         return status, json.loads(stdout.getvalue() or "null"), stderr.getvalue()
+
+    def test_boolean_rpc_response_ids_are_rejected_for_every_method(self):
+        methods = (
+            "eth_chainId",
+            "eth_blockNumber",
+            "eth_call",
+            "eth_getLogs",
+            "eth_getTransactionReceipt",
+        )
+        for method in methods:
+            with self.subTest(method=method):
+                self.setUp()
+                self.response_ids[method] = True
+                status, result, errors = self.run_query()
+                self.assertEqual((status, result), (1, None))
+                self.assertIn(f"{method} returned an invalid RPC response", errors)
+
+    def test_integral_numeric_rpc_response_ids_remain_compatible(self):
+        for response_id in (1, 1.0):
+            with self.subTest(response_id=response_id):
+                self.setUp()
+                self.response_ids["eth_chainId"] = response_id
+                status, result, errors = self.run_query()
+                self.assertEqual((status, result["status"], errors), (0, "confirmed", ""))
 
     def test_transfer_log_indices_must_be_adjacent_when_provided(self):
         for lookup in ((), ("--transaction", TX)):
@@ -209,5 +236,5 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIn("--rpc-url or supply --transaction", errors)
 
 
-def encode_response(payload):
-    return json.dumps({"jsonrpc": "2.0", "id": 1, **payload}).encode()
+def encode_response(payload, *, response_id=1):
+    return json.dumps({"jsonrpc": "2.0", "id": response_id, **payload}).encode()

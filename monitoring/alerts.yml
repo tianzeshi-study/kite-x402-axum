@@ -1,0 +1,19 @@
+groups:
+  - name: kite-x402
+    rules:
+      - alert: KiteX402SettlementReconciliationStalled
+        expr: max by (job) (kite_x402_reconciliation_oldest_pending_age_seconds) > 900
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A Kite x402 settlement has awaited reconciliation for over 15 minutes."
+          description: "Check the local settlement query endpoint with status=settling and review the reconciliation RPC and worker logs."
+
+      - alert: KiteX402WebhookDeliveryAbandoned
+        expr: sum by (job) (increase(kite_x402_webhook_abandoned_total[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Kite x402 abandoned a payment webhook delivery in the last 10 minutes."
+          description: "Check the webhook receiver and service logs for retry exhaustion or queue capacity drops."

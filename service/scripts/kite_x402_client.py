@@ -325,7 +325,11 @@ def main() -> int:
         return 2
 
     if not args.quote_only:
-        account = Account.from_key(args.private_key)
+        try:
+            account = Account.from_key(args.private_key)
+        except ValueError:
+            print("error: invalid private key supplied via --private-key or X402_PRIVATE_KEY", file=sys.stderr)
+            return 2
         print(f"payer address: {account.address}")
 
     headers = {}

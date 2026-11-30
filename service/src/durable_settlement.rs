@@ -1,6 +1,10 @@
 //! Shared PostgreSQL settlement journal. SQL transitions fence replicas by ID.
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use kite_x402_axum::{
@@ -9,6 +13,7 @@ use kite_x402_axum::{
     },
     settlement_store::{SettlementStorageError, SettlementStore},
 };
+use serde::Serialize;
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
     ConnectOptions, PgPool, Row,
@@ -17,10 +22,17 @@ use tokio::sync::watch;
 
 use crate::chain_reconciliation::{normalized_hex, ChainRpc, ScanResult};
 
-#[derive(Clone)]
 pub(crate) struct DurableStore {
     pool: PgPool,
     rpc: ChainRpc,
+    pending_metrics: watch::Sender<Option<PendingMetrics>>,
+    rpc_scan_errors: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PendingMetrics {
+    pub(crate) count: i64,
+    pub(crate) oldest_age_seconds: i64,
 }
 
 impl fmt::Debug for DurableStore {
@@ -40,7 +52,26 @@ pub(crate) struct Attempt {
 }
 
 const COLUMNS: &str = "id, network, asset, payer, pay_to, nonce, amount_atomic::text AS amount, \
-                      state, transaction_hash, EXTRACT(EPOCH FROM updated_at)::bigint AS timestamp, scan_from";
+                      state, transaction_hash, FLOOR(EXTRACT(EPOCH FROM updated_at))::bigint AS timestamp, scan_from";
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct StatusCounts {
+    pub(crate) executing: u64,
+    pub(crate) settling: u64,
+    pub(crate) reported_success: u64,
+    pub(crate) confirmed: u64,
+    pub(crate) upstream_failed: u64,
+    pub(crate) canceled: u64,
+    pub(crate) transfer_mismatch: u64,
+    pub(crate) unconfirmed: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct QuerySummary {
+    #[serde(flatten)]
+    pub(crate) totals: LedgerSummary,
+    pub(crate) status_counts: StatusCounts,
+}
 
 impl Attempt {
     fn from_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
@@ -87,13 +118,97 @@ impl DurableStore {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(Self { pool, rpc })
+        Ok(Self {
+            pool,
+            rpc,
+            pending_metrics: watch::channel(None).0,
+            rpc_scan_errors: AtomicU64::new(0),
+        })
     }
 
-    pub(crate) async fn recent(&self, limit: i64) -> Result<Vec<Attempt>, sqlx::Error> {
-        let sql = format!("SELECT {COLUMNS} FROM kite_x402_settlement_v1 WHERE state <> 'verifying' ORDER BY updated_at DESC, id DESC LIMIT $1");
-        let rows = sqlx::query(&sql).bind(limit).fetch_all(&self.pool).await?;
+    pub(crate) fn metrics(&self) -> (Option<PendingMetrics>, u64) {
+        (
+            *self.pending_metrics.borrow(),
+            self.rpc_scan_errors.load(Ordering::Relaxed),
+        )
+    }
+
+    async fn collect_pending_metrics(&self) -> Result<PendingMetrics, sqlx::Error> {
+        // Older attempts lack a start time. Their last status update is the
+        // closest available estimate. Scan leases leave both times untouched.
+        let (count, oldest_age_seconds) = sqlx::query_as(
+            "SELECT COUNT(*), GREATEST(0, FLOOR(EXTRACT(EPOCH FROM
+                (NOW() - MIN(COALESCE(settlement_started_at, updated_at))))))::bigint
+             FROM kite_x402_settlement_v1 WHERE state = 'settling'",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(PendingMetrics {
+            count,
+            oldest_age_seconds,
+        })
+    }
+
+    pub(crate) async fn run_metrics(&self, mut shutdown: watch::Receiver<bool>) {
+        let mut interval = tokio::time::interval(Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown.wait_for(|stopping| *stopping) => return,
+                () = async {
+                    interval.tick().await;
+                    let snapshot = match tokio::time::timeout(Duration::from_secs(3), self.collect_pending_metrics()).await {
+                        Ok(Ok(metrics)) => Some(metrics),
+                        Ok(Err(error)) => {
+                            tracing::warn!(%error, "Could not collect reconciliation metrics");
+                            None
+                        }
+                        Err(_) => {
+                            tracing::warn!("Timed out collecting reconciliation metrics");
+                            None
+                        }
+                    };
+                    self.pending_metrics.send_replace(snapshot);
+                } => {}
+            }
+        }
+    }
+
+    pub(crate) async fn recent(
+        &self,
+        limit: i64,
+        status: Option<&str>,
+        since: Option<i64>,
+        before: Option<i64>,
+    ) -> Result<Vec<Attempt>, sqlx::Error> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM kite_x402_settlement_v1 WHERE state <> 'verifying'
+             AND ($2::text IS NULL OR state = $2)
+             AND ($3::bigint IS NULL OR updated_at >= to_timestamp($3::bigint::double precision))
+             AND ($4::bigint IS NULL OR updated_at < to_timestamp($4::bigint::double precision))
+             ORDER BY updated_at DESC, id DESC LIMIT $1"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(limit)
+            .bind(status)
+            .bind(since)
+            .bind(before)
+            .fetch_all(&self.pool)
+            .await?;
         rows.iter().map(Attempt::from_row).collect()
+    }
+
+    pub(crate) async fn by_id(&self, id: i64) -> Result<Option<Attempt>, sqlx::Error> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM kite_x402_settlement_v1 WHERE id = $1 AND state <> 'verifying'"
+        );
+        sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .as_ref()
+            .map(Attempt::from_row)
+            .transpose()
     }
 
     pub(crate) async fn by_transaction(
@@ -112,34 +227,53 @@ impl DurableStore {
             .transpose()
     }
 
-    pub(crate) async fn summary(&self) -> Result<LedgerSummary, sqlx::Error> {
+    pub(crate) async fn summary(&self) -> Result<QuerySummary, sqlx::Error> {
         // PostgreSQL NUMERIC has enough precision for each uint256 and SUM
         // yields unconstrained NUMERIC, so the sum may exceed uint256.
         let rows = sqlx::query(
             "SELECT network, asset, \
              (SUM(amount_atomic) FILTER (WHERE state IN ('reported_success', 'confirmed')))::text AS amount, \
-             COUNT(*) FILTER (WHERE state IN ('reported_success', 'confirmed')) AS successes, \
-             COUNT(*) FILTER (WHERE state IN ('settling', 'upstream_failed', 'canceled', 'transfer_mismatch')) AS failures \
-             FROM kite_x402_settlement_v1 WHERE state NOT IN ('verifying', 'executing') \
+             COUNT(*) FILTER (WHERE state = 'executing') AS executing, \
+             COUNT(*) FILTER (WHERE state = 'settling') AS settling, \
+             COUNT(*) FILTER (WHERE state = 'reported_success') AS reported_success, \
+             COUNT(*) FILTER (WHERE state = 'confirmed') AS confirmed, \
+             COUNT(*) FILTER (WHERE state = 'upstream_failed') AS upstream_failed, \
+             COUNT(*) FILTER (WHERE state = 'canceled') AS canceled, \
+             COUNT(*) FILTER (WHERE state = 'transfer_mismatch') AS transfer_mismatch \
+             FROM kite_x402_settlement_v1 WHERE state <> 'verifying' \
              GROUP BY network, asset ORDER BY network, asset",
         ).fetch_all(&self.pool).await?;
-        let mut summary = LedgerSummary {
-            volumes: Vec::with_capacity(rows.len()),
-            successful_count: 0,
-            failed_count: 0,
-        };
+        let mut volumes = Vec::with_capacity(rows.len());
+        let mut status_counts = StatusCounts::default();
         for row in rows {
-            summary.successful_count += row.try_get::<i64, _>("successes")?.unsigned_abs();
-            summary.failed_count += row.try_get::<i64, _>("failures")?.unsigned_abs();
+            status_counts.executing += row.try_get::<i64, _>("executing")?.unsigned_abs();
+            status_counts.settling += row.try_get::<i64, _>("settling")?.unsigned_abs();
+            status_counts.reported_success +=
+                row.try_get::<i64, _>("reported_success")?.unsigned_abs();
+            status_counts.confirmed += row.try_get::<i64, _>("confirmed")?.unsigned_abs();
+            status_counts.upstream_failed +=
+                row.try_get::<i64, _>("upstream_failed")?.unsigned_abs();
+            status_counts.canceled += row.try_get::<i64, _>("canceled")?.unsigned_abs();
+            status_counts.transfer_mismatch +=
+                row.try_get::<i64, _>("transfer_mismatch")?.unsigned_abs();
             if let Some(amount) = row.try_get::<Option<String>, _>("amount")? {
-                summary.volumes.push(SettlementVolume {
+                volumes.push(SettlementVolume {
                     network: row.try_get("network")?,
                     asset: row.try_get("asset")?,
                     amount_atomic: amount,
                 });
             }
         }
-        Ok(summary)
+        Ok(QuerySummary {
+            totals: LedgerSummary {
+                volumes,
+                successful_count: status_counts.reported_success + status_counts.confirmed,
+                failed_count: status_counts.upstream_failed
+                    + status_counts.canceled
+                    + status_counts.transfer_mismatch,
+            },
+            status_counts,
+        })
     }
 
     async fn claim(&self) -> Result<Option<Attempt>, sqlx::Error> {
@@ -161,7 +295,14 @@ impl DurableStore {
         let Some(from) = attempt.scan_from else {
             return Ok(());
         };
-        match self.rpc.scan(&attempt.payment, from).await? {
+        let scan = self
+            .rpc
+            .scan(&attempt.payment, from)
+            .await
+            .inspect_err(|_| {
+                self.rpc_scan_errors.fetch_add(1, Ordering::Relaxed);
+            })?;
+        match scan {
             ScanResult::Wait => {}
             ScanResult::Advance(to) => {
                 sqlx::query(
@@ -203,7 +344,7 @@ impl DurableStore {
         Ok(())
     }
 
-    pub(crate) async fn run(self, mut shutdown: watch::Receiver<bool>) {
+    pub(crate) async fn run(&self, mut shutdown: watch::Receiver<bool>) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -282,7 +423,7 @@ impl SettlementStore for DurableStore {
     async fn begin_settlement(&self, id: i64) -> Result<(), SettlementStorageError> {
         let result = sqlx::query(
             "UPDATE kite_x402_settlement_v1 SET state = 'settling', \
-             next_check_at = NOW(), updated_at = NOW() \
+             next_check_at = NOW(), updated_at = NOW(), settlement_started_at = NOW() \
              WHERE id = $1 AND state = 'executing' AND scan_from IS NOT NULL",
         )
         .bind(id)
