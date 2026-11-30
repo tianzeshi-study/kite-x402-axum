@@ -493,10 +493,18 @@ class ClientOptionAndCapTests(unittest.TestCase):
         self.assertEqual(send.call_count, 2)
         self.assertEqual(self.signed_header(send)["accepted"]["network"], "eip155:8453")
 
-    def test_a_malformed_cap_stops_before_signing(self):
-        status, errors, send = self.run_client(
-            self.challenge(self.testnet_option), argv=["--max-usd", "one dollar"]
-        )
-        self.assertEqual((status, send.call_count), (1, 1))
-        self.assertIn("not a USD amount: 'one dollar'", errors)
-        self.assertIn("no payment was signed", errors)
+    def test_a_malformed_cap_stops_before_loading_the_key_or_sending_a_request(self):
+        for argv, env in (
+            (["--max-usd", "one dollar"], {}),
+            (["--max-usd", ""], {}),
+            ([], {"X402_MAX_PAYMENT_USD": "0.0000001"}),
+        ):
+            with self.subTest(argv=argv, env=env), patch.object(Account, "from_key") as load_key:
+                status, errors, send = self.run_client(
+                    self.challenge(self.testnet_option), argv=argv, env=env
+                )
+                self.assertEqual(status, 2)
+                self.assertIn("--max-usd", errors)
+                self.assertIn("X402_MAX_PAYMENT_USD", errors)
+                load_key.assert_not_called()
+                send.assert_not_called()
