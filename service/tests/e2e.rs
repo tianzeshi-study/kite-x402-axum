@@ -1624,6 +1624,48 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
         "60000000000000000000"
     );
 
+    // A receipt hash with surrounding whitespace must settle like a clean one:
+    // the gate accepts the shape and the journal stores the trimmed hash.
+    chain_has_payment.store(false, Ordering::SeqCst);
+    let padded_hash = format!("0x{:064x}", 21);
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true,
+        "network": req.network,
+        "transaction": format!("  {padded_hash}  "),
+        "payer": SIGNER,
+        "amount": AMOUNT,
+    })));
+    let padded = restarted
+        .http
+        .get(restarted.url(path))
+        .header("PAYMENT-SIGNATURE", signed(21))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(padded.status(), 200);
+    let stored = restarted
+        .http
+        .get(format!("{recent_url}/{}/{padded_hash}", req.network))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.status(),
+        200,
+        "the journal must store the trimmed transaction hash"
+    );
+    let summary = restarted
+        .http
+        .get(format!("{recent_url}/summary"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(summary["status_counts"]["reported_success"], 2);
+    assert_eq!(summary["successful_count"], 4);
+
     drop(restarted);
     journal.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
