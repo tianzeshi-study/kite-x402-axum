@@ -24,6 +24,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   late call could cancel the live lease and let a third request execute the same
   payment twice. The old methods stay for single-holder callers and now document
   that limitation.
+- `kite-x402-axum/examples/paid_proxy_with_webhooks.rs`: a runnable paid proxy with
+  signed webhooks (built by `cargo clippy --all-targets` in CI).
 - `GET /metrics/prometheus` serves the service and payment counters in the Prometheus
   text format; library: `PaymentMetricsSnapshot::to_prometheus` and
   `PROMETHEUS_CONTENT_TYPE`.

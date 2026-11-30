@@ -65,6 +65,20 @@ let paid = Router::new()
 let app: Router = Router::new().nest("/v1", paid);
 ```
 
+## Runnable example
+
+`examples/paid_proxy_with_webhooks.rs` is a complete, compiled (and CI-linted)
+paid proxy including signed payment webhooks:
+
+```text
+PAY_TO=0xYourWallet UPSTREAM_URL=https://api.example.com \
+    cargo run -p kite-x402-axum --example paid_proxy_with_webhooks
+```
+
+Set `WEBHOOK_URL` (and optionally `WEBHOOK_SECRET`) to receive
+`payment_settled` / `payment_failed` events; see the repository README for the
+event format and how to verify the `X-Kite-Signature` header.
+
 ## Environment variables
 
 The `service` example binary (and any service you build on this crate)
