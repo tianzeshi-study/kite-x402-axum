@@ -63,9 +63,8 @@ async fn main() {
 
     tracing::info!("Starting kite-x402 wrapper service");
 
-    let port: u16 = env_or("PORT", "8402")
-        .parse()
-        .expect("PORT must be a number");
+    let port: u16 =
+        parse_listen_port(&env_or("PORT", "8402")).unwrap_or_else(|message| panic!("{message}"));
 
     let pay_to = require_pay_to(&env::var("PAY_TO").unwrap_or_default());
     let upstream_url = env::var("UPSTREAM_URL")
@@ -1227,6 +1226,23 @@ fn env_or(key: &str, fallback: &str) -> String {
     }
 }
 
+/// Parses `PORT` — the gate's public listen port.
+///
+/// `PORT=0` is rejected rather than passed through: `TcpListener::bind` accepts
+/// zero and the kernel picks an ephemeral port, so the process would come up on
+/// a number nobody configured while the startup line still says `0.0.0.0:0`,
+/// container health checks aimed at the configured port would fail, and the
+/// `SETTLEMENT_QUERY_PORT` collision check would compare against a port that is
+/// never bound. `env_or` already trims, so `parse` only sees the final value.
+fn parse_listen_port(raw: &str) -> Result<u16, String> {
+    const INVALID: &str = "PORT must be an integer between 1 and 65535";
+    let port = raw.parse::<u16>().map_err(|_| INVALID.to_owned())?;
+    if port == 0 {
+        return Err(INVALID.to_owned());
+    }
+    Ok(port)
+}
+
 /// Parses `PAYMENT_CLOCK_DRIFT_SECS` from a raw environment value.
 ///
 /// `None` and blank mean the guard is not configured (`Ok(None)`); a value
@@ -1368,6 +1384,22 @@ mod tests {
     #[test]
     fn env_or_does_not_trim_the_fallback() {
         assert_eq!(env_or("KITE_TEST_ENV_OR_UNSET_2", " padded "), " padded ");
+    }
+
+    #[test]
+    fn listen_port_accepts_real_ports_and_refuses_zero() {
+        for (raw, expected) in [("8402", 8402u16), ("1", 1), ("65535", 65535)] {
+            assert_eq!(parse_listen_port(raw).unwrap(), expected, "{raw}");
+        }
+        // Zero would make the kernel hand out an ephemeral port while the
+        // startup log and health checks still expect 0.0.0.0:0.
+        for bad in ["0", "65536", "-1", "abc", "8 402", ""] {
+            let error = parse_listen_port(bad).expect_err(bad);
+            assert_eq!(
+                error, "PORT must be an integer between 1 and 65535",
+                "{bad}"
+            );
+        }
     }
 
     // ---- http_request_logger --------------------------------------------------

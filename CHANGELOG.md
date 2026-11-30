@@ -56,6 +56,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `service` reconciliation script rejects boolean JSON-RPC response IDs, which
   Python otherwise compares equal to numeric request ID `1` and could misreport an
   untrusted RPC response as confirmed.
+- `service`: `PORT=0` is now refused at startup. Zero parses as a valid `u16`
+  and `TcpListener::bind` accepts it, so the gate came up on a kernel-assigned
+  ephemeral port while the startup line and container health checks still
+  expected `0.0.0.0:0`, and the `SETTLEMENT_QUERY_PORT` collision check compared
+  against a port that was never bound. `PORT` is now validated where it is read
+  with a message naming the variable and the accepted range.
 - `service`: `SETTLEMENT_QUERY_PORT` equal to `PORT` is now refused at startup.
   The gate binds `0.0.0.0:PORT`, which already covers loopback, so the query
   listener could never take the same number: the process died on the second
