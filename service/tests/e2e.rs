@@ -2754,9 +2754,12 @@ fn refuses_an_unknown_network() {
 
 #[test]
 fn refuses_a_non_numeric_port() {
+    // `0` is included: it parses as a u16 and `bind` accepts it, so the gate
+    // would come up on a kernel-assigned ephemeral port while the startup line
+    // and health checks still expected 0.0.0.0:0.
     // (A blank PORT falls back to the default and would start serving
     // forever, so it is deliberately excluded from this list.)
-    for bad in ["abc", "-1", "70000"] {
+    for bad in ["abc", "-1", "70000", "0"] {
         let (status, stderr) = run_expecting_failure(vec![
             ("PAY_TO", PAY_TO),
             ("UPSTREAM_URL", "http://localhost:1"),
@@ -2765,7 +2768,7 @@ fn refuses_a_non_numeric_port() {
         ]);
         assert!(!status.success(), "PORT={bad:?}");
         assert!(
-            stderr.contains("PORT must be a number"),
+            stderr.contains("PORT must be an integer between 1 and 65535"),
             "PORT={bad:?}: {stderr}"
         );
     }
