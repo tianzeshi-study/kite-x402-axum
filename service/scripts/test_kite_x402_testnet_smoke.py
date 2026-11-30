@@ -115,6 +115,35 @@ class TestnetSmokeTests(unittest.TestCase):
         self.assertNotIn(self.account.key.hex(), self.errors.getvalue())
         return status, json.loads(out.getvalue() or "null")
 
+    def test_invalid_endpoint_ports_stop_before_payment_preflight(self):
+        # mock 掉付款边界；这里只验证参数拒绝，不创建链上授权或访问网络。
+        for flag, host in (("--url", "https://merchant.example"), ("--rpc-url", "https://rpc.example")):
+            for port in ("0", "abc", "-1", "65536"):
+                with self.subTest(flag=flag, port=port):
+                    argv = ["--url", "http://127.0.0.1:8402/v1/smoke", "--pay-to", PAYEE,
+                            "--amount", str(AMOUNT), "--expect-json", json.dumps(UPSTREAM)]
+                    argv += [flag, f"{host}:{port}"]
+                    with (patch.dict(os.environ, {"X402_PRIVATE_KEY": self.account.key.hex()}),
+                          patch.object(smoke, "check_payment", return_value={"status": "confirmed"}) as checked,
+                          redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                        with self.assertRaises(SystemExit) as error:
+                            smoke.main(argv)
+                        self.assertEqual(error.exception.code, 2)
+                        checked.assert_not_called()
+
+    def test_valid_ports_and_ipv6_preserve_payment_preflight(self):
+        for url, rpc in (("https://merchant.example/v1/tool", "https://rpc.example"),
+                         ("http://[::1]:8402/v1/tool", "https://[::1]:8545"),
+                         ("https://merchant.example:65535/v1/tool", "https://rpc.example:443")):
+            with self.subTest(url=url, rpc=rpc):
+                argv = ["--url", url, "--rpc-url", rpc, "--pay-to", PAYEE,
+                        "--amount", str(AMOUNT), "--expect-json", json.dumps(UPSTREAM)]
+                with (patch.dict(os.environ, {"X402_PRIVATE_KEY": self.account.key.hex()}),
+                      patch.object(smoke, "check_payment", return_value={"status": "confirmed"}) as checked,
+                      redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                    self.assertEqual(smoke.main(argv), 0)
+                    checked.assert_called_once()
+
     def test_confirms_paid_body_and_matching_chain_receipt_after_rpc_catches_up(self):
         self.rpc_not_ready = True
         status, output = self.run_smoke()

@@ -133,6 +133,10 @@ def main(argv=None):
     try:
         url = urlsplit(args.url)
         rpc = urlsplit(args.rpc_url)
+        # 读取 .port 才会拒绝畸形端口；端口 0 会被 Requests 改成默认端口。
+        # 在加载钱包和付款预检前拒绝，避免使用意外的端点。
+        if url.port == 0 or rpc.port == 0:
+            parser.error("endpoint and RPC ports must be between 1 and 65535")
         if not url.hostname or url.username is not None or url.fragment or not (
             url.scheme == "https" or url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
         ):
