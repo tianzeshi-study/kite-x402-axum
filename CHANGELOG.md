@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Python client: `--quote-only` displays a route's selected x402 payment option
+  without a payer key or a signed request.
+
 - `service`: `/metrics` now includes aggregate webhook queue gauges and
   process-local attempt, success, failure and abandonment counters without
   exposing endpoint URLs or payment event data.

@@ -34,6 +34,9 @@ Usage:
     export X402_PRIVATE_KEY=0xYOUR_TESTNET_PRIVATE_KEY
     python kite_x402_client.py --url "http://localhost:8402/v1/forecast?..."
 
+    # Read the target's x402 quote without a payer key or a signed retry:
+    python kite_x402_client.py --quote-only --url "http://localhost:8402/v1/forecast?..."
+
 Choosing what to pay:
     The wrapper may advertise several payment options (see the service's
     EXTRA_PAYMENT_OPTIONS and ROUTE_PRICES_USD). By default the first one is
@@ -248,11 +251,46 @@ def pretty(obj) -> str:
     return json.dumps(obj, indent=2, sort_keys=False)
 
 
+def print_quote(version, requirements: dict) -> int:
+    if type(version) is not int or version != 2 or requirements.get("scheme") != "exact":
+        print("error: expected an x402 v2 exact payment option", file=sys.stderr)
+        return 1
+
+    network = requirements.get("network")
+    if not isinstance(network, str) or not re.fullmatch(r"eip155:[1-9][0-9]*", network):
+        print("error: quoted `network` must be an EVM chain identifier", file=sys.stderr)
+        return 1
+
+    amount = requirements.get("amount")
+    if (
+        not isinstance(amount, str)
+        or not re.fullmatch(r"[0-9]{1,78}", amount)
+        or not 0 < int(amount) < (1 << 256)
+    ):
+        print("error: quoted `amount` must be a positive uint256 decimal string", file=sys.stderr)
+        return 1
+
+    for field in ("asset", "payTo"):
+        address = requirements.get(field)
+        if not isinstance(address, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
+            print(f"error: quoted `{field}` must be an EVM address", file=sys.stderr)
+            return 1
+
+    print("\npayment quote (amount in atomic units):")
+    print(pretty({field: requirements[field] for field in ("network", "asset", "amount", "payTo")}))
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", required=True, help="Final URL of the paid endpoint, e.g. http://localhost:8402/v1/forecast?...")
     parser.add_argument("--method", default="GET", help="HTTP method (default: GET)")
     parser.add_argument("--body", default=None, help="JSON string request body, for POST/PUT")
+    parser.add_argument(
+        "--quote-only",
+        action="store_true",
+        help="show the target's 402 quote without loading a payer key or signing a payment",
+    )
     parser.add_argument(
         "--private-key",
         default=os.environ.get("X402_PRIVATE_KEY"),
@@ -262,7 +300,7 @@ def main() -> int:
         "--network",
         default=None,
         help=(
-            "CAIP-2 network of the payment option to pay, e.g. eip155:2368 for Kite testnet. "
+            "CAIP-2 network of the payment option to use, e.g. eip155:2368 for Kite testnet. "
             "Default: the first advertised option."
         ),
     )
@@ -276,7 +314,7 @@ def main() -> int:
     )
     args = parser.parse_args()
 
-    if not args.private_key:
+    if not args.quote_only and not args.private_key:
         print("error: missing --private-key (or set X402_PRIVATE_KEY)", file=sys.stderr)
         return 2
 
@@ -289,22 +327,23 @@ def main() -> int:
         print("error: --body must be valid JSON", file=sys.stderr)
         return 2
 
-    try:
-        cap_micro_usd = usd_to_micro(args.max_usd)
-    except ValueError:
-        print(
-            "error: invalid USD amount for --max-usd or X402_MAX_PAYMENT_USD; "
-            "use a nonnegative decimal with up to six fractional digits",
-            file=sys.stderr,
-        )
-        return 2
+    if not args.quote_only:
+        try:
+            cap_micro_usd = usd_to_micro(args.max_usd)
+        except ValueError:
+            print(
+                "error: invalid USD amount for --max-usd or X402_MAX_PAYMENT_USD; "
+                "use a nonnegative decimal with up to six fractional digits",
+                file=sys.stderr,
+            )
+            return 2
 
-    try:
-        account = Account.from_key(args.private_key)
-    except ValueError:
-        print("error: invalid private key supplied via --private-key or X402_PRIVATE_KEY", file=sys.stderr)
-        return 2
-    print(f"payer address: {account.address}")
+        try:
+            account = Account.from_key(args.private_key)
+        except ValueError:
+            print("error: invalid private key supplied via --private-key or X402_PRIVATE_KEY", file=sys.stderr)
+            return 2
+        print(f"payer address: {account.address}")
 
     headers = {}
 
@@ -341,11 +380,12 @@ def main() -> int:
 
     try:
         challenge = b64_decode_json(challenge_header)
-    except ValueError:
+    except (ValueError, RecursionError):
         print("error: invalid PAYMENT-REQUIRED header", file=sys.stderr)
         return 1
-    print("\npayment required:")
-    print(pretty(challenge))
+    if not args.quote_only:
+        print("\npayment required:")
+        print(pretty(challenge))
 
     accepts = challenge.get("accepts")
     # 远端 JSON 不能信任类型；在选择报价前拒绝不可迭代或非数组字段，避免异常退出。
@@ -363,6 +403,9 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+
+    if args.quote_only:
+        return print_quote(challenge.get("x402Version"), requirements)
 
     try:
         over_cap = price_exceeds_cap(
