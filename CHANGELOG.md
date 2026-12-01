@@ -63,6 +63,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Docker Compose passes the configured default price, strict route matching,
+  and extra payment options to the service.
 - `kite-x402-axum`: the durable settlement path refused a successful receipt
   whose transaction hash carried surrounding whitespace, while the ledger-only
   path accepted the same hash. `is_transaction_hash` trims and the inline copy

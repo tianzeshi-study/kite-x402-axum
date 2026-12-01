@@ -8,8 +8,10 @@ services:
       - PORT=8402
       - PAY_TO=${PAY_TO:?Set PAY_TO to your Kite wallet address}
       - UPSTREAM_URL=${UPSTREAM_URL:?Set UPSTREAM_URL to the API base URL}
-      - PRICE_USD=0.001
+      - PRICE_USD=${PRICE_USD:-0.001}
       - ROUTE_PRICES_USD=${ROUTE_PRICES_USD:-}
+      - ROUTE_PRICES_REQUIRE_MATCH=${ROUTE_PRICES_REQUIRE_MATCH-false}
+      - EXTRA_PAYMENT_OPTIONS=${EXTRA_PAYMENT_OPTIONS:-}
       - KITE_NETWORK=testnet
       - FACILITATOR_URL=https://facilitator.pieverse.io/v2
       - SETTLEMENT_DATABASE_URL=${SETTLEMENT_DATABASE_URL:-}

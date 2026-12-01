@@ -867,8 +867,11 @@ UPSTREAM_URL=https://api.example.com
 
 You can also export these variables in your shell. Exported values take
 precedence over `.env`. Compose requires both values to be nonempty. The
-Compose service uses Kite testnet by default. To set [route prices](#pricing-by-route),
-add `ROUTE_PRICES_USD` to the same `.env` file or export it in your shell.
+Compose service uses Kite testnet by default. Set `PRICE_USD` to override the
+default price of `0.001`. For [route pricing](#pricing-by-route), set
+`ROUTE_PRICES_USD`, `ROUTE_PRICES_REQUIRE_MATCH`, or `EXTRA_PAYMENT_OPTIONS`
+in the same `.env` file or export them in your shell. Strict matching
+defaults to `false`, and extra payment options are optional.
 
 ```bash
 docker compose up --build -d
