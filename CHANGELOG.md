@@ -27,6 +27,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   late call could cancel the live lease and let a third request execute the same
   payment twice. The old methods stay for single-holder callers and now document
   that limitation.
+- `kite-x402-axum/examples/paid_proxy_with_webhooks.rs`: a runnable paid proxy with
+  signed webhooks (built by `cargo clippy --all-targets` in CI).
+- `GET /metrics/prometheus` serves the service and payment counters in the Prometheus
+  text format; library: `PaymentMetricsSnapshot::to_prometheus` and
+  `PROMETHEUS_CONTENT_TYPE`.
 - Payment webhooks: the gate queues `payment_settled` / `payment_failed` events
   for every settle attempt, and the service delivers them over HTTP when
   `WEBHOOK_URLS` is set. Deliveries are signed with HMAC-SHA256
@@ -36,6 +41,11 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `WebhookConfig::backoff_for`, `WebhookDispatcher::{next_due, deliver_next,
   deliver_next_at}`, `delivery_client`, `run_delivery_worker`,
   `PaymentConfig::with_webhooks` and `MultiPaymentConfig::with_webhooks`.
+- `service`: `SETTLEMENT_LEDGER_CAPACITY` (100..=1000000) bounds how many
+  settlement attempts the process retains for reconciliation queries; unset keeps
+  the library default of 5000. The lower bound matches the library's own floor —
+  accepting a smaller number would silently retain more than requested. The value
+  is validated even when `SETTLEMENT_QUERY_PORT` is off, so a typo fails startup.
 - `service`: `FACILITATOR_HEALTH_INTERVAL_SECS` starts a background facilitator
   probe; `/readyz` then answers from the latest result and reports `checked_at`.
 - CI: `cargo-deny` (licenses, bans, sources) and a Docker build + smoke test.
@@ -56,9 +66,23 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `kite-x402-axum`: the durable settlement path refused a successful receipt
+  whose transaction hash carried surrounding whitespace, while the ledger-only
+  path accepted the same hash. `is_transaction_hash` trims and the inline copy
+  of that predicate in the durable branch did not, so an already-settled payment
+  was answered with a failure. The gate now uses the one shape predicate, and
+  the recorded hash is stored trimmed, because the journal normalizes it
+  through `normalized_hex`, which does not trim: a padded hash was journaled as
+  `NULL` and the record could never be matched to its chain transaction.
 - `service` reconciliation script rejects boolean JSON-RPC response IDs, which
   Python otherwise compares equal to numeric request ID `1` and could misreport an
   untrusted RPC response as confirmed.
+- `service`: `PORT=0` is now refused at startup. Zero parses as a valid `u16`
+  and `TcpListener::bind` accepts it, so the gate came up on a kernel-assigned
+  ephemeral port while the startup line and container health checks still
+  expected `0.0.0.0:0`, and the `SETTLEMENT_QUERY_PORT` collision check compared
+  against a port that was never bound. `PORT` is now validated where it is read
+  with a message naming the variable and the accepted range.
 - `service`: `SETTLEMENT_QUERY_PORT` equal to `PORT` is now refused at startup.
   The gate binds `0.0.0.0:PORT`, which already covers loopback, so the query
   listener could never take the same number: the process died on the second

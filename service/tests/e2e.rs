@@ -1051,6 +1051,23 @@ fn settlement_queries_refuse_to_share_the_gate_port() {
     );
 }
 
+#[test]
+fn refuses_an_invalid_settlement_ledger_capacity() {
+    for value in ["0", "99", "1000001", "abc"] {
+        let (status, stderr) = run_expecting_failure(vec![
+            ("PAY_TO", PAY_TO),
+            ("UPSTREAM_URL", "http://127.0.0.1:1"),
+            ("SETTLEMENT_LEDGER_CAPACITY", value),
+        ]);
+        assert!(!status.success(), "accepted invalid capacity {value}");
+        assert!(
+            stderr
+                .contains("SETTLEMENT_LEDGER_CAPACITY must be an integer between 100 and 1000000"),
+            "{value}: {stderr}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn settlement_queries_are_disabled_on_the_payment_port() {
     let mocks = Mocks::start().await;
@@ -1606,6 +1623,48 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
         summary["volumes"][0]["amount_atomic"],
         "60000000000000000000"
     );
+
+    // A receipt hash with surrounding whitespace must settle like a clean one:
+    // the gate accepts the shape and the journal stores the trimmed hash.
+    chain_has_payment.store(false, Ordering::SeqCst);
+    let padded_hash = format!("0x{:064x}", 21);
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true,
+        "network": req.network,
+        "transaction": format!("  {padded_hash}  "),
+        "payer": SIGNER,
+        "amount": AMOUNT,
+    })));
+    let padded = restarted
+        .http
+        .get(restarted.url(path))
+        .header("PAYMENT-SIGNATURE", signed(21))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(padded.status(), 200);
+    let stored = restarted
+        .http
+        .get(format!("{recent_url}/{}/{padded_hash}", req.network))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.status(),
+        200,
+        "the journal must store the trimmed transaction hash"
+    );
+    let summary = restarted
+        .http
+        .get(format!("{recent_url}/summary"))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(summary["status_counts"]["reported_success"], 2);
+    assert_eq!(summary["successful_count"], 4);
 
     drop(restarted);
     journal.close().await;
@@ -2754,9 +2813,12 @@ fn refuses_an_unknown_network() {
 
 #[test]
 fn refuses_a_non_numeric_port() {
+    // `0` is included: it parses as a u16 and `bind` accepts it, so the gate
+    // would come up on a kernel-assigned ephemeral port while the startup line
+    // and health checks still expected 0.0.0.0:0.
     // (A blank PORT falls back to the default and would start serving
     // forever, so it is deliberately excluded from this list.)
-    for bad in ["abc", "-1", "70000"] {
+    for bad in ["abc", "-1", "70000", "0"] {
         let (status, stderr) = run_expecting_failure(vec![
             ("PAY_TO", PAY_TO),
             ("UPSTREAM_URL", "http://localhost:1"),
@@ -2765,7 +2827,7 @@ fn refuses_a_non_numeric_port() {
         ]);
         assert!(!status.success(), "PORT={bad:?}");
         assert!(
-            stderr.contains("PORT must be a number"),
+            stderr.contains("PORT must be an integer between 1 and 65535"),
             "PORT={bad:?}: {stderr}"
         );
     }

@@ -276,6 +276,8 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 - **`GET /metrics/prometheus`** serves process and payment metrics in Prometheus
   text format, plus [reconciliation and webhook metrics](#reconciliation-alerts)
   for the corresponding enabled features.
+- **`GET /metrics/x402`**: JSON snapshot of the payment counters: requests, challenges issued, verification and settlement successes/failures, cumulative and mean settlement latency (ms) and the settlement success rate.
+- **`GET /metrics/prometheus`**: Both sets of counters in the Prometheus text exposition format (`text/plain; version=0.0.4`), for scraping. Payment counters are monotonic counters (`kite_x402_requests_total`, `kite_x402_challenges_total`, `kite_x402_verifications_total{result}`, `kite_x402_settlements_total{result}`, and `kite_x402_settlement_latency_milliseconds_sum` / `_count`); process figures are prefixed `kite_x402_service_`. Mean settlement latency is `rate(..._sum[5m]) / rate(..._count[5m])`. Like the other diagnostics routes it is free and unauthenticated, so keep it on an internal network or behind your proxy if the figures are sensitive.
 
 ## Timeouts & Configuration
 
@@ -288,7 +290,7 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 | `ROUTE_PRICES_USD` | Empty | Optional JSON array of [route price overrides](#pricing-by-route). |
 | `ROUTE_PRICES_REQUIRE_MATCH` | `false` | Accept only methods and paths in `ROUTE_PRICES_USD`; unmatched requests return `404` before payment processing. Requires at least one rule. Accepts `true` or `false`. |
 | `EXTRA_PAYMENT_OPTIONS` | *(unset)* | Comma-separated default alternatives, e.g. `testnet:0.002,mainnet:$0.05`. A route rule can replace or disable them. |
-| `PORT` | `8402` | Port for the reverse proxy service. |
+| `PORT` | `8402` | Port for the reverse proxy service (1..=65535; `0` is rejected at startup). |
 | `FACILITATOR_URL` | `https://facilitator.pieverse.io/v2` | Kite facilitator URL (retaining `/v2`). |
 | `UPSTREAM_TIMEOUT_MS` | `10000` | Upstream request timeout in milliseconds (100..=300000). |
 | `FACILITATOR_TIMEOUT_MS` | `30000` | Facilitator verification/settlement timeout in milliseconds (100..=300000). |
@@ -309,6 +311,7 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 | `SETTLEMENT_QUERY_PORT` | Empty (off) | Enables [local settlement queries](#merchant-settlement-queries) on a separate IPv4 loopback port; must differ from `PORT`. |
 | `SETTLEMENT_DATABASE_URL` | Empty (off) | PostgreSQL connection URL for the [shared settlement journal](#durable-settlement-and-automatic-reconciliation). |
 | `SETTLEMENT_MAINNET_RPC_URL` / `SETTLEMENT_TESTNET_RPC_URL` | Kite public RPCs | Optional trusted JSON-RPC endpoints for automatic reconciliation. |
+| `SETTLEMENT_LEDGER_CAPACITY` | Library default (5000) | Retained settlement attempts per process (100..=1000000); read even when queries are off, so an invalid value fails startup. |
 | `FACILITATOR_HEALTH_INTERVAL_SECS` | Empty (off) | Background facilitator probe interval; 1..=86400 enables, 0 or empty keeps live per-request probes. |
 | `WEBHOOK_URLS` | Empty (off) | Comma-separated `http(s)` endpoints (at most 16) that receive [payment webhooks](#payment-webhooks). |
 | `WEBHOOK_SECRET` | Empty (unsigned) | HMAC-SHA256 signing key, at least 16 characters. Requires `WEBHOOK_URLS`. |
@@ -648,9 +651,12 @@ python service/scripts/kite_x402_reconcile.py \
   --pay-to "$PAY_TO" --amount "$AMOUNT_ATOMIC" --nonce "$NONCE"
 ```
 
-The ledger retains up to 5,000 entries per process and clears on restart.
-Requests that never reach settlement create no record. To disable recording
-and querying, unset the port and restart the service.
+The ledger retains up to 5,000 entries per process by default and clears on
+restart; the oldest entries are evicted first. Set `SETTLEMENT_LEDGER_CAPACITY`
+(100 through 1,000,000 — the library keeps at least 100) to bound it to what your
+memory budget or reconciliation window needs. Requests that never reach
+settlement create no record. To disable recording and querying, unset the port
+and restart the service.
 
 `GET /settlements/summary` includes `status_counts` with separate counts for
 each status. In PostgreSQL mode `failed_count` counts `upstream_failed`,

@@ -182,8 +182,11 @@ def exceeds_cap(amount, network: Optional[str], max_usd: str) -> bool:
     A network whose decimals are unknown cannot be priced, so that is an
     error rather than a silent pass; pass --max-usd 0 to pay without a cap.
     """
-    cap = usd_to_micro(max_usd)
-    if cap == 0:
+    return price_exceeds_cap(amount, network, usd_to_micro(max_usd))
+
+
+def price_exceeds_cap(amount, network: Optional[str], cap_micro_usd: int) -> bool:
+    if cap_micro_usd == 0:
         return False
     decimals = ASSET_DECIMALS.get(network)
     if decimals is None:
@@ -194,7 +197,7 @@ def exceeds_cap(amount, network: Optional[str], max_usd: str) -> bool:
     units = str(amount)
     if not (units.isascii() and units.isdigit()):
         raise ValueError(f"the challenge advertises a non-numeric price {amount!r}")
-    return int(units) * MICRO_USD > cap * 10**decimals
+    return int(units) * MICRO_USD > cap_micro_usd * 10**decimals
 
 
 def select_option(accepts, network: Optional[str]) -> Optional[dict]:
@@ -326,6 +329,16 @@ def main() -> int:
 
     if not args.quote_only:
         try:
+            cap_micro_usd = usd_to_micro(args.max_usd)
+        except ValueError:
+            print(
+                "error: invalid USD amount for --max-usd or X402_MAX_PAYMENT_USD; "
+                "use a nonnegative decimal with up to six fractional digits",
+                file=sys.stderr,
+            )
+            return 2
+
+        try:
             account = Account.from_key(args.private_key)
         except ValueError:
             print("error: invalid private key supplied via --private-key or X402_PRIVATE_KEY", file=sys.stderr)
@@ -395,8 +408,8 @@ def main() -> int:
         return print_quote(challenge.get("x402Version"), requirements)
 
     try:
-        over_cap = exceeds_cap(
-            requirements.get("amount"), requirements.get("network"), args.max_usd
+        over_cap = price_exceeds_cap(
+            requirements.get("amount"), requirements.get("network"), cap_micro_usd
         )
     except ValueError as error:
         print(f"error: {error}; no payment was signed", file=sys.stderr)
