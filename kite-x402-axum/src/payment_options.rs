@@ -87,6 +87,13 @@ pub fn requirements_all(
 /// resource server echoes authoritatively when calling `/verify` and
 /// `/settle`, so a differing echo must not block verification.
 ///
+/// `asset` and `pay_to` are addresses, so they compare case-insensitively,
+/// exactly as the single-option gate in [`crate::middleware`] compares them
+/// (`asset.eq_ignore_ascii_case(..)`, `pay_to.eq_ignore_ascii_case(..)`). A
+/// client that echoes an EIP-55 checksummed form of the same address is
+/// paying the same option; comparing bytes here would answer `402 No matching
+/// payment requirements` for an option it advertised itself.
+///
 /// Returns `None` when the slice is empty or no option matches; callers should
 /// answer `402` with `"No matching payment requirements"` in that case.
 #[must_use]
@@ -98,8 +105,8 @@ pub fn find_matching_requirements<'a>(
         candidate.scheme == accepted.scheme
             && candidate.network == accepted.network
             && candidate.amount == accepted.amount
-            && candidate.asset == accepted.asset
-            && candidate.pay_to == accepted.pay_to
+            && candidate.asset.eq_ignore_ascii_case(&accepted.asset)
+            && candidate.pay_to.eq_ignore_ascii_case(&accepted.pay_to)
     })
 }
 
@@ -211,6 +218,37 @@ mod tests {
         let mut wrong_amount = all[0].clone();
         wrong_amount.amount = "1".to_owned();
         assert_eq!(find_matching_requirements(&wrong_amount, &all), None);
+    }
+
+    #[test]
+    fn a_checksummed_address_still_matches_the_advertised_option() {
+        // The single-option gate already compares asset/pay_to case
+        // insensitively; a client that echoes EIP-55 casing must not be told
+        // "no matching payment requirements" for an option the server itself
+        // advertised.
+        let all = requirements_all(&[PaymentOption::new(KITE_TESTNET, "0.001")], PAY_TO).unwrap();
+        let mut chosen = all[0].clone();
+        chosen.asset = all[0].asset.to_uppercase().replace("0X", "0x");
+        chosen.pay_to = all[0].pay_to.to_uppercase();
+        assert_eq!(find_matching_requirements(&chosen, &all), Some(&all[0]));
+    }
+
+    #[test]
+    fn a_different_address_still_does_not_match() {
+        // Case folding must not turn into address folding.
+        let all = requirements_all(&[PaymentOption::new(KITE_TESTNET, "0.001")], PAY_TO).unwrap();
+        let mut wrong_asset = all[0].clone();
+        wrong_asset.asset = "0xdeadbeef".to_owned();
+        assert_eq!(find_matching_requirements(&wrong_asset, &all), None);
+
+        let mut wrong_pay_to = all[0].clone();
+        wrong_pay_to.pay_to = "0xDifferenTPayTo".to_owned();
+        assert_eq!(find_matching_requirements(&wrong_pay_to, &all), None);
+
+        // Amount and network stay exact: case folding is for addresses only.
+        let mut wrong_network = all[0].clone();
+        wrong_network.network = all[0].network.to_uppercase();
+        assert_eq!(find_matching_requirements(&wrong_network, &all), None);
     }
 
     #[test]

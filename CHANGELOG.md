@@ -63,6 +63,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `kite-x402-axum`: `payment_options::find_matching_requirements` compared the
+  client's echoed `asset` and `pay_to` byte-for-byte, while the single-option
+  gate in `middleware` compares both case-insensitively. A client that echoed
+  an EIP-55 checksummed form of the address the server itself advertised was
+  answered with `402 No matching payment requirements`; the multi-option match
+  now folds address case the same way (`scheme`, `network` and `amount` stay
+  exact, because they are not addresses).
 - `kite-x402-axum`: the durable settlement path refused a successful receipt
   whose transaction hash carried surrounding whitespace, while the ledger-only
   path accepted the same hash. `is_transaction_hash` trims and the inline copy

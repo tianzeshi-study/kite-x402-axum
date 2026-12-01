@@ -2113,6 +2113,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn multi_option_accepts_a_choice_that_differs_only_in_address_case() {
+        // A client that echoes the addresses back with a different case (EIP-55
+        // checksummed asset, lowercased `pay_to`) is naming the same accounts.
+        // The option match must survive the round trip through the client: a
+        // string comparison here would reject the choice and answer "No
+        // matching payment requirements" even though the payment is addressed
+        // to exactly this service.
+        let options = vec![
+            crate::payment_options::PaymentOption::new(KITE_TESTNET, "0.001"),
+            crate::payment_options::PaymentOption::new(KITE_MAINNET, "$1.50"),
+        ];
+        let all = crate::payment_options::requirements_all(&options, PAY_TO).unwrap();
+        let mut echoed = all[0].clone();
+        echoed.asset = format!("0x{}", echoed.asset.trim_start_matches("0x").to_uppercase());
+        echoed.pay_to = echoed.pay_to.to_lowercase();
+        assert_ne!(
+            echoed.asset, all[0].asset,
+            "test must change the asset case"
+        );
+        assert_ne!(
+            echoed.pay_to, all[0].pay_to,
+            "test must change the pay_to case"
+        );
+        let chosen = payload_header(&echoed);
+
+        let svc = multi_gate(options);
+        let resp = svc
+            .oneshot(request("/v1/data", &[("PAYMENT-SIGNATURE", &chosen)]))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
+        let challenge = decode_header(&resp, "PAYMENT-REQUIRED");
+        let error = challenge["error"].as_str().unwrap();
+        assert!(
+            error.contains("facilitator verify unavailable"),
+            "expected verify stage reached, got: {error}"
+        );
+        assert!(!error.contains("No matching payment requirements"));
+    }
+
+    #[tokio::test]
     async fn multi_option_rejects_a_choice_matching_no_option() {
         let options = vec![
             crate::payment_options::PaymentOption::new(KITE_TESTNET, "0.001"),
