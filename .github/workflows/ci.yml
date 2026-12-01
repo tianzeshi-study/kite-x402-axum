@@ -191,6 +191,26 @@ jobs:
               fi
             done
           done
+      - name: Pass custom pricing settings to the service
+        env:
+          PRICE_USD: '0.02'
+          ROUTE_PRICES_USD: '[{"method":"GET","path":"/v1/example","price":"0.003"}]'
+          ROUTE_PRICES_REQUIRE_MATCH: 'true'
+          EXTRA_PAYMENT_OPTIONS: 'mainnet:0.04'
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import subprocess
+
+          output = subprocess.check_output(
+              ["docker", "compose", "--env-file", "/dev/null", "config", "--format", "json"]
+          )
+          environment = json.loads(output)["services"]["kite-x402-service"]["environment"]
+          for key in ("PRICE_USD", "ROUTE_PRICES_USD", "ROUTE_PRICES_REQUIRE_MATCH", "EXTRA_PAYMENT_OPTIONS"):
+              if environment.get(key) != os.environ[key]:
+                  raise SystemExit(f"Compose did not pass the configured {key} to the service")
+          PYTHON
       - name: Build and start the service
         run: docker compose --env-file /dev/null up --build --wait --wait-timeout 60
       - name: Check health and payment challenge

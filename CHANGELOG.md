@@ -63,6 +63,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Docker Compose passes the configured default price, strict route matching,
+  and extra payment options to the service.
 - `kite-x402-axum`: `payment_options::find_matching_requirements` compared the
   client's echoed `asset` and `pay_to` byte-for-byte, while the single-option
   gate in `middleware` compares both case-insensitively. A client that echoed
