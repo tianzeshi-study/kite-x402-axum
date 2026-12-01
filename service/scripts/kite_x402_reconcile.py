@@ -14,6 +14,7 @@ NETWORKS = {
     "eip155:2366": ("0x7ab6f3ed87c42ef0adb67ed95090f8bf5240149e", "https://rpc.gokite.ai"),
     "eip155:2368": ("0x38129cf4ce5e183eff248f42a7d345bb1b47621a", "https://rpc-testnet.gokite.ai"),
 }
+DEFAULT_RPC_TIMEOUT = 10
 AUTHORIZATION_STATE = "0xe94a0102"
 AUTHORIZATION_USED = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5"
 AUTHORIZATION_CANCELED = "0x1cdd46ff242716cdaa72d159d339a485b3438398348d68f09d7c8c0a59353d81"
@@ -40,12 +41,12 @@ def quantity(value, method):
     return int(value, 16)
 
 
-def rpc_call(http, url, method, *params):
+def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
     try:
         reply = http.post(
             url,
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
-            timeout=10,
+            timeout=timeout,
             allow_redirects=False,
         )
         if not 200 <= reply.status_code < 300:
@@ -81,9 +82,9 @@ def token_event(log, token, topics):
     )
 
 
-def reconcile(http, args):
+def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
     def call(method, *params):
-        return rpc_call(http, args.rpc_url, method, *params)
+        return rpc_call(http, args.rpc_url, method, *params, timeout=rpc_timeout)
 
     if quantity(call("eth_chainId"), "eth_chainId") != int(args.network.split(":")[1]):
         raise QueryError("RPC chain ID does not match the requested Kite network")
@@ -204,6 +205,10 @@ def main(argv=None):
     parser.add_argument("--amount", type=int, required=True, help="Expected amount in atomic token units")
     parser.add_argument("--transaction", help="Known transaction hash to look up directly")
     parser.add_argument("--rpc-url", help="Override the RPC endpoint for the selected network")
+    parser.add_argument(
+        "--rpc-timeout", type=int, default=DEFAULT_RPC_TIMEOUT,
+        help="RPC connect and read timeout in seconds (1–300, default 10)",
+    )
     parser.add_argument("--blocks", type=int, default=1000, help="Recent block count to search (1–10000, default 1000)")
     args = parser.parse_args(argv)
     for field, size in (("asset", 20), ("payer", 20), ("pay_to", 20), ("nonce", 32), ("transaction", 32)):
@@ -220,6 +225,8 @@ def main(argv=None):
         parser.error("--amount must be a positive uint256")
     if not 1 <= args.blocks <= 10_000:
         parser.error("--blocks must be between 1 and 10000")
+    if not 1 <= args.rpc_timeout <= 300:
+        parser.error("--rpc-timeout must be between 1 and 300 seconds")
     if args.rpc_url is None:
         args.rpc_url = default_rpc
     try:
@@ -233,7 +240,7 @@ def main(argv=None):
 
     try:
         with requests.Session() as http:
-            result = reconcile(http, args)
+            result = reconcile(http, args, rpc_timeout=args.rpc_timeout)
     except QueryError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
