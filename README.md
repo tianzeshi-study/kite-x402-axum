@@ -508,9 +508,9 @@ above; no duplicate response-header layer is installed.
 cargo test --workspace
 ```
 
-409 tests pass at the time of writing (the suite grows with every feature PR), organized in three layers:
+The suite grows with every feature PR, so this README does not repeat test counts; `cargo test --workspace` prints the current ones. It is organized in three layers:
 
-- **Unit tests** (120), inside `src/` next to the code they cover, `#[cfg(test)]`:
+- **Unit tests**, inside `src/` next to the code they cover, `#[cfg(test)]`:
   - `kite-x402-axum/src/kite.rs` — network constants and the `$0.001`-style
     price parser (decimal edge cases, decimals-per-asset limits, integer
     math has no float rounding error).
@@ -530,7 +530,7 @@ cargo test --workspace
     header list, and credential redaction in `Debug` output.
   - `service/src/main.rs` — `env_or`'s trimming/blank/fallback behavior
     and the request logger passing every response through unchanged.
-- **Integration tests** (84), in `kite-x402-axum/tests/`, exercising the
+- **Integration tests**, in `kite-x402-axum/tests/`, exercising the
   library's public API against real (mock) HTTP servers over localhost —
   no part of the request path is stubbed out:
   - `middleware.rs` *(pre-existing)* — the original core-flow checks.
@@ -547,7 +547,7 @@ cargo test --workspace
     credential injection and override, and failure modes (unreachable/slow
     upstream, oversized request body).
   - `proxy_regressions.rs` — see below.
-- **End-to-end tests** (31), in `service/tests/e2e.rs`, spawning the
+- **End-to-end tests**, in `service/tests/e2e.rs`, spawning the
   **actual `kite-x402-service` binary** as a child process (configured
   purely through environment variables, as in a real deployment) and
   talking to it over real TCP with a real HTTP client: the full pay-per-call
