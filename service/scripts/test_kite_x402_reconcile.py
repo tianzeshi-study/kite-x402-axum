@@ -49,10 +49,12 @@ class ReconciliationTests(unittest.TestCase):
         }
         self.response_ids = {}
         self.calls = {}
+        self.timeouts = []
 
     def run_query(self, *extra):
         def post(url, *, json, timeout, allow_redirects):
             method = json["method"]
+            self.timeouts.append(timeout)
             self.calls[method] = json["params"]
             reply = requests.Response()
             reply.status_code = 200
@@ -222,6 +224,24 @@ class ReconciliationTests(unittest.TestCase):
             with self.subTest(port=port):
                 with self.assertRaises(SystemExit) as error:
                     self.run_query("--rpc-url", f"http://localhost:{port}")
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(self.calls, {})
+
+    def test_rpc_timeout_defaults_to_ten_seconds(self):
+        status, result, errors = self.run_query()
+        self.assertEqual((status, result["status"], errors), (0, "confirmed", ""))
+        self.assertEqual(self.timeouts, [10] * len(self.responses))
+
+    def test_custom_rpc_timeout_applies_to_every_request(self):
+        status, result, errors = self.run_query("--rpc-timeout", "45")
+        self.assertEqual((status, result["status"], errors), (0, "confirmed", ""))
+        self.assertEqual(self.timeouts, [45] * len(self.responses))
+
+    def test_invalid_rpc_timeout_is_rejected_before_any_request(self):
+        for timeout in ("0", "-1", "301", "nan"):
+            with self.subTest(timeout=timeout):
+                with self.assertRaises(SystemExit) as error:
+                    self.run_query("--rpc-timeout", timeout)
                 self.assertEqual(error.exception.code, 2)
                 self.assertEqual(self.calls, {})
 

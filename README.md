@@ -246,6 +246,8 @@ contracts configured for this service.
 | `consumed_unverified` | 2 | The contract marks the nonce as consumed, but the query could not prove the expected payment or a cancellation. |
 | `not_observed` | 2 | The contract has not consumed the nonce at `observed_block`. A pending settlement can still land. |
 
+Each RPC request uses a 10-second connect and read timeout by default.
+For slower providers, use `--rpc-timeout 30` (allowed range: 1–300 seconds).
 RPC errors exit with code 1 and print a diagnostic to stderr. Results depend
 on the RPC's chain view and can change after a reorganization. A missing match
 does not establish that it is safe to pay again. A confirmed transfer proves the
