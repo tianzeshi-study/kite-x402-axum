@@ -30,7 +30,7 @@ the update above.)
 
 ## 2. Real testnet settlement against a live Kite Passport agent — not yet run
 
-Everything up to the facilitator boundary is covered by the 235 automated
+Everything up to the facilitator boundary is covered by the automated
 unit, integration and end-to-end tests (mock facilitator + mock upstream +
 the real service binary spawned as a subprocess — see the root README's
 "Running the tests" section). Nobody has yet run this template
