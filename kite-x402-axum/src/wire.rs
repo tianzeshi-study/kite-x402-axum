@@ -82,6 +82,113 @@ mod tests {
         STANDARD.encode(serde_json::to_vec(payload).unwrap())
     }
 
+    // ---- hostile input ----------------------------------------------------
+
+    /// Tiny deterministic PRNG (xorshift64*) so the tests are reproducible and
+    /// need no dependency.
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        fn bytes(&mut self, len: usize) -> Vec<u8> {
+            (0..len).map(|_| (self.next() >> 24) as u8).collect()
+        }
+    }
+
+    #[test]
+    fn random_garbage_is_rejected_without_panicking() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for round in 0..3000 {
+            let len = (rng.next() % 300) as usize;
+            let raw = rng.bytes(len);
+            // As arbitrary text (lossily valid UTF-8) and as valid base64 of noise.
+            let as_text = String::from_utf8_lossy(&raw).into_owned();
+            assert!(decode_payment_payload(&as_text).is_err(), "round {round}");
+            assert!(
+                decode_payment_payload(&STANDARD.encode(&raw)).is_err(),
+                "round {round}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_proper_prefix_of_a_valid_header_is_rejected() {
+        let valid = b64(&sample_payload());
+        assert!(decode_payment_payload(&valid).is_ok());
+        for end in 0..valid.len() {
+            assert!(
+                decode_payment_payload(&valid[..end]).is_err(),
+                "prefix of length {end} must not decode"
+            );
+        }
+    }
+
+    #[test]
+    fn single_character_mutations_never_panic() {
+        let valid = b64(&sample_payload());
+        let replacements = ['A', 'z', '0', '+', '/', '=', ' ', '\n', '\0', 'é', '😀'];
+        let mut decoded_ok = 0usize;
+        for index in 0..valid.len() {
+            for replacement in replacements {
+                let mut mutated: Vec<char> = valid.chars().collect();
+                mutated[index] = replacement;
+                let mutated: String = mutated.into_iter().collect();
+                // A mutation may legitimately still decode (for example inside a
+                // string value); the property is that nothing panics.
+                if decode_payment_payload(&mutated).is_ok() {
+                    decoded_ok += 1;
+                }
+            }
+        }
+        assert!(
+            decoded_ok < valid.len() * replacements.len() / 2,
+            "most mutations must be rejected"
+        );
+    }
+
+    #[test]
+    fn extremely_deep_json_nesting_is_an_error_not_a_stack_overflow() {
+        for open in ["[", "{\"a\":"] {
+            let body = open.repeat(200_000);
+            assert!(decode_payment_payload(&STANDARD.encode(body)).is_err());
+        }
+    }
+
+    #[test]
+    fn very_large_inputs_are_rejected_quickly() {
+        // 8 MiB of base64 that decodes to NUL bytes, and 8 MiB of non-base64.
+        assert!(decode_payment_payload(&"A".repeat(8 * 1024 * 1024)).is_err());
+        assert!(decode_payment_payload(&"!".repeat(8 * 1024 * 1024)).is_err());
+    }
+
+    #[test]
+    fn invalid_utf8_and_odd_version_numbers_are_rejected() {
+        let invalid_utf8 = STANDARD.encode(b"{\"x402Version\":2,\"payload\":\"\xff\xfe\"}");
+        assert!(decode_payment_payload(&invalid_utf8).is_err());
+
+        let valid = serde_json::to_value(sample_payload()).unwrap();
+        for version in [
+            json!(-1),
+            json!(2.5),
+            json!(3),
+            json!(u64::MAX),
+            json!("2"),
+            json!(null),
+        ] {
+            let mut doc = valid.clone();
+            doc["x402Version"] = version.clone();
+            let header = STANDARD.encode(serde_json::to_vec(&doc).unwrap());
+            assert!(
+                decode_payment_payload(&header).is_err(),
+                "version {version}"
+            );
+        }
+    }
+
     // ---- decode_payment_payload ------------------------------------------
 
     #[test]
