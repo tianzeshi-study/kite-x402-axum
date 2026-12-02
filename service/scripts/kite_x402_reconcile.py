@@ -52,7 +52,7 @@ def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
         if not 200 <= reply.status_code < 300:
             raise QueryError(f"{method} returned HTTP {reply.status_code}")
         message = reply.json()
-    except (requests.RequestException, ValueError) as error:
+    except (requests.RequestException, ValueError, RecursionError) as error:
         raise QueryError(f"{method} request failed ({type(error).__name__})") from None
     if (
         not isinstance(message, dict)
