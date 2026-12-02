@@ -73,7 +73,7 @@ pub enum DeliveryStatus {
 /// Record of an external webhook delivery attempt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebhookDeliveryRecord {
-    /// Unique identifier of this delivery.
+    /// Dispatcher-local identifier used to look up this delivery.
     pub delivery_id: u64,
     /// Endpoint the payload is delivered to.
     pub target_url: String,
@@ -120,7 +120,7 @@ impl Default for WebhookConfig {
     }
 }
 
-/// Header carrying the delivery id (unique per target).
+/// Header carrying the opaque delivery ID, stable across retries of one delivery.
 pub const DELIVERY_ID_HEADER: &str = "X-Kite-Delivery-Id";
 /// Header carrying the event id (shared by all targets of one event).
 pub const EVENT_ID_HEADER: &str = "X-Kite-Event-Id";
@@ -234,7 +234,7 @@ pub struct WebhookMetricsSnapshot {
     pub delivered_total: u64,
     /// Total failed HTTP delivery attempts, including attempts later abandoned.
     pub failed_attempts_total: u64,
-    /// Total deliveries abandoned after exhausting retries or due to queue capacity.
+    /// Total abandoned deliveries, including queue drops and exhausted retries.
     pub abandoned_total: u64,
 }
 
@@ -299,16 +299,21 @@ impl WebhookDispatcher {
         // check below is `0 >= 0` on an empty queue, `pop_front()` is a no-op,
         // and the `push_back` still leaves one pending delivery: the caller
         // gets a delivery id that silently ignores the configured bound.
-        if self.config.max_queue_size == 0 {
+        if self.config.max_queue_size == 0 || self.config.target_urls.is_empty() {
             return Vec::new();
         }
 
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
-        let event_id = format!("evt_{}_{}", now, fastrand_hex(8));
+        let now = now_ms();
+        let mut random = [0; 16];
+        if let Err(error) = getrandom::getrandom(&mut random) {
+            tracing::error!(%error, "Could not generate webhook event ID; abandoning deliveries");
+            let mut state = self.state.write().expect("lock poisoned");
+            state.abandoned_total = state
+                .abandoned_total
+                .saturating_add(self.config.target_urls.len() as u64);
+            return Vec::new();
+        }
+        let event_id = format!("evt_{now}_{:032x}", u128::from_be_bytes(random));
         let payload = WebhookPayload {
             event_id,
             event_type,
@@ -568,7 +573,10 @@ impl WebhookDispatcher {
                     .post(&record.target_url)
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
                     .header(TIMESTAMP_HEADER, timestamp_secs.to_string())
-                    .header(DELIVERY_ID_HEADER, record.delivery_id.to_string())
+                    .header(
+                        DELIVERY_ID_HEADER,
+                        format!("{}.{}", record.payload.event_id, record.delivery_id),
+                    )
                     .header(EVENT_ID_HEADER, record.payload.event_id.as_str());
                 if let Some(secret) = &self.config.signing_secret {
                     request = request.header(
@@ -668,15 +676,6 @@ fn retry_is_due(record: &WebhookDeliveryRecord, now_ms: u64, delay: Duration) ->
         .unwrap_or_default()
         .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX));
     now_ms >= retry_at
-}
-
-fn fastrand_hex(len: usize) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    SystemTime::now().hash(&mut hasher);
-    let val = hasher.finish();
-    format!("{val:016x}")[..len.min(16)].to_string()
 }
 
 #[cfg(test)]
