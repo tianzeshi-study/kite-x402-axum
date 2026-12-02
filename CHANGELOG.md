@@ -66,6 +66,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Python client: the USD payment cap checks the quoted token contract as well
+  as the network and rejects unrecognized assets before signing.
 - Docker Compose passes the configured default price, strict route matching,
   and extra payment options to the service.
 - `kite-x402-axum`: `payment_options::find_matching_requirements` compared the

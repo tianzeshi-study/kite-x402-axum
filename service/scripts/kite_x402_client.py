@@ -46,10 +46,9 @@ Choosing what to pay:
     No single payment may cost more than $1 unless you raise it:
         --max-usd 0.01        # refuse anything above one cent
         --max-usd 0           # disable the cap
-    or export X402_MAX_PAYMENT_USD. A pricier challenge is refused before
-    anything is signed. x402 prices are fractions of a cent, so a dollar is
-    far above any legitimate per-call price — and it is what stops a mistyped
-    or hostile challenge from draining the wallet.
+    or export X402_MAX_PAYMENT_USD. With the cap enabled, the client prices
+    only the configured Kite stablecoin on each network. It refuses unknown
+    assets and prices above the cap before signing.
 
 ⚠️  Only ever use a throwaway testnet key with this script (a wallet you
     funded from https://faucet.gokite.ai / `kpass faucet drop`, holding no
@@ -70,6 +69,8 @@ from typing import Optional
 
 import requests
 from eth_account import Account
+
+from kite_x402_reconcile import NETWORKS, hex_field
 
 # EIP-712 type definition for EIP-3009's transferWithAuthorization, exactly
 # as the official @x402/evm SDK's `constants.ts` defines it (field names,
@@ -173,27 +174,22 @@ def usd_to_micro(value: str) -> int:
     return int(whole) * MICRO_USD + int((fraction + "000000")[:6])
 
 
-def exceeds_cap(amount, network: Optional[str], max_usd: str) -> bool:
-    """Whether `amount` atomic units on `network` costs more than `max_usd`.
-
-    The comparison is exact integer arithmetic:
-        amount * 10**6  >  cap_in_micro_dollars * 10**decimals
-    A price exactly at the cap is allowed. A cap of "0" disables the check.
-    A network whose decimals are unknown cannot be priced, so that is an
-    error rather than a silent pass; pass --max-usd 0 to pay without a cap.
-    """
-    return price_exceeds_cap(amount, network, usd_to_micro(max_usd))
+def exceeds_cap(amount, network: object, asset: object, max_usd: str) -> bool:
+    """Whether the quoted asset and amount exceed the cap expressed in USD."""
+    return price_exceeds_cap(amount, network, asset, usd_to_micro(max_usd))
 
 
-def price_exceeds_cap(amount, network: Optional[str], cap_micro_usd: int) -> bool:
+def price_exceeds_cap(amount, network: object, asset: object, cap_micro_usd: int) -> bool:
     if cap_micro_usd == 0:
         return False
-    decimals = ASSET_DECIMALS.get(network)
-    if decimals is None:
+    if not isinstance(network, str) or network not in ASSET_DECIMALS:
         raise ValueError(
             f"cannot price a payment on unknown network {network!r} "
             "(pass --max-usd 0 to pay without a cap)"
         )
+    if hex_field(asset, 20) != NETWORKS[network][0]:
+        raise ValueError(f"cannot price an unrecognized payment asset on {network!r}")
+    decimals = ASSET_DECIMALS[network]
     units = str(amount)
     if not (units.isascii() and units.isdigit()):
         raise ValueError(f"the challenge advertises a non-numeric price {amount!r}")
@@ -309,6 +305,7 @@ def main() -> int:
         default=default_max_usd(),
         help=(
             "refuse any single payment above this USD amount (default: $1; 0 disables the cap). "
+            "With the cap enabled, only the standard Kite asset on each network can be priced. "
             "Or set X402_MAX_PAYMENT_USD."
         ),
     )
@@ -409,7 +406,10 @@ def main() -> int:
 
     try:
         over_cap = price_exceeds_cap(
-            requirements.get("amount"), requirements.get("network"), cap_micro_usd
+            requirements.get("amount"),
+            requirements.get("network"),
+            requirements.get("asset"),
+            cap_micro_usd,
         )
     except ValueError as error:
         print(f"error: {error}; no payment was signed", file=sys.stderr)
