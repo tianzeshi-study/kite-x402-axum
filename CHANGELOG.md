@@ -65,7 +65,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   names is unchanged.
 
 ### Fixed
-
+- Webhook delivery IDs remain stable on retries and no longer restart at 1
+  across service instances. Receivers should treat `X-Kite-Delivery-Id` as
+  an opaque string. The Rust queue API still uses local numeric IDs.
 - Python client: the USD payment cap checks the quoted token contract as well
   as the network and rejects unrecognized assets before signing.
 - Docker Compose passes the configured default price, strict route matching,

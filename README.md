@@ -274,9 +274,9 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
     retries; `in_flight` counts active HTTP attempts; `attempts_total`,
     `delivered_total`, `failed_attempts_total`, and `abandoned_total` are
     process-local cumulative counters. Failed attempts include attempts later
-    abandoned; abandoned deliveries include retry exhaustion and queue-capacity
-    drops. The snapshot contains no endpoint URLs or payment event data. Counters
-    reset when the process restarts.
+    abandoned. Abandoned deliveries include retry exhaustion, queue drops and
+    event ID generation failures. The snapshot contains no endpoint URLs or
+    payment event data. Counters reset when the process restarts.
 - **`GET /metrics/prometheus`** serves process and payment metrics in Prometheus
   text format, plus [reconciliation and webhook metrics](#reconciliation-alerts)
   for the corresponding enabled features.
@@ -444,8 +444,9 @@ it with a `POST` of a JSON body:
 is unknown (reconcile those before retrying a payment). Unpaid challenges and
 rejected verifications do not reach settlement and send nothing.
 
-Every delivery carries `X-Kite-Delivery-Id` (unique per URL),
-`X-Kite-Event-Id` (shared by all URLs of one event) and `X-Kite-Timestamp`
+Every delivery carries `X-Kite-Delivery-Id` (unique to that delivery across
+service instances and stable across its retries), `X-Kite-Event-Id` (shared by
+all URLs of one event) and `X-Kite-Timestamp`
 (Unix seconds). With `WEBHOOK_SECRET` set it also carries
 `X-Kite-Signature: v1=<hex>`, the HMAC-SHA256 of `"{timestamp}.{raw body}"`.
 Verify it over the **raw** body bytes and reject old timestamps to stop replays:
@@ -465,7 +466,9 @@ Any `2xx` answer counts as delivered. Other statuses and network errors are
 retried with exponential backoff (500 ms, doubling, capped at one hour) up to
 `WEBHOOK_MAX_RETRIES` times, then abandoned. Redirects are **not** followed and
 each request times out after 10 seconds. Deliveries are at-least-once: make your
-receiver idempotent on `X-Kite-Delivery-Id`.
+receiver idempotent on `X-Kite-Delivery-Id`. Store and compare the full header
+as an opaque string. Before upgrading the sender, update receivers that parse
+it as an integer to accept both earlier numeric IDs and the new string IDs.
 
 Limits to know about: the queue lives in memory, so events not yet delivered
 are lost on restart or shutdown, and a full queue drops its oldest entries.
@@ -736,7 +739,7 @@ every five seconds in the background. The scrape reads the cached sample.
 | `kite_x402_reconciliation_oldest_pending_age_seconds` | Seconds since the oldest pending attempt entered `settling`, or zero when the queue is empty. Records created before this metric use their last status update as an estimate. |
 | `kite_x402_reconciliation_snapshot_up` | `1` after a successful database sample and `0` before the first sample or after a collection failure. The pending count and age are omitted when this is `0`. |
 | `kite_x402_reconciliation_rpc_errors_total` | Process-local counter of background reconciliation scans that failed to query or validate chain RPC data. |
-| `kite_x402_webhook_abandoned_total` | Process-local counter of deliveries abandoned after retry exhaustion or a queue capacity drop. Exposed when `WEBHOOK_URLS` is configured. |
+| `kite_x402_webhook_abandoned_total` | Process-local counter of deliveries abandoned after retry exhaustion, a queue capacity drop, or an event ID generation failure. Exposed when `WEBHOOK_URLS` is configured. |
 
 Add [`monitoring/alerts.yml`](monitoring/alerts.yml) to Prometheus `rule_files`
 and configure an Alertmanager receiver for notifications. The example rules

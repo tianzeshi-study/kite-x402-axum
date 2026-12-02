@@ -2,6 +2,7 @@
 //! error hygiene, against a real local receiver.
 
 use std::{
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -16,7 +17,7 @@ use axum::{
 };
 use kite_x402_axum::{
     verify_signature_at, DeliveryStatus, WebhookConfig, WebhookDispatcher, WebhookEventType,
-    SIGNATURE_HEADER, TIMESTAMP_HEADER,
+    DELIVERY_ID_HEADER, EVENT_ID_HEADER, SIGNATURE_HEADER, TIMESTAMP_HEADER,
 };
 use tokio::net::TcpListener;
 
@@ -105,7 +106,7 @@ async fn delivers_signed_json_and_marks_the_record_delivered() {
     assert_eq!(seen.len(), 1);
     let (headers, body) = &seen[0];
     assert_eq!(headers["content-type"], "application/json");
-    assert_eq!(headers["x-kite-delivery-id"], id.to_string().as_str());
+    assert!(!headers[DELIVERY_ID_HEADER].is_empty());
     let timestamp: u64 = headers[TIMESTAMP_HEADER].to_str().unwrap().parse().unwrap();
     assert_eq!(timestamp, T0 / 1000);
     assert!(verify_signature_at(
@@ -119,9 +120,54 @@ async fn delivers_signed_json_and_marks_the_record_delivered() {
     let json: serde_json::Value = serde_json::from_slice(body).unwrap();
     assert_eq!(json["event_type"], "payment_settled");
     assert_eq!(json["tx_hash"], "0xtx");
-    assert_eq!(
-        headers["x-kite-event-id"],
-        json["event_id"].as_str().unwrap()
+    assert_eq!(headers[EVENT_ID_HEADER], json["event_id"].as_str().unwrap());
+}
+
+#[tokio::test]
+async fn delivery_ids_stay_distinct_across_dispatchers_and_restarts() {
+    let (url, rx) = receiver(&[]).await;
+    let http = client();
+    let first = dispatcher(&url, None, 3);
+    let second = dispatcher(&url, None, 3);
+
+    let first_id = enqueue(&first);
+    assert_eq!(enqueue(&second), first_id);
+    first.deliver_next_at(&http, T0).await.unwrap();
+    second.deliver_next_at(&http, T0).await.unwrap();
+    drop(first);
+
+    let restarted = dispatcher(&url, None, 3);
+    assert_eq!(enqueue(&restarted), first_id);
+    restarted.deliver_next_at(&http, T0).await.unwrap();
+
+    let seen = rx.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    let ids: HashSet<_> = seen
+        .iter()
+        .map(|(headers, _)| &headers[DELIVERY_ID_HEADER])
+        .collect();
+    assert_eq!(ids.len(), seen.len());
+}
+
+#[tokio::test]
+async fn one_event_uses_a_distinct_delivery_id_for_each_target() {
+    let (first_url, first_rx) = receiver(&[]).await;
+    let (second_url, second_rx) = receiver(&[]).await;
+    let dispatcher = WebhookDispatcher::new(WebhookConfig {
+        target_urls: vec![first_url, second_url],
+        ..WebhookConfig::default()
+    });
+    let http = client();
+    enqueue(&dispatcher);
+    dispatcher.deliver_next_at(&http, T0).await.unwrap();
+    dispatcher.deliver_next_at(&http, T0).await.unwrap();
+
+    let first = first_rx.seen.lock().unwrap();
+    let second = second_rx.seen.lock().unwrap();
+    assert_eq!(first[0].0[EVENT_ID_HEADER], second[0].0[EVENT_ID_HEADER]);
+    assert_ne!(
+        first[0].0[DELIVERY_ID_HEADER],
+        second[0].0[DELIVERY_ID_HEADER]
     );
 }
 
@@ -158,7 +204,9 @@ async fn a_failed_attempt_is_retried_only_after_the_backoff_elapses() {
     let second = d.deliver_next_at(&client(), T0 + 10_000).await.unwrap();
     assert_eq!(second.status, DeliveryStatus::Delivered);
     assert_eq!(second.attempts, 2);
-    assert_eq!(rx.seen.lock().unwrap().len(), 2);
+    let seen = rx.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].0[DELIVERY_ID_HEADER], seen[1].0[DELIVERY_ID_HEADER]);
 }
 
 #[tokio::test]

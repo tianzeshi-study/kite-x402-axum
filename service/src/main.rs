@@ -941,7 +941,7 @@ async fn metrics_prometheus_endpoint(State(state): State<PrometheusState>) -> Re
         metric(
             "kite_x402_webhook_abandoned_total",
             "counter",
-            "Webhook deliveries abandoned on this replica after retry exhaustion or a full queue.",
+            "Webhook deliveries abandoned on this replica.",
             &dispatcher.metrics_snapshot().abandoned_total,
         );
     }
