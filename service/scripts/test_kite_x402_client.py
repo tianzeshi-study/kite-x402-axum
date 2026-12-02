@@ -15,6 +15,7 @@ import kite_x402_client as client
 
 
 NETWORK = "eip155:2368"
+TESTNET_ASSET = "0x38129cf4CE5E183eFF248F42A7D345Bb1B47621A"
 URL = "http://localhost:8402/v1/example"
 
 
@@ -38,7 +39,7 @@ class ClientSettlementTests(unittest.TestCase):
         requirements = {
             "scheme": "exact",
             "network": NETWORK,
-            "asset": "0x38129cf4CE5E183eFF248F42A7D345Bb1B47621A",
+            "asset": TESTNET_ASSET,
             "amount": "1000",
             "payTo": Account.create().address,
             "maxTimeoutSeconds": 60,
@@ -302,38 +303,38 @@ class UsdToMicroTests(unittest.TestCase):
 class ExceedsCapTests(unittest.TestCase):
     def test_price_exactly_at_the_cap_is_allowed_on_both_networks(self):
         # 1 pieUSD on testnet (18 decimals) and 1 USDC.e on mainnet (6).
-        self.assertFalse(client.exceeds_cap(str(10**18), NETWORK, "1"))
-        self.assertFalse(client.exceeds_cap("1000000", MAINNET, "1"))
+        self.assertFalse(client.exceeds_cap(str(10**18), NETWORK, TESTNET_ASSET, "1"))
+        self.assertFalse(client.exceeds_cap("1000000", MAINNET, MAINNET_ASSET, "1"))
 
     def test_one_unit_above_the_cap_is_refused(self):
-        self.assertTrue(client.exceeds_cap(str(10**18 + 1), NETWORK, "1"))
-        self.assertTrue(client.exceeds_cap("1000001", MAINNET, "1"))
+        self.assertTrue(client.exceeds_cap(str(10**18 + 1), NETWORK, TESTNET_ASSET, "1"))
+        self.assertTrue(client.exceeds_cap("1000001", MAINNET, MAINNET_ASSET, "1"))
 
     def test_sub_cent_caps_are_exact(self):
         # 1 micro-dollar on testnet is 10**12 units.
-        self.assertFalse(client.exceeds_cap(str(10**12), NETWORK, "0.000001"))
-        self.assertTrue(client.exceeds_cap(str(10**12 + 1), NETWORK, "0.000001"))
+        self.assertFalse(client.exceeds_cap(str(10**12), NETWORK, TESTNET_ASSET, "0.000001"))
+        self.assertTrue(client.exceeds_cap(str(10**12 + 1), NETWORK, TESTNET_ASSET, "0.000001"))
 
     def test_a_cap_of_zero_disables_the_check(self):
-        self.assertFalse(client.exceeds_cap(str(10**30), NETWORK, "0"))
+        self.assertFalse(client.exceeds_cap(str(10**30), NETWORK, TESTNET_ASSET, "0"))
         # ...including on a network whose decimals the script does not know.
-        self.assertFalse(client.exceeds_cap("1", "eip155:8453", "0"))
+        self.assertFalse(client.exceeds_cap("1", "eip155:8453", None, "0"))
 
     def test_an_unknown_network_is_an_error_not_a_silent_pass(self):
-        for network in ("eip155:8453", None, ""):
+        for network in ("eip155:8453", None, "", []):
             with self.subTest(network=network):
                 with self.assertRaisesRegex(ValueError, "unknown network"):
-                    client.exceeds_cap("1", network, "1")
+                    client.exceeds_cap("1", network, TESTNET_ASSET, "1")
 
     def test_a_malformed_price_or_cap_is_an_error(self):
         for amount in ("", "-5", "1.5", "lots", 1.5, None, True):
             with self.subTest(amount=amount):
                 with self.assertRaises(ValueError):
-                    client.exceeds_cap(amount, NETWORK, "1")
+                    client.exceeds_cap(amount, NETWORK, TESTNET_ASSET, "1")
         with self.assertRaises(ValueError):
-            client.exceeds_cap("1", NETWORK, "one dollar")
+            client.exceeds_cap("1", NETWORK, TESTNET_ASSET, "one dollar")
         with self.assertRaises(ValueError):
-            client.exceeds_cap("1", NETWORK, "")
+            client.exceeds_cap("1", NETWORK, TESTNET_ASSET, "")
 
 
 class SelectOptionTests(unittest.TestCase):
@@ -368,7 +369,7 @@ class ClientOptionAndCapTests(unittest.TestCase):
         cls.resource = {"url": URL, "description": "Example paid endpoint", "mimeType": "application/json"}
         cls.testnet_option = {
             "scheme": "exact", "network": NETWORK,
-            "asset": "0x38129cf4CE5E183eFF248F42A7D345Bb1B47621A",
+            "asset": TESTNET_ASSET,
             "amount": "1000", "payTo": pay_to, "maxTimeoutSeconds": 60,
             "extra": {"name": "pieUSD", "version": "1"},
         }
@@ -448,6 +449,14 @@ class ClientOptionAndCapTests(unittest.TestCase):
         quote = json.loads(output.split("payment quote (amount in atomic units):\n")[1])
         self.assertEqual(quote["network"], MAINNET)
         self.assertEqual(quote["amount"], self.mainnet_option["amount"])
+
+    def test_quote_reports_an_unrecognized_asset_without_signing(self):
+        option = {**self.testnet_option, "asset": MAINNET_ASSET}
+        status, output, errors, send = self.run_quote(self.challenge(option))
+
+        self.assertEqual((status, errors, send.call_count), (0, "", 1))
+        quote = json.loads(output.split("payment quote (amount in atomic units):\n")[1])
+        self.assertEqual(quote["asset"], MAINNET_ASSET)
 
     def test_quote_rejects_malformed_options(self):
         invalid_options = (
@@ -557,6 +566,20 @@ class ClientOptionAndCapTests(unittest.TestCase):
         )
         self.assertEqual((status, send.call_count), (1, 1))
         self.assertIn("per-payment cap of $1 USD", errors)
+
+    def test_enabled_cap_rejects_unrecognized_or_malformed_assets_before_signing(self):
+        for asset in (MAINNET_ASSET, "0x" + "ab" * 20, None, [], "not-an-address"):
+            with self.subTest(asset=asset), patch.object(client, "build_payment_header") as sign:
+                option = {**self.testnet_option, "asset": asset}
+                status, errors, send = self.run_client(
+                    self.challenge(option), argv=["--max-usd", "1"]
+                )
+
+                self.assertEqual((status, send.call_count), (1, 1))
+                self.assertIn("unrecognized payment asset", errors)
+                self.assertIn("no payment was signed", errors)
+                self.assertNotIn("PAYMENT-SIGNATURE", send.call_args.kwargs["headers"])
+                sign.assert_not_called()
 
     def test_an_unknown_network_needs_an_explicit_opt_out(self):
         foreign = {
