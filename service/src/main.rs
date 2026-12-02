@@ -1267,11 +1267,6 @@ fn parse_clock_drift_secs(raw: Option<&str>) -> Result<Option<u64>, String> {
         .map_err(|_| "PAYMENT_CLOCK_DRIFT_SECS must be a non-negative integer".to_owned())
 }
 
-/// Parses `EXTRA_PAYMENT_OPTIONS` — a comma-separated list of
-/// `<network>:<price>` entries, e.g. `"testnet:0.002,mainnet:$0.05"`.
-/// These are advertised in the 402 challenge after the primary
-/// `KITE_NETWORK`/`PRICE_USD` pair. Unknown networks abort startup; prices
-/// are validated at request time like the primary price.
 /// Parses `SETTLEMENT_LEDGER_CAPACITY` from a raw environment value.
 ///
 /// `None` and blank keep the library default (`Ok(None)`); otherwise the value
@@ -1292,6 +1287,11 @@ fn parse_settlement_ledger_capacity(raw: Option<&str>) -> Result<Option<usize>, 
     Ok(Some(capacity))
 }
 
+/// Parses `EXTRA_PAYMENT_OPTIONS` — a comma-separated list of
+/// `<network>:<price>` entries, e.g. `"testnet:0.002,mainnet:$0.05"`.
+/// These are advertised in the 402 challenge after the primary
+/// `KITE_NETWORK`/`PRICE_USD` pair. Unknown networks abort startup; prices
+/// are validated at request time like the primary price.
 fn parse_extra_payment_options(spec: &str) -> Vec<PaymentOption> {
     let mut options = Vec::new();
     for entry in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {

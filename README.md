@@ -214,8 +214,10 @@ several payment options. The Python test client pays the first one unless
 Kite testnet); a network the challenge does not offer stops the client
 before it signs. No single payment may cost more than **$1** unless you
 raise the limit with `--max-usd` (or `X402_MAX_PAYMENT_USD`); `--max-usd 0`
-removes it. A pricier challenge is refused before anything is signed, and
-so is one on a network whose token decimals the client does not know.
+removes it. When the cap is enabled, the client checks the network and token
+contract before using the configured precision for USDC.e on Kite mainnet
+or pieUSD on Kite testnet. It refuses to sign for other assets or for prices
+above the cap. Use `--quote-only` to inspect the quoted asset and atomic amount.
 
 ### Reconcile an uncertain Kite payment
 

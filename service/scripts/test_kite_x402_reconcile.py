@@ -75,6 +75,13 @@ class ReconciliationTests(unittest.TestCase):
             ])
         return status, json.loads(stdout.getvalue() or "null"), stderr.getvalue()
 
+    def test_rpc_json_decoder_recursion_error_is_reported_without_a_traceback(self):
+        with patch.object(requests.Response, "json", side_effect=RecursionError("decoder detail")):
+            status, result, errors = self.run_query()
+        self.assertEqual((status, result), (1, None))
+        self.assertEqual(errors, "error: eth_chainId request failed (RecursionError)\n")
+        self.assertEqual(set(self.calls), {"eth_chainId"})
+
     def test_boolean_rpc_response_ids_are_rejected_for_every_method(self):
         methods = (
             "eth_chainId",
