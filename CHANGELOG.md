@@ -10,7 +10,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Python client: `--quote-only` displays a route's selected x402 payment option
   without a payer key or a signed request.
-
+- `service`: `/metrics/prometheus` now exports the whole webhook picture
+  (`kite_x402_webhook_queued`, `_in_flight`, `_attempts_total`, `_delivered_total`,
+  `_failed_attempts_total`) next to the existing `_abandoned_total`, matching the
+  JSON `/metrics` snapshot. Only present when `WEBHOOK_URLS` is set.
 - `service`: `/metrics` now includes aggregate webhook queue gauges and
   process-local attempt, success, failure and abandonment counters without
   exposing endpoint URLs or payment event data.

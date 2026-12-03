@@ -4535,7 +4535,10 @@ async fn prometheus_endpoint_is_free_typed_and_reflects_traffic() {
     let text = resp.text().await.unwrap();
 
     assert!(!text.contains("kite_x402_reconciliation_"));
-    assert!(!text.contains("kite_x402_webhook_abandoned_total"));
+    assert!(
+        !text.contains("kite_x402_webhook_"),
+        "no webhook metrics unless WEBHOOK_URLS is set"
+    );
 
     assert!(
         text.contains(&format!(
@@ -4591,4 +4594,86 @@ async fn the_json_metrics_endpoints_are_unchanged() {
         .await
         .unwrap();
     assert!(payments.get("settlements_success").is_some());
+}
+
+const WEBHOOK_METRICS: [&str; 6] = [
+    "kite_x402_webhook_queued",
+    "kite_x402_webhook_in_flight",
+    "kite_x402_webhook_attempts_total",
+    "kite_x402_webhook_delivered_total",
+    "kite_x402_webhook_failed_attempts_total",
+    "kite_x402_webhook_abandoned_total",
+];
+
+#[tokio::test]
+async fn prometheus_reports_the_full_webhook_picture_after_a_successful_delivery() {
+    let mocks = Mocks::start().await;
+    let (url, receiver) = start_webhook_receiver(false).await;
+    let svc = Service::start(webhook_env(&mocks, url)).await;
+
+    let text = svc.get("/metrics/prometheus").await.text().await.unwrap();
+    for name in WEBHOOK_METRICS {
+        assert_eq!(
+            prometheus_sample(&text, name),
+            Some(0),
+            "{name} before traffic"
+        );
+    }
+    assert!(text.contains("# TYPE kite_x402_webhook_queued gauge\n"));
+    assert!(text.contains("# TYPE kite_x402_webhook_in_flight gauge\n"));
+    assert!(text.contains("# TYPE kite_x402_webhook_attempts_total counter\n"));
+    assert!(text.contains("# TYPE kite_x402_webhook_delivered_total counter\n"));
+    assert!(text.contains("# TYPE kite_x402_webhook_failed_attempts_total counter\n"));
+
+    assert_eq!(svc.pay_get("/v1/forecast").await.status(), 200);
+    let text = wait_for_prometheus(&svc, |text| {
+        prometheus_sample(text, "kite_x402_webhook_delivered_total") == Some(1)
+            && prometheus_sample(text, "kite_x402_webhook_queued") == Some(0)
+            && prometheus_sample(text, "kite_x402_webhook_in_flight") == Some(0)
+    })
+    .await;
+    assert_eq!(
+        prometheus_sample(&text, "kite_x402_webhook_attempts_total"),
+        Some(1)
+    );
+    assert_eq!(
+        prometheus_sample(&text, "kite_x402_webhook_failed_attempts_total"),
+        Some(0)
+    );
+    assert_eq!(
+        prometheus_sample(&text, "kite_x402_webhook_abandoned_total"),
+        Some(0)
+    );
+    assert_eq!(receiver.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn prometheus_counts_a_failed_attempt_and_the_resulting_abandonment_separately() {
+    let mocks = Mocks::start().await;
+    let (url, _receiver) = start_webhook_receiver(true).await;
+    let mut env = webhook_env(&mocks, url);
+    env.push(("WEBHOOK_MAX_RETRIES".into(), "0".into()));
+    let svc = Service::start(env).await;
+
+    assert_eq!(svc.pay_get("/v1/forecast").await.status(), 200);
+    let text = wait_for_prometheus(&svc, |text| {
+        prometheus_sample(text, "kite_x402_webhook_abandoned_total") == Some(1)
+    })
+    .await;
+    assert_eq!(
+        prometheus_sample(&text, "kite_x402_webhook_attempts_total"),
+        Some(1)
+    );
+    assert_eq!(
+        prometheus_sample(&text, "kite_x402_webhook_failed_attempts_total"),
+        Some(1)
+    );
+    assert_eq!(
+        prometheus_sample(&text, "kite_x402_webhook_delivered_total"),
+        Some(0)
+    );
+    assert_eq!(
+        prometheus_sample(&text, "kite_x402_webhook_queued"),
+        Some(0)
+    );
 }
