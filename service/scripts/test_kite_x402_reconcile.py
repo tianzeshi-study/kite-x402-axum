@@ -234,6 +234,25 @@ class ReconciliationTests(unittest.TestCase):
                 self.assertEqual(error.exception.code, 2)
                 self.assertEqual(self.calls, {})
 
+    def test_rpc_url_whitespace_and_control_characters_are_rejected_before_request(self):
+        for url in (
+            " https://rpc.example",
+            "https://rpc.example/ ",
+            "https://rpc.example/ten\nant",
+            "https://rpc.example/\tpath",
+            "\x00https://rpc.example",
+            "https://rpc.example/\x7fpath",
+        ):
+            with self.subTest(url=url):
+                with self.assertRaises(SystemExit) as error:
+                    self.run_query("--rpc-url", url)
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(self.calls, {})
+
+    def test_accepts_percent_encoded_whitespace_in_rpc_url(self):
+        status, result, errors = self.run_query("--rpc-url", "https://rpc.example/my%20tenant")
+        self.assertEqual((status, result["status"], errors), (0, "confirmed", ""))
+
     def test_rpc_timeout_defaults_to_ten_seconds(self):
         status, result, errors = self.run_query()
         self.assertEqual((status, result["status"], errors), (0, "confirmed", ""))
