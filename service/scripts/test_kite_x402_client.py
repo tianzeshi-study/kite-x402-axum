@@ -75,6 +75,33 @@ class ClientSettlementTests(unittest.TestCase):
         self.assertNotIn("PAYMENT-SIGNATURE", send.call_args_list[0].kwargs["headers"])
         self.assertIn("PAYMENT-SIGNATURE", send.call_args_list[1].kwargs["headers"])
 
+    def test_payment_read_timeout_defaults_to_75_seconds_and_can_be_overridden(self):
+        for argv, expected in [((), 75), (("--payment-timeout", "120"), 120)]:
+            with self.subTest(argv=argv):
+                settled = response(200, **{"Payment-Response": encode_header(self.receipt)})
+                status, _, send = self.run_client(self.challenge, settled, argv=argv)
+                self.assertEqual(status, 0)
+                unsigned, signed = send.call_args_list
+                self.assertEqual(unsigned.kwargs["timeout"], 30)
+                self.assertEqual(signed.kwargs["timeout"], (30, expected))
+
+    def test_invalid_payment_read_timeout_stops_before_http_or_signing(self):
+        for timeout in ("0", "-1", "3601", "1.5"):
+            with self.subTest(timeout=timeout):
+                argv = ["kite_x402_client.py", "--url", URL, "--payment-timeout", timeout]
+                with (
+                    patch.object(sys, "argv", argv),
+                    patch.object(client.Account, "from_key") as load_key,
+                    patch.object(requests, "request") as send,
+                    redirect_stderr(io.StringIO()) as errors,
+                    self.assertRaises(SystemExit) as exit_code,
+                ):
+                    client.main()
+                self.assertEqual(exit_code.exception.code, 2)
+                self.assertIn("--payment-timeout", errors.getvalue())
+                load_key.assert_not_called()
+                send.assert_not_called()
+
     def test_initial_success_without_a_challenge_is_not_a_payment(self):
         status, _, send = self.run_client(response(200))
         self.assertEqual(status, 1)
@@ -260,7 +287,7 @@ class ClientSettlementTests(unittest.TestCase):
             ])
             self.assertNotIn(self.payer_key, output)
             self.assertNotIn(signed["payload"]["signature"], output)
-            raise requests.Timeout()
+            raise requests.ReadTimeout()
 
         with (
             patch.object(sys, "argv", ["kite_x402_client.py", "--url", URL]),

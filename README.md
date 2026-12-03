@@ -779,6 +779,13 @@ The signature format is the same one the live facilitator at
 `examples/facilitator-livecheck`), so a green run here means only the
 on-chain funds transfer is left untested.
 
+The Python client uses a 75-second read timeout for the signed request to
+allow time for verification, upstream processing, and settlement. Use
+`--payment-timeout SECONDS` (1–3600) to match your deployment. The unsigned
+challenge and connection timeouts are 30 seconds. If the signed request times
+out, use the printed reconciliation command to check the original authorization
+before attempting another payment.
+
 ### Inspect a route's payment quote
 
 With `eth-account` and `requests` installed, run the Python client against a
