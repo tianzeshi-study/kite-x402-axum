@@ -351,9 +351,7 @@ async fn main() {
 
     // Redirects can move a verified request to a differently priced route.
     let redirect_policy = if route_prices.has_overrides() {
-        reqwest::redirect::Policy::custom(|attempt| {
-            attempt.error("upstream redirects are disabled with ROUTE_PRICES_USD")
-        })
+        reqwest::redirect::Policy::none()
     } else {
         same_origin_redirect_policy()
     };
@@ -372,10 +370,9 @@ async fn main() {
 
     let advertised_networks = route_prices.advertised_networks();
 
-    // Everything under /v1 is metered: verify before the handler runs,
-    // proxy to the upstream, settle only on a < 400 response.
+    // The payment gate verifies before proxying and sees the normalized upstream response.
     let paid = Router::new()
-        .route("/{*path}", any(proxy))
+        .route("/{*path}", any(proxy_paid_route))
         .with_state(upstream_cfg)
         .layer(middleware::from_fn_with_state(
             Arc::new(route_prices),
@@ -585,6 +582,23 @@ fn generate_request_id() -> String {
         .as_millis();
     let count = REQUEST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("req-{now:x}-{count:08x}")
+}
+
+async fn proxy_paid_route(state: State<Arc<UpstreamConfig>>, request: Request) -> Response {
+    let response = proxy(state, request).await;
+    let status = response.status();
+
+    // A 304 completes cache validation and does not require a redirect hop.
+    if status.is_redirection() && status != StatusCode::NOT_MODIFIED {
+        tracing::warn!(%status, "Upstream redirect was not followed");
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": "upstream redirect was not followed"})),
+        )
+            .into_response();
+    }
+
+    response
 }
 
 async fn not_found() -> (StatusCode, Json<serde_json::Value>) {
