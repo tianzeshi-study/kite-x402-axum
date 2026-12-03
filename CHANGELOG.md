@@ -65,6 +65,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   names is unchanged.
 
 ### Fixed
+- `kite-x402-axum`: `SlidingWindowLimiter` expired every retained timestamp for
+  the first window of uptime. It derived its cutoff as `now - window`, which is
+  not representable on a host that booted less than one window ago, and the
+  `unwrap_or(now)` fallback then used `now` as the cutoff — so each admission
+  trimmed its own key empty and the limit admitted every request. Window
+  membership is now judged by timestamp age, which needs no subtraction from the
+  clock. The same limiter now also reclaims keys that stop calling: a sweep runs
+  once per `SWEEP_EVERY_ADMISSIONS` admissions, so keys taken from caller
+  strings (client IPs, API keys) no longer occupy one queue each forever.
 - The service returns HTTP `502` without settling when an upstream redirect
   remains unfollowed. Paid conditional requests can still return `304`.
 - Webhook delivery IDs remain stable on retries and no longer restart at 1
