@@ -1,0 +1,36 @@
+# Service catalog
+
+| Service | Status | Network | Public routes |
+| --- | --- | --- | --- |
+| [Open-Meteo Weather](open-meteo-weather/README.md) | `draft` | Kite testnet | `GET /v1/forecast`, `GET /v1/elevation` |
+
+Each service directory contains a `service.yaml` manifest, an `.env.example`
+with the corresponding pricing configuration, and a README with invocation
+examples. The catalog follows the v1 `gokite-ai/kite-x402-services` manifest
+shape. Use `source: custom` for Axum. Use `draft` for code-only services and
+provide a public HTTPS `base_url` for `testnet` or `live` entries. Keep
+credentials and deployment secrets out of the example configuration.
+
+`ROUTE_PRICES_REQUIRE_MATCH=true` makes the proxy expose only the routes in
+`ROUTE_PRICES_USD`. The route list must match the manifest exactly. For each
+route, the checker sends an unpaid request using its method, path and example
+query. It compares the `402` challenge's payment options in order, including
+scheme, network, asset address, atomic amount and recipient. Example headers
+and body are documentation. The check uses loopback and makes no payment.
+
+Quote addresses and USD prices in YAML. For Axum routes with additional payment
+choices, list their effective alternatives in `extra_payment_options`, in quote
+order, as `{network: 'eip155:2366', price_usd: '0.002'}` entries. Omitting the
+field declares a single payment option. For a route template like
+`/v1/reports/{id}`, set `example_request.path_params.id` to a string such as
+`"42"`. Both fields extend the upstream schema for Axum. The Open-Meteo example
+uses the upstream-compatible fields only.
+
+Run the same check as the required CI job from the repository root. Use a Python
+virtual environment for the validator dependencies.
+
+```sh
+python -m pip install -r service/scripts/manifest-requirements.txt
+cargo build -p kite-x402-service --locked
+python service/scripts/kite_x402_manifest.py --service-bin target/debug/kite-x402-service
+```

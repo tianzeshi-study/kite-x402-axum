@@ -1,0 +1,87 @@
+import base64
+from copy import deepcopy
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from jsonschema import Draft202012Validator
+import yaml
+
+import kite_x402_manifest as catalog
+
+
+SAMPLE = catalog.ROOT / "services/open-meteo-weather/service.yaml"
+VALIDATOR = Draft202012Validator(json.loads((catalog.ROOT / "schema/service.schema.json").read_text()))
+
+
+def encode_challenge(options):
+    return base64.b64encode(json.dumps({"x402Version": 2, "accepts": options}).encode()).decode()
+
+
+class ServiceManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.manifest = yaml.safe_load(SAMPLE.read_text())
+        self.endpoint = self.manifest["endpoints"][0]
+
+    def test_converts_both_networks_in_quote_order(self):
+        self.endpoint["extra_payment_options"] = [{"network": "eip155:2366", "price_usd": "0.002"}]
+        expected = catalog.expected_options(self.manifest, self.endpoint)
+        self.assertEqual([option["amount"] for option in expected], ["1000000000000000", "2000"])
+        catalog.check_quote(402, encode_challenge(expected), expected)
+        with self.assertRaisesRegex(catalog.ManifestError, "option 1 network"):
+            catalog.check_quote(402, encode_challenge(expected[::-1]), expected)
+        with self.assertRaisesRegex(catalog.ManifestError, "expected 2 payment options"):
+            catalog.check_quote(402, encode_challenge(expected[:1]), expected)
+
+    def test_rejects_quote_drift(self):
+        expected = catalog.expected_options(self.manifest, self.endpoint)
+        for field in ("amount", "asset", "payTo", "network", "scheme"):
+            with self.subTest(field=field):
+                quote = deepcopy(expected)
+                quote[0][field] = "changed"
+                with self.assertRaisesRegex(catalog.ManifestError, f"option 1 {field}"):
+                    catalog.check_quote(402, encode_challenge(quote), expected)
+        with self.assertRaisesRegex(catalog.ManifestError, "malformed PAYMENT-REQUIRED"):
+            catalog.check_quote(402, "???", expected)
+        with self.assertRaisesRegex(catalog.ManifestError, "expected HTTP 402"):
+            catalog.check_quote(200, encode_challenge(expected), expected)
+
+    def test_rejects_unpayable_prices(self):
+        self.manifest["network"] = "eip155:2366"
+        for price, message in [("0", "positive uint256"), ("0.0000001", "exceeds 6"), ("9" * 78, "positive uint256")]:
+            with self.subTest(price=price), self.assertRaisesRegex(catalog.ManifestError, message):
+                self.endpoint["price_usd"] = price
+                catalog.expected_options(self.manifest, self.endpoint)
+
+    def test_route_coverage_rejects_unlisted_routes(self):
+        routes, _ = catalog.load_manifest(SAMPLE, VALIDATOR)
+        catalog.load_pricing(SAMPLE.with_name(".env.example"), routes)
+        with self.assertRaisesRegex(catalog.ManifestError, r"extra in config .*?/v1/elevation"):
+            catalog.load_pricing(SAMPLE.with_name(".env.example"), {("GET", "/v1/forecast")})
+        with self.assertRaisesRegex(catalog.ManifestError, r"missing in config .*?/v1/reports"):
+            catalog.load_pricing(SAMPLE.with_name(".env.example"), routes | {("GET", "/v1/reports")})
+
+    def test_schema_rejects_numeric_prices_and_duplicate_yaml_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manifest_path = Path(directory) / "service.yaml"
+            self.manifest["endpoints"][0]["price_usd"] = 0.001
+            manifest_path.write_text(yaml.safe_dump(self.manifest))
+            with self.assertRaisesRegex(catalog.ManifestError, r"endpoints\.0\.price_usd"):
+                catalog.load_manifest(manifest_path, VALIDATOR)
+            manifest_path.write_text("price_usd: '0.001'\nprice_usd: '0.002'\n")
+            with self.assertRaisesRegex(catalog.ManifestError, "duplicate YAML key"):
+                catalog.load_manifest(manifest_path, VALIDATOR)
+
+    def test_expands_route_templates_with_example_query(self):
+        endpoint = {"path": "/v1/reports/{id}", "example_request": {
+            "path_params": {"id": "some report"}, "query": {"fields": ["a", "b"]},
+        }}
+        self.assertEqual(catalog.example_target(endpoint), "/v1/reports/some%20report?fields=a&fields=b")
+        endpoint["example_request"]["path_params"] = {}
+        with self.assertRaisesRegex(catalog.ManifestError, r"path_params\.id"):
+            catalog.example_target(endpoint)
+
+
+if __name__ == "__main__":
+    unittest.main()
