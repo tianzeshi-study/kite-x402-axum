@@ -100,6 +100,8 @@ ASSET_DECIMALS = {
 # Default per-payment cap, as a USD amount ("0" disables it).
 DEFAULT_MAX_USD = "1"
 
+DEFAULT_PAYMENT_READ_TIMEOUT = 75
+
 # USD amounts are compared as integer micro-dollars, so the price check is
 # exact: no float ever touches a price.
 MICRO_USD = 10**6
@@ -309,7 +311,15 @@ def main() -> int:
             "Or set X402_MAX_PAYMENT_USD."
         ),
     )
+    parser.add_argument(
+        "--payment-timeout",
+        type=int,
+        default=DEFAULT_PAYMENT_READ_TIMEOUT,
+        help="signed request read timeout in seconds (1–3600, default %(default)s)",
+    )
     args = parser.parse_args()
+    if not 1 <= args.payment_timeout <= 3600:
+        parser.error("--payment-timeout must be between 1 and 3600 seconds")
 
     if not args.quote_only and not args.private_key:
         print("error: missing --private-key (or set X402_PRIVATE_KEY)", file=sys.stderr)
@@ -459,7 +469,7 @@ def main() -> int:
             args.url,
             json=body,
             headers={**headers, "PAYMENT-SIGNATURE": payment_header},
-            timeout=30,
+            timeout=(30, args.payment_timeout),
             allow_redirects=False,
         )
     except requests.RequestException:
