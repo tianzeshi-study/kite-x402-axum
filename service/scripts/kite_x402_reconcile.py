@@ -230,6 +230,9 @@ def main(argv=None):
     if args.rpc_url is None:
         args.rpc_url = default_rpc
     try:
+        # URL parsers may strip raw whitespace or control characters before validation.
+        if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in args.rpc_url):
+            raise ValueError
         parsed = urlsplit(args.rpc_url)
         # urlsplit validates a malformed port only when .port is read.
         # Requests drops port zero, which would send the lookup to the default port.
