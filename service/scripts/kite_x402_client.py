@@ -247,30 +247,37 @@ def pretty(obj) -> str:
     return json.dumps(obj, indent=2, sort_keys=False)
 
 
-def print_quote(version, requirements: dict) -> int:
+def _validate_payment_option(version, requirements: dict, *, allow_integer_amount=False) -> None:
     if type(version) is not int or version != 2 or requirements.get("scheme") != "exact":
-        print("error: expected an x402 v2 exact payment option", file=sys.stderr)
-        return 1
+        raise ValueError("expected an x402 v2 exact payment option")
 
     network = requirements.get("network")
     if not isinstance(network, str) or not re.fullmatch(r"eip155:[1-9][0-9]*", network):
-        print("error: quoted `network` must be an EVM chain identifier", file=sys.stderr)
-        return 1
+        raise ValueError("quoted `network` must be an EVM chain identifier")
 
     amount = requirements.get("amount")
+    # 付款模式原已接受 JSON 整数金额；保留精确整数兼容，不把布尔值当作金额。
+    if allow_integer_amount and type(amount) is int:
+        amount = str(amount)
     if (
         not isinstance(amount, str)
         or not re.fullmatch(r"[0-9]{1,78}", amount)
         or not 0 < int(amount) < (1 << 256)
     ):
-        print("error: quoted `amount` must be a positive uint256 decimal string", file=sys.stderr)
-        return 1
+        raise ValueError("quoted `amount` must be a positive uint256 decimal string")
 
     for field in ("asset", "payTo"):
         address = requirements.get(field)
         if not isinstance(address, str) or not re.fullmatch(r"0x[0-9a-fA-F]{40}", address):
-            print(f"error: quoted `{field}` must be an EVM address", file=sys.stderr)
-            return 1
+            raise ValueError(f"quoted `{field}` must be an EVM address")
+
+
+def print_quote(version, requirements: dict) -> int:
+    try:
+        _validate_payment_option(version, requirements)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
 
     print("\npayment quote (amount in atomic units):")
     print(pretty({field: requirements[field] for field in ("network", "asset", "amount", "payTo")}))
@@ -411,6 +418,8 @@ def main() -> int:
             requirements.get("asset"),
             cap_micro_usd,
         )
+        # 关闭价格上限只停止额度比较，不能跳过签名前的协议、金额与地址校验。
+        _validate_payment_option(challenge.get("x402Version"), requirements, allow_integer_amount=True)
     except ValueError as error:
         print(f"error: {error}; no payment was signed", file=sys.stderr)
         return 1
