@@ -2621,6 +2621,35 @@ async fn route_prices_resolve_extra_payment_options_per_route() {
 }
 
 #[tokio::test]
+async fn flat_pricing_rejects_unfollowed_upstream_redirects_without_settling() {
+    let target = Mocks::start().await;
+    let mocks = Mocks::start().await;
+    let svc = Service::start_with(&mocks).await;
+    let target_url = format!("{}/report", target.upstream_url);
+
+    for location in [Some(target_url), None] {
+        let mut redirect = UpstreamReply::json(302);
+        if let Some(location) = location {
+            redirect.headers.push(("location".into(), location));
+        }
+        mocks.upstream.set_reply(redirect);
+
+        let paid = svc.pay_get("/v1/report").await;
+        assert_eq!(paid.status(), 502);
+        assert!(!paid.headers().contains_key("location"));
+        assert!(!paid.headers().contains_key("payment-response"));
+        assert_eq!(
+            paid.json::<Value>().await.unwrap(),
+            json!({"error": "upstream redirect was not followed"})
+        );
+    }
+
+    assert_eq!(mocks.upstream.count(), 2);
+    assert_eq!(target.upstream.count(), 0);
+    assert_eq!(mocks.facilitator.settle_count(), 0);
+}
+
+#[tokio::test]
 async fn route_prices_reject_upstream_redirects_without_settling() {
     let mocks = Mocks::start().await;
     let mut redirect = UpstreamReply::json(307);
@@ -2635,9 +2664,66 @@ async fn route_prices_reject_upstream_redirects_without_settling() {
 
     let paid = svc.pay_get("/v1/reports/first").await;
     assert_eq!(paid.status(), 502);
+    assert!(!paid.headers().contains_key("location"));
     assert!(!paid.headers().contains_key("payment-response"));
+    assert_eq!(
+        paid.json::<Value>().await.unwrap(),
+        json!({"error": "upstream redirect was not followed"})
+    );
     assert_eq!(mocks.upstream.count(), 1);
     assert_eq!(mocks.facilitator.settle_count(), 0);
+}
+
+#[tokio::test]
+async fn flat_pricing_settles_once_after_a_followed_same_origin_redirect() {
+    let mocks = Mocks::start().await;
+    let upstream = common::serve(
+        Router::new()
+            .route(
+                "/report",
+                axum::routing::get(|| async { axum::response::Redirect::temporary("/final") }),
+            )
+            .route("/final", axum::routing::get(|| async { "final report" })),
+    )
+    .await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.push(("UPSTREAM_URL".into(), upstream));
+    let svc = Service::start(env).await;
+
+    let paid = svc.pay_get("/v1/report").await;
+    assert_eq!(paid.status(), 200);
+    assert_eq!(header_json(&paid, "payment-response")["success"], true);
+    assert_eq!(paid.text().await.unwrap(), "final report");
+    assert_eq!(mocks.facilitator.settle_count(), 1);
+}
+
+#[tokio::test]
+async fn a_paid_conditional_request_can_return_not_modified() {
+    let mocks = Mocks::start().await;
+    let mut reply = UpstreamReply::json(304);
+    reply.body.clear();
+    reply.headers.push(("etag".into(), r#""v1""#.into()));
+    mocks.upstream.set_reply(reply);
+    let svc = Service::start_with(&mocks).await;
+    let requirements = svc.requirements("/v1/report").await;
+
+    let paid = svc
+        .http
+        .get(svc.url("/v1/report"))
+        .header("if-none-match", r#""v1""#)
+        .header("payment-signature", payment_header(&requirements))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paid.status(), 304);
+    assert_eq!(paid.headers()["etag"], r#""v1""#);
+    assert_eq!(
+        mocks.upstream.last().header("if-none-match"),
+        Some(r#""v1""#)
+    );
+    assert_eq!(header_json(&paid, "payment-response")["success"], true);
+    assert!(paid.bytes().await.unwrap().is_empty());
+    assert_eq!(mocks.facilitator.settle_count(), 1);
 }
 
 #[tokio::test]

@@ -74,6 +74,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   clock. The same limiter now also reclaims keys that stop calling: a sweep runs
   once per `SWEEP_EVERY_ADMISSIONS` admissions, so keys taken from caller
   strings (client IPs, API keys) no longer occupy one queue each forever.
+- The service returns HTTP `502` without settling when an upstream redirect
+  remains unfollowed. Paid conditional requests can still return `304`.
 - Webhook delivery IDs remain stable on retries and no longer restart at 1
   across service instances. Receivers should treat `X-Kite-Delivery-Id` as
   an opaque string. The Rust queue API still uses local numeric IDs.

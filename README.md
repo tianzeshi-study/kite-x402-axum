@@ -26,9 +26,9 @@ Two crates:
   server, the same shape as `main.go` / `src/index.ts` in the other two
   templates.
 
-The payment middleware verifies the signature before your upstream is called
-and settles only when the upstream responded with a status below 400, so a
-failed upstream call never charges the buyer. See
+The payment middleware verifies the signature before calling your upstream and
+settles only when the protected handler returns a status below 400. The service
+converts unfollowed upstream redirects into HTTP `502` before settlement. See
 [`kite-x402-axum`'s crate docs](kite-x402-axum/src/lib.rs) for the one place
 this template's behavior is a deliberate choice rather than a direct port:
 what happens when the facilitator itself can't be reached.
@@ -93,9 +93,12 @@ testnet or `$0.002` on mainnet. The report costs `$0.05` on testnet or `$0.06`
 on mainnet.
 
 Configure the same price for each public path or method your upstream treats as
-an alias of the same operation. With at least one pricing rule, the proxy rejects
-upstream redirects it would otherwise follow with HTTP `502` and skips settlement.
-Use the upstream's final URL so each payment applies to the requested route.
+an alias of the same operation. Without pricing rules, the service follows
+same-origin redirects allowed by the upstream client policy. With pricing rules,
+it follows no redirects so each payment applies to the requested route. An
+unfollowed redirect returns HTTP `502` and skips settlement. Configure the final
+upstream URL to serve routes that would otherwise redirect. A `304 Not Modified`
+response can still complete a paid conditional request.
 
 ## Rate Limiting
 
@@ -382,7 +385,7 @@ The service emits structured JSON error bodies:
 
 - **`404 Not Found`**: Returns `{"error": "not_found", "message": "route not found"}` for unknown paths outside `/v1/*` and `/healthz`.
 - **`402 Payment Required`**: Issues standard x402 challenge with `PAYMENT-REQUIRED` headers.
-- **`502 Bad Gateway`**: Emitted when the upstream fails, with protected data withheld. An unreachable upstream returns `{"error": "upstream unreachable"}`; the transport error stays in the service log.
+- **`502 Bad Gateway`**: An unreachable upstream returns `{"error": "upstream unreachable"}`. An unfollowed upstream redirect returns `{"error": "upstream redirect was not followed"}`. The service skips settlement in both cases.
 
 ## Health and Readiness Probes
 
@@ -585,10 +588,11 @@ go wrong:
    now passed through, since nothing in the proxy decompresses.
 3. **The legacy `X-PAYMENT` header reached the upstream.** Both payment
    headers are now removed before forwarding.
-4. **An injected credential followed cross-host redirects.** The service builds
-   its upstream client with `proxy::same_origin_redirect_policy()`, which
-   follows same-origin redirects and returns any other `3xx` to the buyer.
-   If you supply your own `reqwest::Client`, build it the same way.
+4. **An injected credential followed cross-host redirects.** For flat pricing,
+   the service uses `proxy::same_origin_redirect_policy()` to restrict the hops
+   the upstream client follows. The paid service returns `502` without settling
+   if it receives an unfollowed redirect. Use the same policy when supplying
+   your own `reqwest::Client` to the library proxy.
 5. **Dot segments could climb out of the upstream base path.** With
    `UPSTREAM_URL=https://host/public`, a request for `/v1/../secret` (or
    `%2e%2e`) used to be forwarded to `/secret` with the credential attached.
