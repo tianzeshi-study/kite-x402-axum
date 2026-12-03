@@ -1,8 +1,24 @@
 //! Memory-efficient sliding-window rate limiter for Kite x402 payment endpoints.
+//!
+//! Each key owns the timestamps it was admitted at, pruned to the current
+//! window on every admission. Keys that stop calling are reclaimed by a sweep
+//! of the whole key space that runs once every [`SWEEP_EVERY_ADMISSIONS`]
+//! admissions, so the number of retained keys stays bounded by the churn of a
+//! few dozen admissions instead of growing with every key ever seen. That
+//! matters because keys are caller-controlled strings (client IPs, API keys,
+//! payer addresses): an unauthenticated caller can rotate them, and an entry
+//! that was only valid for one window must not be retained forever.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// How many admissions may pass between two sweeps of the whole key space.
+///
+/// A sweep is one pass over the retained keys, so running it at most once per
+/// this many admissions keeps the amortized cost per admission constant while
+/// still reclaiming keys within a bounded number of calls.
+pub const SWEEP_EVERY_ADMISSIONS: usize = 64;
 
 /// Configuration for the sliding-window rate limiter.
 #[derive(Debug, Clone)]
@@ -22,11 +38,45 @@ impl Default for SlidingWindowConfig {
     }
 }
 
+/// The retained timestamps per key, plus the admission counter that paces sweeps.
+#[derive(Debug, Default)]
+struct Retained {
+    keys: HashMap<String, VecDeque<Instant>>,
+    admissions: usize,
+}
+
 /// Per-key sliding-window rate limiter.
 #[derive(Debug)]
 pub struct SlidingWindowLimiter {
     config: SlidingWindowConfig,
-    state: Mutex<HashMap<String, VecDeque<Instant>>>,
+    state: Mutex<Retained>,
+}
+
+/// Drops the timestamps that are older than `window` as of `now`.
+///
+/// Ages are compared instead of a precomputed cutoff on purpose: `now - window`
+/// is not representable while the clock is younger than the window (a host
+/// that booted a minute ago), and the previous `unwrap_or(now)` fallback then
+/// used `now` as the cutoff — which expired every recorded timestamp, so the
+/// limiter admitted every request for the whole first window of uptime.
+/// `saturating_duration_since` also treats a timestamp from the future as age
+/// zero instead of wrapping, so a backward clock step cannot drop live quota.
+fn trim(timestamps: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+    while let Some(&first) = timestamps.front() {
+        if now.saturating_duration_since(first) > window {
+            timestamps.pop_front();
+        } else {
+            break;
+        }
+    }
+}
+
+/// Trims every key, then forgets the keys left with no timestamps in the window.
+fn trim_all(keys: &mut HashMap<String, VecDeque<Instant>>, now: Instant, window: Duration) {
+    keys.retain(|_, timestamps| {
+        trim(timestamps, now, window);
+        !timestamps.is_empty()
+    });
 }
 
 impl SlidingWindowLimiter {
@@ -35,8 +85,18 @@ impl SlidingWindowLimiter {
     pub fn new(config: SlidingWindowConfig) -> Self {
         Self {
             config,
-            state: Mutex::new(HashMap::new()),
+            state: Mutex::new(Retained::default()),
         }
+    }
+
+    /// Number of keys currently retained.
+    ///
+    /// Includes keys whose timestamps all expired but that the next sweep has
+    /// not reached yet, so this is an upper bound on the keys still within
+    /// their window. Exposed so a caller can watch the limiter's memory use.
+    #[must_use]
+    pub fn tracked_keys(&self) -> usize {
+        self.state.lock().unwrap().keys.len()
     }
 
     /// Records a request for `key`; returns the remaining quota, or `Err(retry_after)` if the limit is exceeded.
@@ -45,26 +105,31 @@ impl SlidingWindowLimiter {
         // timestamp to derive a retry hint from, so the whole window is
         // reported. Checking this first also keeps the code below off the
         // empty-window path, where `timestamps.front().unwrap()` would panic.
+        // It also records nothing, so a zero allowance retains no keys.
         if self.config.max_requests == 0 {
             return Err(self.config.window_duration);
         }
 
-        let mut map = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let now = Instant::now();
-        let cutoff = now.checked_sub(self.config.window_duration).unwrap_or(now);
+        let window = self.config.window_duration;
 
-        let timestamps = map.entry(key.to_owned()).or_default();
-        while let Some(&first) = timestamps.front() {
-            if first < cutoff {
-                timestamps.pop_front();
-            } else {
-                break;
-            }
+        // Reclaim keys that stopped calling instead of keeping one queue per
+        // key ever seen. The sweep costs one pass over the retained keys and
+        // runs at most once per `SWEEP_EVERY_ADMISSIONS` admissions, so a
+        // caller cannot make every admission pay for it.
+        state.admissions += 1;
+        if state.admissions >= SWEEP_EVERY_ADMISSIONS {
+            state.admissions = 0;
+            trim_all(&mut state.keys, now, window);
         }
+
+        let timestamps = state.keys.entry(key.to_owned()).or_default();
+        trim(timestamps, now, window);
 
         if timestamps.len() >= self.config.max_requests {
             let earliest = *timestamps.front().unwrap();
-            let retry_after = earliest + self.config.window_duration - now;
+            let retry_after = earliest + window - now;
             return Err(retry_after);
         }
 
@@ -74,8 +139,8 @@ impl SlidingWindowLimiter {
 
     /// Clears all recorded requests for `key`.
     pub fn reset(&self, key: &str) {
-        let mut map = self.state.lock().unwrap();
-        map.remove(key);
+        let mut state = self.state.lock().unwrap();
+        state.keys.remove(key);
     }
 }
 
@@ -113,7 +178,7 @@ mod tests {
         for i in 0..100 {
             assert!(limiter.check_and_record(&format!("client-{i}")).is_err());
         }
-        assert_eq!(limiter.state.lock().unwrap().len(), 0);
+        assert_eq!(limiter.state.lock().unwrap().keys.len(), 0);
     }
 
     #[test]
@@ -132,5 +197,67 @@ mod tests {
         assert_eq!(limiter.check_and_record("a"), Ok(0));
         assert!(limiter.check_and_record("a").is_err());
         assert_eq!(limiter.check_and_record("b"), Ok(0));
+    }
+
+    #[test]
+    fn keys_that_stop_calling_are_reclaimed() {
+        // One millisecond window: every key retained before the sleep below is
+        // out of the window by the time the next sweep runs, which is the
+        // worst case for a caller that rotates keys.
+        let limiter = limiter(1, Duration::from_millis(1));
+
+        for i in 0..100 {
+            assert_eq!(limiter.check_and_record(&format!("client-{i}")), Ok(0));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        for i in 0..SWEEP_EVERY_ADMISSIONS {
+            assert_eq!(limiter.check_and_record(&format!("next-{i}")), Ok(0));
+        }
+
+        assert!(
+            limiter.tracked_keys() <= SWEEP_EVERY_ADMISSIONS,
+            "retained {} keys after 164 single-window keys",
+            limiter.tracked_keys()
+        );
+    }
+
+    #[test]
+    fn the_window_survives_a_clock_younger_than_the_window() {
+        // A host that booted less than one window ago cannot represent
+        // `now - window`: the limit must still apply instead of expiring every
+        // timestamp on sight and admitting every request.
+        let limiter = limiter(2, Duration::from_secs(365 * 24 * 60 * 60));
+
+        assert_eq!(limiter.check_and_record("client"), Ok(1));
+        assert_eq!(limiter.check_and_record("client"), Ok(0));
+        assert!(limiter.check_and_record("client").is_err());
+    }
+
+    #[test]
+    fn a_sweep_never_resets_a_key_still_inside_its_window() {
+        let limiter = limiter(2, Duration::from_secs(3600));
+
+        assert_eq!(limiter.check_and_record("busy-client"), Ok(1));
+        assert_eq!(limiter.check_and_record("busy-client"), Ok(0));
+        // Push the retained keys past the sweep threshold with keys of their own.
+        for i in 0..(SWEEP_EVERY_ADMISSIONS * 4) {
+            limiter.check_and_record(&format!("other-{i}")).unwrap();
+        }
+
+        assert!(
+            limiter.check_and_record("busy-client").is_err(),
+            "a live key must keep its window across sweeps"
+        );
+    }
+
+    #[test]
+    fn resetting_a_key_still_releases_its_quota() {
+        let limiter = limiter(1, Duration::from_secs(30));
+
+        assert_eq!(limiter.check_and_record("client"), Ok(0));
+        assert!(limiter.check_and_record("client").is_err());
+        limiter.reset("client");
+        assert_eq!(limiter.check_and_record("client"), Ok(0));
+        assert_eq!(limiter.tracked_keys(), 1);
     }
 }
