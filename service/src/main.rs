@@ -952,11 +952,42 @@ async fn metrics_prometheus_endpoint(State(state): State<PrometheusState>) -> Re
         }
     }
     if let Some(dispatcher) = state.webhooks {
+        let webhooks = dispatcher.metrics_snapshot();
+        metric(
+            "kite_x402_webhook_queued",
+            "gauge",
+            "Webhook deliveries waiting in this replica's queue, including retries awaiting backoff.",
+            &webhooks.queued,
+        );
+        metric(
+            "kite_x402_webhook_in_flight",
+            "gauge",
+            "Webhook deliveries currently being sent by this replica.",
+            &webhooks.in_flight,
+        );
+        metric(
+            "kite_x402_webhook_attempts_total",
+            "counter",
+            "Completed webhook HTTP delivery attempts on this replica.",
+            &webhooks.attempts_total,
+        );
+        metric(
+            "kite_x402_webhook_delivered_total",
+            "counter",
+            "Webhook deliveries accepted by the receiver with a successful response on this replica.",
+            &webhooks.delivered_total,
+        );
+        metric(
+            "kite_x402_webhook_failed_attempts_total",
+            "counter",
+            "Failed webhook delivery attempts on this replica, including attempts later abandoned.",
+            &webhooks.failed_attempts_total,
+        );
         metric(
             "kite_x402_webhook_abandoned_total",
             "counter",
-            "Webhook deliveries abandoned on this replica.",
-            &dispatcher.metrics_snapshot().abandoned_total,
+            "Webhook deliveries abandoned on this replica after retry exhaustion or a full queue.",
+            &webhooks.abandoned_total,
         );
     }
     (

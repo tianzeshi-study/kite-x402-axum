@@ -743,7 +743,14 @@ every five seconds in the background. The scrape reads the cached sample.
 | `kite_x402_reconciliation_oldest_pending_age_seconds` | Seconds since the oldest pending attempt entered `settling`, or zero when the queue is empty. Records created before this metric use their last status update as an estimate. |
 | `kite_x402_reconciliation_snapshot_up` | `1` after a successful database sample and `0` before the first sample or after a collection failure. The pending count and age are omitted when this is `0`. |
 | `kite_x402_reconciliation_rpc_errors_total` | Process-local counter of background reconciliation scans that failed to query or validate chain RPC data. |
-| `kite_x402_webhook_abandoned_total` | Process-local counter of deliveries abandoned after retry exhaustion, a queue capacity drop, or an event ID generation failure. Exposed when `WEBHOOK_URLS` is configured. |
+| `kite_x402_webhook_queued` | Gauge: deliveries waiting in this replica's queue, including retries that are waiting out their backoff. Exposed when `WEBHOOK_URLS` is configured. |
+| `kite_x402_webhook_in_flight` | Gauge: deliveries being sent right now. |
+| `kite_x402_webhook_attempts_total` | Process-local counter of completed HTTP delivery attempts. |
+| `kite_x402_webhook_delivered_total` | Process-local counter of deliveries the receiver accepted with a 2xx response. |
+| `kite_x402_webhook_failed_attempts_total` | Process-local counter of failed attempts, including attempts that were later abandoned. |
+| `kite_x402_webhook_abandoned_total` | Process-local counter of deliveries abandoned after retry exhaustion, a queue capacity drop, or an event ID generation failure. |
+
+The webhook figures are per replica and reset on restart, so use `increase()` or `rate()` and aggregate across replicas with `sum by (job)`. For example, the share of attempts failing over ten minutes is `sum(increase(kite_x402_webhook_failed_attempts_total[10m])) / clamp_min(sum(increase(kite_x402_webhook_attempts_total[10m])), 1)`.
 
 Add [`monitoring/alerts.yml`](monitoring/alerts.yml) to Prometheus `rule_files`
 and configure an Alertmanager receiver for notifications. The example rules
