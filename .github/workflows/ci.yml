@@ -320,12 +320,55 @@ jobs:
         with:
           command: check bans licenses sources
 
+  alerts:
+    name: Prometheus alert rules
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PROMETHEUS_VERSION: "3.5.0"
+      # sha256 of prometheus-3.5.0.linux-amd64.tar.gz from the release's
+      # sha256sums.txt; bump both together.
+      PROMETHEUS_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: promtool-cache
+        with:
+          path: ~/promtool
+          key: promtool-${{ env.PROMETHEUS_VERSION }}-${{ env.PROMETHEUS_SHA256 }}
+      - name: Install promtool (checksum-verified)
+        if: steps.promtool-cache.outputs.cache-hit != 'true'
+        run: |
+          archive="prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          curl -fsSL -o "$archive" \
+            "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/${archive}"
+          echo "${PROMETHEUS_SHA256}  ${archive}" | sha256sum -c -
+          tar -xzf "$archive" --strip-components=1 --wildcards '*/promtool'
+          mv promtool ~/promtool
+      - name: Rules are valid and their unit tests pass
+        run: |
+          ~/promtool check rules monitoring/alerts.yml
+          ~/promtool test rules monitoring/alerts.test.yml
+      # The rules and their tests would keep passing if a metric were renamed
+      # in the code, because the tests feed hand-written series. Fail when an
+      # alert refers to a metric that nothing exports.
+      - name: Every metric the alerts use is exported by the code
+        run: |
+          status=0
+          for metric in $(grep -ohE 'kite_x402_[a-z0-9_]+' monitoring/alerts.yml monitoring/alerts.test.yml | sort -u); do
+            if ! grep -rqF "\"$metric\"" service/src kite-x402-axum/src; then
+              echo "::error::alert rules use $metric but no source file exports it" >&2
+              status=1
+            fi
+          done
+          exit $status
+
   # One stable name to mark as the required check in branch protection, so the
   # list of required jobs does not need editing whenever a job is added.
   ci-success:
     name: CI success
     if: always()
-    needs: [fmt, clippy, test, durable-settlement, msrv, docs, package, scripts, kx402, compose, deny, docker]
+    needs: [fmt, clippy, test, durable-settlement, msrv, docs, package, scripts, kx402, compose, deny, docker, alerts]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any required job failed or was cancelled
