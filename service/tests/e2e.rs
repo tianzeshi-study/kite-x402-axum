@@ -2156,6 +2156,16 @@ async fn an_invalid_price_starts_fine_but_fails_every_metered_request_with_500()
         .as_str()
         .unwrap()
         .contains("invalid PRICE_USD"));
+
+    let quote = svc
+        .get("/.well-known/x402/quote?method=GET&path=/v1/x")
+        .await;
+    assert_eq!(quote.status(), 500);
+    assert_eq!(
+        quote.json::<Value>().await.unwrap()["error"],
+        "invalid_payment_configuration"
+    );
+    assert!(mocks.timeline().is_empty());
 }
 
 #[tokio::test]
@@ -2618,6 +2628,111 @@ async fn route_prices_resolve_extra_payment_options_per_route() {
         let recorded = recorded.lock().unwrap();
         assert_eq!(recorded[0]["paymentRequirements"], accepts[1]);
     }
+}
+
+#[tokio::test]
+async fn route_quotes_match_payment_challenges_without_backend_calls() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        ("EXTRA_PAYMENT_OPTIONS".into(), "mainnet:0.002".into()),
+        (
+            "ROUTE_PRICES_USD".into(),
+            json!([
+                {"method": "POST", "path": "/v1/reports/{id}", "price": "0.05",
+                 "extra_payment_options": [{"network": "mainnet", "price": "0.06"}]},
+                {"method": "POST", "path": "/v1/reports/special", "price": "0.07",
+                 "extra_payment_options": []},
+                {"method": "GET", "path": "/v1/reports/{id}", "price": "0.03"},
+            ])
+            .to_string(),
+        ),
+    ]);
+    let svc = Service::start(env).await;
+    for (method, path, expected_amount, expected_alternative) in [
+        ("POST", "/v1/reports/42", "50000000000000000", Some("60000")),
+        ("POST", "/v1/reports/special", "70000000000000000", None),
+        (
+            "GET",
+            "/v1/reports/a%20b",
+            "30000000000000000",
+            Some("2000"),
+        ),
+        ("DELETE", "/v1/reports/42", "1000000000000000", Some("2000")),
+    ] {
+        let quote = svc
+            .http
+            .get(svc.url("/.well-known/x402/quote"))
+            .query(&[("method", method), ("path", path)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(quote.status(), 200);
+        assert_eq!(quote.headers()["cache-control"], "no-store");
+        let quote: Value = quote.json().await.unwrap();
+        assert_eq!(quote["method"], method);
+        assert_eq!(quote["path"], path);
+        assert_eq!(quote["accepts"][0]["amount"], expected_amount);
+        assert_eq!(
+            quote["accepts"].as_array().unwrap().len(),
+            1 + usize::from(expected_alternative.is_some())
+        );
+        if let Some(expected) = expected_alternative {
+            assert_eq!(quote["accepts"][1]["amount"], expected);
+        }
+
+        let challenge = svc
+            .http
+            .request(method.parse().unwrap(), svc.url(path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(challenge.status(), 402);
+        let challenge = header_json(&challenge, "payment-required");
+        assert_eq!(quote["x402Version"], challenge["x402Version"]);
+        assert_eq!(quote["accepts"], challenge["accepts"]);
+    }
+    assert!(mocks.timeline().is_empty());
+}
+
+#[tokio::test]
+async fn route_quotes_reject_invalid_and_unlisted_targets_in_strict_mode() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        ("ROUTE_PRICES_REQUIRE_MATCH".into(), "true".into()),
+        (
+            "ROUTE_PRICES_USD".into(),
+            json!([
+                {"method": "POST", "path": "/v1/reports/{id}", "price": "0.05"},
+            ])
+            .to_string(),
+        ),
+    ]);
+    let svc = Service::start(env).await;
+    for (method, path, expected_status) in [
+        ("POST", "/v1/reports/42", 200),
+        ("GET", "/v1/reports/42", 404),
+        ("POST", "/v1/other", 404),
+        ("post", "/v1/reports/42", 400),
+        ("POST", "/v1/reports/{id}", 400),
+        ("POST", "/v1/reports/42?format=json", 400),
+        ("GET", "/healthz", 400),
+    ] {
+        let quote = svc
+            .http
+            .get(svc.url("/.well-known/x402/quote"))
+            .query(&[("method", method), ("path", path)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(quote.status(), expected_status, "{method} {path}");
+    }
+    assert_eq!(
+        svc.get("/.well-known/x402/quote?method=GET").await.status(),
+        400
+    );
+    assert!(mocks.timeline().is_empty());
 }
 
 #[tokio::test]

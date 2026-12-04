@@ -428,7 +428,29 @@ The service exposes lightweight Kubernetes-compatible health endpoints outside t
 
   - `networks` and `assets` list the primary `KITE_NETWORK` first and then every network named in `EXTRA_PAYMENT_OPTIONS`, each once. An `assets` entry carries the token contract, its symbol and decimals, and the EIP-712 domain name and version the facilitator checks.
   - `price` is `PRICE_USD` and `extraPaymentOptions` mirrors `EXTRA_PAYMENT_OPTIONS`; the latter is absent when none is configured. Where the document and the 402 challenge both have a field, the key is the same.
-  - Per-route prices (`ROUTE_PRICES_USD`) and the facilitator URL are not published. The first would list the metered routes at an unmetered URL, and the second is server-side infrastructure that a buyer never contacts.
+  - This document shows default prices. For a specific operation, query the route quote below.
+
+- **`GET /.well-known/x402/quote`** returns the configured payment options for a supplied HTTP method and path. For example, request a quote for the `POST /v1/report` operation in [Pricing by route](#pricing-by-route):
+
+  ```sh
+  curl --fail-with-body --get 'http://localhost:8402/.well-known/x402/quote' \
+    --data-urlencode 'method=POST' \
+    --data-urlencode 'path=/v1/report'
+  ```
+
+  Use an uppercase HTTP method and a concrete URL-encoded `/v1/` path. Omit
+  the target's query string because it does not affect pricing. The response
+  includes `x402Version`, `method`, `path`, and `accepts`. The ordered `accepts`
+  array uses the same payment requirements as a `402` challenge, including the
+  amount in atomic units, network, asset, and recipient. The service computes
+  the quote from configuration and serves it with `Cache-Control: no-store`.
+
+  Invalid parameters return `400`. With strict matching enabled, an unlisted
+  method and path return `404`. Otherwise, an unmatched route gets the default
+  payment options. A quote describes gate pricing and does not check whether
+  the upstream implements the operation. Invalid configured pricing returns
+  `500`. The quote does not invoke the upstream, verify a signature, or settle
+  a payment.
 
 ## Payment webhooks
 
