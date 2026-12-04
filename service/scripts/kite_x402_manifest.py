@@ -133,10 +133,13 @@ def load_pricing(path, manifest_routes):
     if not isinstance(rules, list):
         raise ManifestError("ROUTE_PRICES_USD must be a JSON array")
     configured_routes = set()
-    for rule in rules:
+    for index, rule in enumerate(rules, start=1):
         if not isinstance(rule, dict) or not all(isinstance(rule.get(key), str) for key in ("method", "path")):
             raise ManifestError("each ROUTE_PRICES_USD rule needs a method and path")
-        configured_routes.add((rule["method"], rule["path"]))
+        route = (rule["method"], rule["path"])
+        if route in configured_routes:
+            raise ManifestError(f"ROUTE_PRICES_USD rule {index} duplicates {route[0]} {route[1]}")
+        configured_routes.add(route)
     if configured_routes != manifest_routes:
         missing = sorted(manifest_routes - configured_routes)
         extra = sorted(configured_routes - manifest_routes)
