@@ -935,6 +935,54 @@ async fn readyz_checks_global_extra_networks_in_one_probe() {
 }
 
 #[tokio::test]
+async fn readyz_checks_only_networks_offered_by_paid_routes() {
+    let mocks = Mocks::start().await;
+    let (facilitator_url, _) = counting_facilitator(json!([
+        {"x402Version": 2, "scheme": "exact", "network": "eip155:2368"}
+    ]))
+    .await;
+    let exact = json!({
+        "method": "GET", "path": "/v1/summary", "price": "0.02", "extra_payment_options": []
+    });
+    for (strict, global_extras, route_extras, expected) in [
+        (true, "mainnet:0.03", Some(json!([])), 200),
+        (true, "mainnet:0.03", None, 503),
+        (
+            true,
+            "",
+            Some(json!([{"network": "mainnet", "price": "0.06"}])),
+            503,
+        ),
+        (false, "mainnet:0.03", Some(json!([])), 503),
+    ] {
+        let mut rule = json!({"method": "GET", "path": "/v1/reports/{id}", "price": "0.05"});
+        if let Some(extras) = route_extras {
+            rule["extra_payment_options"] = extras;
+        }
+        let mut env = Service::base_env(&mocks, free_port());
+        env.extend([
+            ("FACILITATOR_URL".into(), facilitator_url.clone()),
+            ("EXTRA_PAYMENT_OPTIONS".into(), global_extras.into()),
+            ("ROUTE_PRICES_REQUIRE_MATCH".into(), strict.to_string()),
+            ("ROUTE_PRICES_USD".into(), json!([exact, rule]).to_string()),
+        ]);
+        let svc = Service::start(env).await;
+
+        let resp = svc.get("/readyz").await;
+        let status = resp.status();
+        let body = resp.json::<Value>().await.unwrap();
+        assert_eq!(status, expected, "strict={strict}, {rule}: {body}");
+        if expected == 200 {
+            assert_eq!(body["network"], "eip155:2368");
+            assert_eq!(body["networks"], json!(["eip155:2368"]));
+        } else {
+            assert_eq!(body["networks"], json!(["eip155:2366", "eip155:2368"]));
+            assert!(body["error"].as_str().unwrap().contains("eip155:2366"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn readyz_returns_503_when_facilitator_is_down_while_healthz_stays_200() {
     let mocks = Mocks::start().await;
     let mut env = Service::base_env(&mocks, free_port());
