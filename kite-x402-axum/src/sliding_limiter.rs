@@ -129,7 +129,8 @@ impl SlidingWindowLimiter {
 
         if timestamps.len() >= self.config.max_requests {
             let earliest = *timestamps.front().unwrap();
-            let retry_after = earliest + window - now;
+            // 重试结果是 Duration；直接按年龄扣减，避免超大窗口加到 Instant 时溢出并毒化锁。
+            let retry_after = window.saturating_sub(now.saturating_duration_since(earliest));
             return Err(retry_after);
         }
 
@@ -153,6 +154,21 @@ mod tests {
             max_requests,
             window_duration,
         })
+    }
+
+    #[test]
+    fn oversized_window_rejection_keeps_the_limiter_usable() {
+        for window in [Duration::MAX, Duration::from_secs(u64::MAX)] {
+            let limiter = limiter(1, window);
+            assert_eq!(limiter.check_and_record("limited-client"), Ok(0));
+
+            // 超大但合法的 Duration 不能在拒绝请求时变成 Instant 溢出并毒化共享锁。
+            let retry = limiter.check_and_record("limited-client").unwrap_err();
+            assert!(retry > Duration::ZERO && retry <= window);
+            assert_eq!(limiter.check_and_record("other-client"), Ok(0));
+            limiter.reset("limited-client");
+            assert_eq!(limiter.check_and_record("limited-client"), Ok(0));
+        }
     }
 
     #[test]
