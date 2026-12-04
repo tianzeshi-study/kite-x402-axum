@@ -24,9 +24,22 @@ pub(crate) struct WebhookSettings {
 
 impl std::fmt::Debug for WebhookSettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // 服务解析阶段的配置也可能进入诊断，转换为 SDK 配置前同样需要隐藏密钥。
+        // 服务配置已校验为HTTP(S)地址；转换SDK配置前也只显示来源，不复制路径令牌。
+        let origins: Vec<_> = self
+            .urls
+            .iter()
+            .map(|value| {
+                reqwest::Url::parse(value)
+                    .ok()
+                    .filter(|url| {
+                        matches!(url.scheme(), "http" | "https") && url.host_str().is_some()
+                    })
+                    .map(|url| url.origin().ascii_serialization())
+                    .unwrap_or_else(|| "[invalid webhook URL]".to_owned())
+            })
+            .collect();
         f.debug_struct("WebhookSettings")
-            .field("urls", &self.urls)
+            .field("target_origins", &origins)
             .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
             .field("max_retries", &self.max_retries)
             .finish()
@@ -163,6 +176,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(format!("{unsigned:?}").contains("secret: None"));
+    }
+
+    #[test]
+    fn webhook_origin_privacy_parsed_settings_keep_only_target_origins() {
+        let marker = "synthetic-webhook-target-private-value";
+        let target = format!("https://{marker}:{marker}@merchant.example:8443/hooks/{marker}?token={marker}#{marker}");
+        let settings = parse(&[("WEBHOOK_URLS", &target)]).unwrap().unwrap();
+        let original = settings.urls.clone();
+        for output in [format!("{settings:?}"), format!("{settings:#?}")] {
+            assert!(
+                !output.contains(marker),
+                "parsed webhook URL appeared in Debug"
+            );
+            assert!(output.contains("https://merchant.example:8443"));
+            assert!(!output.contains("/hooks/"));
+            assert!(output.contains("max_retries: 5"));
+        }
+        assert_eq!(settings.into_config().target_urls, original);
     }
 
     #[test]

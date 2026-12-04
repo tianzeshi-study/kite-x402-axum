@@ -538,6 +538,15 @@ startup warns about plain `http` to non-loopback hosts. The library exposes the
 same pieces (`WebhookDispatcher`, `run_delivery_worker`, `sign_payload`,
 `verify_signature_at`) for use outside this service.
 
+Webhook configuration and delivery-record `Debug` output show `target_origins`
+or `target_origin` (scheme, host and port) instead of full target URLs. This also
+applies to parsed service settings and nested dispatcher queue/history diagnostics.
+Userinfo, path, query and fragment are omitted because webhook access tokens can
+occur in any of those components. Invalid or unsupported target strings produce a
+fixed placeholder. The original targets remain unchanged for delivery, cloning and
+explicit field access/serialization; handle those values as sensitive data.
+Other payload fields and caller-supplied error strings are outside this protection.
+
 ## Browser CORS support
 
 The wrapper service supports Cross-Origin Resource Sharing (CORS) for web frontends, browser-based agents, and sandbox environments:

@@ -71,11 +71,12 @@ pub enum DeliveryStatus {
 }
 
 /// Record of an external webhook delivery attempt.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct WebhookDeliveryRecord {
     /// Dispatcher-local identifier used to look up this delivery.
     pub delivery_id: u64,
-    /// Endpoint the payload is delivered to.
+    /// Endpoint the payload is delivered to. Explicit field access and serialization
+    /// retain the complete URL; Debug shows only its origin.
     pub target_url: String,
     /// The payload being delivered.
     pub payload: WebhookPayload,
@@ -93,10 +94,35 @@ pub struct WebhookDeliveryRecord {
     pub last_attempt_ms: Option<u64>,
 }
 
+fn target_origin_for_debug(value: &str) -> String {
+    reqwest::Url::parse(value)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .map(|url| url.origin().ascii_serialization())
+        .unwrap_or_else(|| "[invalid webhook URL]".to_owned())
+}
+
+impl std::fmt::Debug for WebhookDeliveryRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 接收地址的路径本身也可能是访问令牌；队列/历史诊断只保留站点来源。
+        f.debug_struct("WebhookDeliveryRecord")
+            .field("delivery_id", &self.delivery_id)
+            .field("target_origin", &target_origin_for_debug(&self.target_url))
+            .field("payload", &self.payload)
+            .field("attempts", &self.attempts)
+            .field("max_retries", &self.max_retries)
+            .field("status", &self.status)
+            .field("last_status_code", &self.last_status_code)
+            .field("last_error", &self.last_error)
+            .field("last_attempt_ms", &self.last_attempt_ms)
+            .finish()
+    }
+}
+
 /// Configuration for webhook dispatcher.
 #[derive(Clone)]
 pub struct WebhookConfig {
-    /// Endpoints to deliver events to.
+    /// Endpoints to deliver events to. Debug omits userinfo, path, query and fragment.
     pub target_urls: Vec<String>,
     /// Maximum number of retries per delivery.
     pub max_retries: u32,
@@ -110,9 +136,16 @@ pub struct WebhookConfig {
 
 impl std::fmt::Debug for WebhookConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Debug 常用于诊断日志；只显示密钥是否配置，不能输出共享 HMAC 密钥本身。
+        // Debug常用于诊断；签名密钥及接收URL中的能力令牌都不能随配置对象输出。
         f.debug_struct("WebhookConfig")
-            .field("target_urls", &self.target_urls)
+            .field(
+                "target_origins",
+                &self
+                    .target_urls
+                    .iter()
+                    .map(|url| target_origin_for_debug(url))
+                    .collect::<Vec<_>>(),
+            )
             .field("max_retries", &self.max_retries)
             .field("initial_backoff", &self.initial_backoff)
             .field("max_queue_size", &self.max_queue_size)
