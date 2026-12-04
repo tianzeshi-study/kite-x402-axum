@@ -497,12 +497,13 @@ def main() -> int:
         )
         return 1
 
+    # 已签名请求的响应解析失败也须保留原授权恢复流程，不能让深度异常中断或触发重新付款。
     settlement = None
     settle_header = second.headers.get("PAYMENT-RESPONSE")
     if settle_header:
         try:
             settlement = b64_decode_json(settle_header)
-        except ValueError:
+        except (ValueError, RecursionError):
             print("error: invalid PAYMENT-RESPONSE header", file=sys.stderr)
         else:
             print("\nsettlement (PAYMENT-RESPONSE):")
@@ -514,7 +515,7 @@ def main() -> int:
         if retry_challenge:
             try:
                 rejection = b64_decode_json(retry_challenge)
-            except ValueError:
+            except (ValueError, RecursionError):
                 print("error: invalid PAYMENT-REQUIRED header", file=sys.stderr)
             else:
                 print("\npayment rejected:")
@@ -523,7 +524,7 @@ def main() -> int:
     print("\nresponse body:")
     try:
         print(pretty(second.json()))
-    except ValueError:
+    except (ValueError, RecursionError):
         print(second.text)
 
     if second.status_code >= 400:
