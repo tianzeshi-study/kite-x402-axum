@@ -2147,6 +2147,131 @@ async fn no_credential_is_injected_when_none_is_configured() {
     assert_eq!(mocks.upstream.last().header("authorization"), None);
 }
 
+fn upstream_auth_config_expect_failure(settings: Vec<(&str, std::ffi::OsString)>, expected: &str) {
+    let mut child = Command::new(BIN)
+        .env_clear()
+        .env("PAY_TO", PAY_TO)
+        .env("UPSTREAM_URL", "http://localhost:1")
+        .env("PORT", free_port().to_string())
+        .env("RUST_LOG", "off")
+        .envs(settings)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let exited = loop {
+        if child.try_wait().unwrap().is_some() {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    // 先回收原实现可能启动的进程再断言，失败回放也不能遗留服务。
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        exited,
+        "service remained running with invalid upstream credentials"
+    );
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains(expected),
+        "missing fixed setting diagnostic"
+    );
+    assert!(
+        !stderr.contains("fixture-credential"),
+        "credential was echoed at startup"
+    );
+    assert!(
+        !stderr.contains("fixture-header"),
+        "header input was echoed at startup"
+    );
+}
+
+#[test]
+fn upstream_auth_config_rejects_invalid_header_names_before_serving() {
+    for name in [
+        "fixture-header name",
+        "fixture-header:name",
+        "fixture-header\nname",
+    ] {
+        upstream_auth_config_expect_failure(
+            vec![
+                ("UPSTREAM_AUTH_HEADER", name.into()),
+                ("UPSTREAM_AUTH_VALUE", "fixture-credential".into()),
+            ],
+            "UPSTREAM_AUTH_HEADER must be a valid HTTP header name",
+        );
+    }
+}
+
+#[test]
+fn upstream_auth_config_rejects_invalid_header_values_without_echoing_them() {
+    for value in [
+        "fixture-credential\nvalue",
+        "fixture-credential\rvalue",
+        "fixture-credential\x7fvalue",
+    ] {
+        upstream_auth_config_expect_failure(
+            vec![
+                ("UPSTREAM_AUTH_HEADER", "X-Api-Key".into()),
+                ("UPSTREAM_AUTH_VALUE", value.into()),
+            ],
+            "UPSTREAM_AUTH_VALUE must be a valid HTTP header value",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn upstream_auth_config_rejects_non_unicode_credentials_instead_of_disabling_them() {
+    use std::os::unix::ffi::OsStringExt;
+    for key in ["UPSTREAM_AUTH_HEADER", "UPSTREAM_AUTH_VALUE"] {
+        let mut settings = vec![
+            ("UPSTREAM_AUTH_HEADER", "X-Api-Key".into()),
+            ("UPSTREAM_AUTH_VALUE", "fixture-credential".into()),
+        ];
+        settings.push((key, std::ffi::OsString::from_vec(vec![0xff])));
+        upstream_auth_config_expect_failure(settings, &format!("{key} must be valid Unicode"));
+    }
+}
+
+#[tokio::test]
+async fn upstream_auth_config_preserves_custom_default_and_disabled_modes() {
+    for (name, value, header, expected) in [
+        (
+            " X-Api-Key ",
+            " fixture\tcredential ",
+            "x-api-key",
+            Some("fixture\tcredential"),
+        ),
+        (
+            " \t ",
+            " Bearer fixture ",
+            "authorization",
+            Some("Bearer fixture"),
+        ),
+        ("unused invalid header", " \t ", "authorization", None),
+    ] {
+        let mocks = Mocks::start().await;
+        let mut env = Service::base_env(&mocks, free_port());
+        env.extend([
+            ("UPSTREAM_AUTH_HEADER".into(), name.into()),
+            ("UPSTREAM_AUTH_VALUE".into(), value.into()),
+        ]);
+        let service = Service::start(env).await;
+        let response = service.pay_get("/v1/x").await;
+        assert_eq!(response.status(), 200);
+        assert_eq!(mocks.upstream.last().header(header), expected);
+        assert_eq!(mocks.facilitator.verify_count(), 1);
+        assert_eq!(mocks.facilitator.settle_count(), 1);
+    }
+}
+
 #[tokio::test]
 async fn upstream_url_trailing_slash_is_trimmed() {
     let mocks = Mocks::start().await;

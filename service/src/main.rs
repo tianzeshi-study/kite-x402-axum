@@ -99,8 +99,8 @@ async fn run_service() {
     } = PaymentSettings::from_env().unwrap_or_else(|error| panic!("{error}"));
     let facilitator_url = env_or("FACILITATOR_URL", FACILITATOR_URL);
     let description = env_or("SERVICE_DESCRIPTION", "Paid API access via Kite x402");
-    let upstream_auth_header = env_or("UPSTREAM_AUTH_HEADER", "Authorization");
-    let upstream_auth_value = env_or("UPSTREAM_AUTH_VALUE", "");
+    let (upstream_auth_header, upstream_auth_value) =
+        upstream_auth_config().unwrap_or_else(|message| panic!("{message}"));
     let shutdown_timeout_secs: u64 = env_or("SHUTDOWN_TIMEOUT_SECONDS", "30")
         .parse()
         .expect("SHUTDOWN_TIMEOUT_SECONDS must be an integer between 1 and 86400");
@@ -1375,6 +1375,27 @@ fn env_or(key: &str, fallback: &str) -> String {
         Ok(v) if !v.trim().is_empty() => v.trim().to_owned(),
         _ => fallback.to_owned(),
     }
+}
+
+fn upstream_auth_config() -> Result<(String, String), String> {
+    let read = |key: &str, fallback: &str| match env::var(key) {
+        Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_owned()),
+        Ok(_) | Err(env::VarError::NotPresent) => Ok(fallback.to_owned()),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{key} must be valid Unicode")),
+    };
+    let name = read("UPSTREAM_AUTH_HEADER", "Authorization")?;
+    let value = read("UPSTREAM_AUTH_VALUE", "")?;
+    if !value.is_empty() {
+        // 代理只会注入可编码的头；启动时拒绝错误配置，避免静默丢失运营方凭据。
+        // 使用代理同一套解析规则，错误只标识配置项，不能回显密钥内容。
+        reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+            "UPSTREAM_AUTH_HEADER must be a valid HTTP header name when credentials are enabled"
+                .to_owned()
+        })?;
+        reqwest::header::HeaderValue::from_str(&value)
+            .map_err(|_| "UPSTREAM_AUTH_VALUE must be a valid HTTP header value".to_owned())?;
+    }
+    Ok((name, value))
 }
 
 /// Parses `PORT` — the gate's public listen port.
