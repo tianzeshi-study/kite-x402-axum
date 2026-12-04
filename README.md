@@ -107,6 +107,11 @@ unfollowed redirect returns HTTP `502` and skips settlement. Configure the final
 upstream URL to serve routes that would otherwise redirect. A `304 Not Modified`
 response can still complete a paid conditional request.
 
+The proxy buffers finite HTTP responses and does not tunnel upgraded connections.
+An upstream `101 Switching Protocols` returns HTTP `502` without settlement or a
+payment receipt; its upgrade headers are not passed to the buyer. This applies
+to flat and route-specific pricing and to the library proxy used on its own.
+
 ## Rate Limiting
 
 The service includes an in-memory token-bucket rate limiter that guards `/v1/*`

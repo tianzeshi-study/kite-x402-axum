@@ -309,6 +309,15 @@ pub async fn proxy(State(cfg): State<Arc<UpstreamConfig>>, req: Request) -> Resp
     let status = StatusCode::from_u16(upstream_response.status().as_u16())
         .unwrap_or(StatusCode::BAD_GATEWAY);
 
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        // 此代理只交付有限HTTP响应，不转交升级连接；101不能作为可结算的业务结果。
+        return (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(json!({ "error": "upstream protocol switching is not supported" })),
+        )
+            .into_response();
+    }
+
     tracing::debug!(
         url = %log_url,
         status = status.as_u16(),

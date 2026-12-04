@@ -2860,6 +2860,54 @@ async fn flat_pricing_settles_once_after_a_followed_same_origin_redirect() {
     assert_eq!(mocks.facilitator.settle_count(), 1);
 }
 
+async fn assert_upstream_protocol_switch_is_not_settled(route_pricing: bool) {
+    let mocks = Mocks::start().await;
+    let mut reply = UpstreamReply::json(101);
+    reply.body.clear();
+    reply.headers.extend([
+        ("connection".into(), "upgrade".into()),
+        ("upgrade".into(), "websocket".into()),
+    ]);
+    mocks.upstream.set_reply(reply);
+    let mut env = Service::base_env(&mocks, free_port());
+    if route_pricing {
+        env.push((
+            "ROUTE_PRICES_USD".into(),
+            r#"[{"method":"GET","path":"/v1/report","price":"0.05"}]"#.into(),
+        ));
+    }
+    let svc = Service::start(env).await;
+    let paid = svc.pay_get("/v1/report").await;
+
+    // 先检验真正的支付边界，不能把其他502错误冒充“原版错误结算”的反例。
+    assert_eq!(
+        mocks.facilitator.settle_count(),
+        0,
+        "upstream protocol switch reached settlement"
+    );
+    assert_eq!(mocks.facilitator.verify_count(), 1);
+    assert_eq!(mocks.upstream.count(), 1);
+    assert_eq!(mocks.timeline(), ["verify", "upstream"]);
+    assert_eq!(paid.status(), 502);
+    for name in ["connection", "upgrade", "payment-response"] {
+        assert!(!paid.headers().contains_key(name), "unexpected {name}");
+    }
+    assert_eq!(
+        paid.json::<Value>().await.unwrap(),
+        json!({"error": "upstream protocol switching is not supported"})
+    );
+}
+
+#[tokio::test]
+async fn flat_pricing_rejects_upstream_protocol_switch_without_settling() {
+    assert_upstream_protocol_switch_is_not_settled(false).await;
+}
+
+#[tokio::test]
+async fn route_pricing_rejects_upstream_protocol_switch_without_settling() {
+    assert_upstream_protocol_switch_is_not_settled(true).await;
+}
+
 #[tokio::test]
 async fn a_paid_conditional_request_can_return_not_modified() {
     let mocks = Mocks::start().await;

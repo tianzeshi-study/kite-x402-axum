@@ -75,6 +75,30 @@ async fn forwards_head_and_returns_no_body() {
 }
 
 #[tokio::test]
+async fn rejects_upstream_protocol_switch_in_the_library_proxy() {
+    let (mocks, app) = proxied(|_| {}).await;
+    let mut reply = UpstreamReply::json(101);
+    reply.body.clear();
+    reply.headers.extend([
+        ("connection".into(), "upgrade".into()),
+        ("upgrade".into(), "websocket".into()),
+    ]);
+    mocks.upstream.set_reply(reply);
+
+    // 运行真实HTTP上游和公开代理入口，不依赖服务外层另行纠正状态。
+    let response = send(&app, get_req("/v1/stream")).await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    for name in ["connection", "upgrade", "payment-response"] {
+        assert!(!response.headers().contains_key(name), "unexpected {name}");
+    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body_bytes(response).await).unwrap(),
+        serde_json::json!({"error": "upstream protocol switching is not supported"})
+    );
+    assert_eq!(mocks.upstream.count(), 1);
+}
+
+#[tokio::test]
 async fn forwards_request_bodies_byte_for_byte() {
     let (mocks, app) = proxied(|_| {}).await;
     let binary: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
