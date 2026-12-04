@@ -193,27 +193,24 @@ impl RoutePrices {
     }
 
     pub(super) fn advertised_networks(&self) -> Vec<&'static str> {
-        // Routes can inherit default payment options, so include their networks.
-        let route_extras = self
-            .overrides
-            .values()
-            .flat_map(HashMap::values)
-            .chain(
-                self.patterns
-                    .values()
-                    .flatten()
-                    .map(|pattern| &pattern.price),
-            )
-            .filter_map(|route| route.extras.as_deref())
-            .flatten();
-        let networks: BTreeSet<_> = std::iter::once(self.default.chain.network)
-            .chain(
-                self.extras
-                    .iter()
-                    .chain(route_extras)
-                    .map(|option| option.chain.network),
-            )
-            .collect();
+        let routes = self.overrides.values().flat_map(HashMap::values).chain(
+            self.patterns
+                .values()
+                .flatten()
+                .map(|pattern| &pattern.price),
+        );
+        let mut networks = BTreeSet::from([self.default.chain.network]);
+        let mut include_default_extras = !self.require_match;
+        for route in routes {
+            if let Some(extras) = &route.extras {
+                networks.extend(extras.iter().map(|option| option.chain.network));
+            } else {
+                include_default_extras = true;
+            }
+        }
+        if include_default_extras {
+            networks.extend(self.extras.iter().map(|option| option.chain.network));
+        }
         networks.into_iter().collect()
     }
 
