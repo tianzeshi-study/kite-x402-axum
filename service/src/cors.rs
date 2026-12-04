@@ -109,8 +109,13 @@ pub(crate) async fn cors_middleware(
     let is_options = req.method() == Method::OPTIONS;
     let matched_origin = origin_header.as_deref().and_then(|o| cors.match_origin(o));
 
-    // Handle browser CORS preflight requests (OPTIONS with Origin header)
-    if is_options && origin_header.is_some() {
+    // 只有带Origin和请求方法声明的OPTIONS才是预检；普通OPTIONS仍须经过路由与支付判断。
+    if is_options
+        && origin_header.is_some()
+        && req
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD)
+    {
         let mut response = StatusCode::NO_CONTENT.into_response();
         if matches!(cors.as_ref(), CorsConfig::Origins(_)) {
             vary_origin(response.headers_mut());
@@ -287,6 +292,7 @@ mod tests {
                     .method(Method::OPTIONS)
                     .uri("/v1/data")
                     .header(header::ORIGIN, "https://client.example.com")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -327,6 +333,7 @@ mod tests {
                     .method(Method::OPTIONS)
                     .uri("/v1/data")
                     .header(header::ORIGIN, "https://app.example.com")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -356,6 +363,7 @@ mod tests {
                     .method(Method::OPTIONS)
                     .uri("/v1/data")
                     .header(header::ORIGIN, "https://evil.com")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -429,5 +437,88 @@ mod tests {
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn cors_nonpreflight_options_reach_the_handler() {
+        for config in [
+            CorsConfig::Disabled,
+            CorsConfig::Wildcard,
+            CorsConfig::Origins(vec!["https://app.example.com".into()]),
+        ] {
+            let app = Router::new()
+                .route(
+                    "/v1/data",
+                    axum::routing::options(|| async { (StatusCode::ACCEPTED, "ordinary-options") }),
+                )
+                .layer(axum_mw::from_fn_with_state(
+                    Arc::new(config),
+                    cors_middleware,
+                ));
+            for origin in [
+                None,
+                Some("https://app.example.com"),
+                Some("https://denied.example"),
+            ] {
+                let mut request = Request::builder().method(Method::OPTIONS).uri("/v1/data");
+                if let Some(origin) = origin {
+                    request = request.header(header::ORIGIN, origin);
+                }
+                let response = app
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::ACCEPTED,
+                    "ordinary OPTIONS was swallowed as preflight"
+                );
+                assert!(!response
+                    .headers()
+                    .contains_key(header::ACCESS_CONTROL_ALLOW_METHODS));
+                assert_eq!(
+                    axum::body::to_bytes(response.into_body(), 128)
+                        .await
+                        .unwrap(),
+                    "ordinary-options"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_nonpreflight_request_method_alone_does_not_trigger_preflight() {
+        let app = Router::new()
+            .route(
+                "/v1/data",
+                axum::routing::options(|| async { StatusCode::ACCEPTED }),
+            )
+            .layer(axum_mw::from_fn_with_state(
+                Arc::new(CorsConfig::Wildcard),
+                cors_middleware,
+            ));
+        for origin in [None, Some("https://app.example.com")] {
+            let mut request = Request::builder()
+                .method(Method::OPTIONS)
+                .uri("/v1/data")
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET");
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if origin.is_some() {
+                    StatusCode::NO_CONTENT
+                } else {
+                    StatusCode::ACCEPTED
+                }
+            );
+        }
     }
 }

@@ -3666,6 +3666,7 @@ async fn cors_wildcard_handles_preflight_and_exposes_headers() {
         .http
         .request(reqwest::Method::OPTIONS, svc.url("/v1/data"))
         .header("Origin", "https://app.kiteai.com")
+        .header("Access-Control-Request-Method", "GET")
         .send()
         .await
         .unwrap();
@@ -3725,6 +3726,7 @@ async fn cors_origin_matching_and_vary() {
         .http
         .request(reqwest::Method::OPTIONS, svc.url("/v1/data"))
         .header("Origin", "https://app.example.com")
+        .header("Access-Control-Request-Method", "GET")
         .send()
         .await
         .unwrap();
@@ -3743,6 +3745,7 @@ async fn cors_origin_matching_and_vary() {
         .http
         .request(reqwest::Method::OPTIONS, svc.url("/v1/data"))
         .header("Origin", "https://unauthorized.org")
+        .header("Access-Control-Request-Method", "GET")
         .send()
         .await
         .unwrap();
@@ -3750,6 +3753,134 @@ async fn cors_origin_matching_and_vary() {
     assert!(!unmatched
         .headers()
         .contains_key("access-control-allow-origin"));
+}
+
+#[tokio::test]
+async fn cors_nonpreflight_options_keep_payment_and_paid_forwarding() {
+    for policy in ["*", "https://app.example.com"] {
+        let mocks = Mocks::start().await;
+        let mut env = Service::base_env(&mocks, free_port());
+        env.extend([
+            ("CORS_ORIGIN".into(), policy.into()),
+            ("ROUTE_PRICES_REQUIRE_MATCH".into(), "true".into()),
+            (
+                "ROUTE_PRICES_USD".into(),
+                json!([
+                    {"method":"GET", "path":"/v1/data", "price":"0.01"},
+                    {"method":"OPTIONS", "path":"/v1/data", "price":"0.02"}
+                ])
+                .to_string(),
+            ),
+        ]);
+        let svc = Service::start(env).await;
+        let challenge = svc
+            .http
+            .request(reqwest::Method::OPTIONS, svc.url("/v1/data"))
+            .header("Origin", "https://app.example.com")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            challenge.status(),
+            402,
+            "ordinary OPTIONS lost its payment challenge"
+        );
+        assert_eq!(challenge.headers()["access-control-allow-origin"], policy);
+        assert!(!challenge
+            .headers()
+            .contains_key("access-control-allow-methods"));
+        let required = header_json(&challenge, "payment-required");
+        let requirements: PaymentRequirements =
+            serde_json::from_value(required["accepts"][0].clone()).unwrap();
+        assert_eq!(requirements.amount, "20000000000000000");
+        assert!(mocks.timeline().is_empty());
+        let response = svc
+            .http
+            .request(reqwest::Method::OPTIONS, svc.url("/v1/data?format=json"))
+            .header("Origin", "https://app.example.com")
+            .header("PAYMENT-SIGNATURE", payment_header(&requirements))
+            .body("ordinary-options-body")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(header_json(&response, "payment-response")["success"], true);
+        assert_eq!(response.headers()["access-control-allow-origin"], policy);
+        let forwarded = mocks.upstream.last();
+        assert_eq!(forwarded.method, "OPTIONS");
+        assert_eq!(forwarded.path_and_query, "/data?format=json");
+        assert_eq!(forwarded.body, b"ordinary-options-body");
+        assert_eq!(mocks.facilitator.verify_count(), 1);
+        assert_eq!(mocks.upstream.count(), 1);
+        assert_eq!(mocks.facilitator.settle_count(), 1);
+        assert_eq!(mocks.timeline(), ["verify", "upstream", "settle"]);
+    }
+}
+
+#[tokio::test]
+async fn cors_nonpreflight_options_keep_strict_rejection_and_real_preflights() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        ("CORS_ORIGIN".into(), "https://app.example.com".into()),
+        ("ROUTE_PRICES_REQUIRE_MATCH".into(), "true".into()),
+        (
+            "ROUTE_PRICES_USD".into(),
+            r#"[{"method":"GET","path":"/v1/data","price":"0.01"}]"#.into(),
+        ),
+    ]);
+    let svc = Service::start(env).await;
+    for path in ["/v1/data", "/v1/admin"] {
+        for signature in [None, Some("synthetic-invalid-payment")] {
+            let mut request = svc
+                .http
+                .request(reqwest::Method::OPTIONS, svc.url(path))
+                .header("Origin", "https://app.example.com");
+            if let Some(signature) = signature {
+                request = request.header("PAYMENT-SIGNATURE", signature);
+            }
+            let response = request.send().await.unwrap();
+            assert_eq!(
+                response.status(),
+                404,
+                "ordinary OPTIONS lost strict-route rejection"
+            );
+            assert_eq!(
+                response.headers()["access-control-allow-origin"],
+                "https://app.example.com"
+            );
+            assert!(!response.headers().contains_key("payment-required"));
+            assert_eq!(
+                response.json::<Value>().await.unwrap(),
+                json!({"error":"not_found","message":"route not found"})
+            );
+        }
+        for origin in ["https://app.example.com", "https://denied.example"] {
+            // 真预检不进入支付门；未知路由和被拒绝来源保留原有204/头部策略。
+            let preflight = svc
+                .http
+                .request(reqwest::Method::OPTIONS, svc.url(path))
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "GET")
+                .header("Access-Control-Request-Headers", "Payment-Signature")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(preflight.status(), 204);
+            assert_eq!(
+                preflight
+                    .headers()
+                    .contains_key("access-control-allow-origin"),
+                origin == "https://app.example.com"
+            );
+            assert_eq!(preflight.headers()["vary"], "Origin");
+            assert!(!preflight.headers().contains_key("payment-required"));
+        }
+    }
+    assert!(mocks.timeline().is_empty());
+    assert_eq!(mocks.facilitator.verify_count(), 0);
+    assert_eq!(mocks.upstream.count(), 0);
+    assert_eq!(mocks.facilitator.settle_count(), 0);
 }
 
 fn expired_payment_header(requirements: &PaymentRequirements) -> String {

@@ -542,7 +542,7 @@ The wrapper service supports Cross-Origin Resource Sharing (CORS) for web fronte
 
 - **Configuration**: Set `CORS_ORIGIN="*"` to allow any origin, or provide a comma-separated list of allowed origins (e.g. `https://app.kiteai.com,http://localhost:3000`).
 - **Zero overhead when disabled**: When `CORS_ORIGIN` is unset (default), CORS middleware is not registered, ensuring zero overhead and complete backward compatibility.
-- **Safe preflight handling**: Browser preflight `OPTIONS` requests receive `204 No Content` with appropriate allow headers without triggering 402 challenges or charging buyers.
+- **Safe preflight handling**: Browser preflight `OPTIONS` requests receive `204 No Content` with appropriate allow headers without triggering 402 challenges or charging buyers. A preflight includes both `Origin` and `Access-Control-Request-Method`, as defined by the [Fetch Standard](https://fetch.spec.whatwg.org/#http-requests). Ordinary `OPTIONS` requests without the request-method header continue through normal routing and payment checks, including strict-route `404` responses.
 - **Header exposure**: Automatically exposes `Payment-Required`, `Payment-Response`, `X-Payment`, `Payment-Signature`, and `Retry-After` via `Access-Control-Expose-Headers`, allowing browser `fetch()` calls to read 402 challenge parameters and settlement receipts.
 
 ## Concurrency Admission Control
