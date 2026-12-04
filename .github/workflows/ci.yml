@@ -137,6 +137,24 @@ jobs:
       - run: python -m unittest discover -s service/scripts -p 'test_kite_x402_*.py'
 
 
+  service-manifests:
+    name: service manifests and x402 quotes
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: service/scripts/manifest-requirements.txt
+      - run: python -m pip install -r service/scripts/manifest-requirements.txt
+      - run: python -m unittest discover -s service/scripts -p 'test_service_manifest.py'
+      - run: cargo build -p kite-x402-service --locked
+      - run: python service/scripts/kite_x402_manifest.py --service-bin target/debug/kite-x402-service
+
   kx402:
     name: kx402 client contract
     runs-on: ubuntu-latest
@@ -368,7 +386,7 @@ jobs:
   ci-success:
     name: CI success
     if: always()
-    needs: [fmt, clippy, test, durable-settlement, msrv, docs, package, scripts, kx402, compose, deny, docker, alerts]
+    needs: [fmt, clippy, test, durable-settlement, msrv, docs, package, scripts, service-manifests, kx402, compose, deny, docker, alerts]
     runs-on: ubuntu-latest
     steps:
       - name: Fail if any required job failed or was cancelled

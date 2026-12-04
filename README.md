@@ -33,6 +33,13 @@ converts unfollowed upstream redirects into HTTP `502` before settlement. See
 this template's behavior is a deliberate choice rather than a direct port:
 what happens when the facilitator itself can't be reached.
 
+## Service manifests and quote checks
+
+The [service catalog](services/README.md) documents published routes, sample
+requests, and USD prices. Its CI check starts the real Axum binary with each
+service's checked-in pricing configuration and compares every unpaid
+`PAYMENT-REQUIRED` quote with the corresponding manifest entry.
+
 ## Pricing by route
 
 Set `ROUTE_PRICES_USD` in the service environment to charge different prices
@@ -869,6 +876,7 @@ request; the same commands work locally:
 | package | `cargo package -p kite-x402-axum --locked` |
 | scripts | Compile the Python client and run its settlement regression tests with `python -m unittest discover -s service/scripts`. Install `eth-account` and `requests` first. |
 | scripts | `python -m py_compile service/scripts/kite_x402_client.py` |
+| service manifests and x402 quotes | Validate the catalog schema and compare quotes from the built service. See [local commands](services/README.md). |
 | kx402 client contract | Builds the service, then pays it end to end with the [kx402](https://github.com/wilsonqc223/kite-x402-client) reference client (pinned tag, mock facilitator) — the server↔client wire contract in CI. |
 | scripts | Compile the client, reconciliation, and testnet smoke scripts with `python -m py_compile` and run their offline tests with `python -m unittest discover -s service/scripts -p 'test_kite_x402_*.py'`. Install `eth-account` and `requests` first. |
 | Docker Compose smoke test | Checks required settings, builds and starts the image, then verifies `/healthz` and the unsigned payment challenge. |

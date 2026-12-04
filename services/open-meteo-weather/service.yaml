@@ -1,0 +1,35 @@
+schema: 1
+name: open-meteo-weather
+display_name: Open-Meteo Weather (Axum)
+description: Weather forecasts and terrain elevation for a coordinate, served through the Rust x402 proxy.
+maintainer:
+  github: lucax2
+status: draft
+network: eip155:2368
+pay_to: "0x0000000000000000000000000000000000000001"
+upstream:
+  name: Open-Meteo
+  url: https://api.open-meteo.com/v1
+  requires_api_key: false
+  terms_url: https://open-meteo.com/en/terms
+source: custom
+categories: [weather, geo]
+tags: [weather, forecast, elevation]
+endpoints:
+  - method: GET
+    path: /v1/forecast
+    summary: Current temperature and wind speed for a coordinate.
+    price_usd: "0.001"
+    example_request:
+      query:
+        latitude: 52.52
+        longitude: 13.41
+        current: temperature_2m,wind_speed_10m
+  - method: GET
+    path: /v1/elevation
+    summary: Terrain elevation in metres for a coordinate.
+    price_usd: "0.002"
+    example_request:
+      query:
+        latitude: 52.52
+        longitude: 13.41
