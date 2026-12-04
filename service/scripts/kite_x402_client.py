@@ -58,6 +58,7 @@ Choosing what to pay:
 import argparse
 import base64
 import json
+import math
 import os
 import re
 import secrets
@@ -123,13 +124,19 @@ def evm_chain_id(network: str) -> int:
     prefix, _, chain_id = network.partition(":")
     if prefix != "eip155":
         raise ValueError(f"unsupported network format: {network!r} (expected eip155:<chainId>)")
-    return int(chain_id)
+    chain_id = int(chain_id)
+    # EIP-712域的chainId是uint256，不能把不可编码的标识交给签名器。
+    if not 0 < chain_id < (1 << 256):
+        raise ValueError("payment network chain ID must be a positive uint256")
+    return chain_id
 
 
 def sign_authorization(private_key: str, requirements: dict, authorization: dict) -> str:
-    extra = requirements.get("extra") or {}
+    extra = requirements.get("extra")
+    if not isinstance(extra, dict):
+        raise ValueError("payment requirements extra must be an object with string name/version")
     name, version = extra.get("name"), extra.get("version")
-    if not name or not version:
+    if not isinstance(name, str) or not name or not isinstance(version, str) or not version:
         raise ValueError(
             "payment requirements are missing extra.name/extra.version "
             "(the EIP-712 domain) — is this really a Kite x402 wrapper?"
@@ -225,12 +232,22 @@ def build_payment_header(
     private_key: str, payer_address: str, requirements: dict, *, resource: Optional[dict] = None
 ) -> str:
     now = int(time.time())
+    timeout = requirements.get("maxTimeoutSeconds", 60)
+    # JSON布尔值不能当作1秒，数字字符串/小数不能隐式截断；整数浮点值保留已有兼容。
+    if type(timeout) not in (int, float) or (
+        isinstance(timeout, float) and (not math.isfinite(timeout) or not timeout.is_integer())
+    ):
+        raise ValueError("maxTimeoutSeconds must be a positive whole number of seconds")
+    seconds = int(timeout)
+    valid_before = now + seconds
+    if seconds <= 0 or not 0 <= valid_before < (1 << 256):
+        raise ValueError("maxTimeoutSeconds must produce a positive-duration uint256 expiry")
     authorization = {
         "from": payer_address,
         "to": requirements["payTo"],
         "value": requirements["amount"],
         "validAfter": "0",
-        "validBefore": str(now + int(requirements.get("maxTimeoutSeconds", 60))),
+        "validBefore": str(valid_before),
         "nonce": "0x" + secrets.token_bytes(32).hex(),
     }
     signature = sign_authorization(private_key, requirements, authorization)
@@ -455,9 +472,13 @@ def main() -> int:
         return 1
 
     print("\n--- 2) signing EIP-3009 TransferWithAuthorization")
-    payment_header = build_payment_header(
-        args.private_key, account.address, requirements, resource=resource
-    )
+    try:
+        payment_header = build_payment_header(
+            args.private_key, account.address, requirements, resource=resource
+        )
+    except ValueError as error:
+        print(f"error: {error}; no payment was signed", file=sys.stderr)
+        return 1
     authorization = b64_decode_json(payment_header)["payload"]["authorization"]
     reconcile_command = [
         sys.executable,
