@@ -349,6 +349,8 @@ async fn main() {
     )
     .unwrap_or_else(|err| panic!("invalid ROUTE_PRICES_USD: {err}"));
 
+    let route_prices = Arc::new(route_prices);
+
     // Redirects can move a verified request to a differently priced route.
     let redirect_policy = if route_prices.has_overrides() {
         reqwest::redirect::Policy::none()
@@ -375,7 +377,7 @@ async fn main() {
         .route("/{*path}", any(proxy_paid_route))
         .with_state(upstream_cfg)
         .layer(middleware::from_fn_with_state(
-            Arc::new(route_prices),
+            Arc::clone(&route_prices),
             route_payment,
         ))
         .layer(middleware::from_fn_with_state(
@@ -482,6 +484,10 @@ async fn main() {
         .route(
             "/.well-known/x402",
             axum::routing::get(well_known_x402).with_state(discovery),
+        )
+        .route(
+            "/.well-known/x402/quote",
+            axum::routing::get(route_prices::route_quote).with_state(route_prices),
         )
         .merge(metrics_router)
         .merge(diag_router)

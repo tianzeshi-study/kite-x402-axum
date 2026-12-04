@@ -4,17 +4,19 @@ use std::{
 };
 
 use axum::{
-    extract::{OriginalUri, Request, State},
-    http::{uri::PathAndQuery, Method, StatusCode},
+    extract::{OriginalUri, Query, Request, State},
+    http::{header, uri::PathAndQuery, Method, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
+    Json,
 };
 use kite_x402_axum::{
     kite::kite_chain_by_name,
     middleware::{x402_payment, x402_payment_multi, MultiPaymentConfig, PaymentConfig},
-    payment_options::PaymentOption,
+    payment_options::{requirements_all, PaymentOption},
 };
 use serde::{Deserialize, Deserializer};
+use serde_json::json;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -221,6 +223,22 @@ impl RoutePrices {
         !self.overrides.is_empty() || !self.patterns.is_empty()
     }
 
+    fn resolve(
+        &self,
+        method: &Method,
+        path: &str,
+    ) -> Option<(&Arc<PaymentConfig>, &[PaymentOption])> {
+        let route = self.price_for(method, path);
+        if self.require_match && route.is_none() {
+            return None;
+        }
+        let config = route.map_or(&self.default, |route| &route.primary);
+        let extras = route
+            .and_then(|route| route.extras.as_deref())
+            .unwrap_or(&self.extras);
+        Some((config, extras))
+    }
+
     fn price_for(&self, method: &Method, path: &str) -> Option<&RoutePrice> {
         self.overrides
             .get(path)
@@ -339,6 +357,70 @@ fn is_encoded_path(path: &str) -> bool {
     })
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct QuoteTarget {
+    method: String,
+    path: String,
+}
+
+pub(super) async fn route_quote(
+    State(prices): State<Arc<RoutePrices>>,
+    Query(target): Query<QuoteTarget>,
+) -> Response {
+    let no_store = [(header::CACHE_CONTROL, "no-store")];
+    let method = Method::from_bytes(target.method.as_bytes());
+    let Ok(method) = method else {
+        return invalid_quote_target();
+    };
+    if method == "*"
+        || target.method.bytes().any(|byte| byte.is_ascii_lowercase())
+        || !is_paid_path(&target.path)
+    {
+        return invalid_quote_target();
+    }
+    let Some((config, extras)) = prices.resolve(&method, &target.path) else {
+        return (no_store, super::not_found().await).into_response();
+    };
+    match requirements_all(&payment_options(config, extras), &config.pay_to) {
+        Ok(accepts) => (
+            no_store,
+            Json(json!({
+                "x402Version": 2,
+                "method": target.method,
+                "path": target.path,
+                "accepts": accepts,
+            })),
+        )
+            .into_response(),
+        Err(error) => {
+            tracing::error!(%error, "Failed to compute route quote");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                no_store,
+                Json(json!({"error": "invalid_payment_configuration"})),
+            )
+                .into_response()
+        }
+    }
+}
+
+fn invalid_quote_target() -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "invalid_quote_target",
+            "message": "specify an uppercase HTTP method and a concrete URL-encoded path under /v1/",
+        })),
+    ).into_response()
+}
+
+fn payment_options(config: &PaymentConfig, extras: &[PaymentOption]) -> Vec<PaymentOption> {
+    let mut options = vec![PaymentOption::new(config.chain, config.price_usd.clone())];
+    options.extend_from_slice(extras);
+    options
+}
+
 pub(super) async fn route_payment(
     State(prices): State<Arc<RoutePrices>>,
     OriginalUri(uri): OriginalUri,
@@ -354,23 +436,16 @@ pub(super) async fn route_payment(
             .into_response();
     }
     // Match the full public path before Axum strips the /v1 prefix.
-    let route = prices.price_for(req.method(), uri.path());
-    if prices.require_match && route.is_none() {
+    let Some((config, extras)) = prices.resolve(req.method(), uri.path()) else {
         return super::not_found().await.into_response();
-    }
-    let config = route.map_or(&prices.default, |route| &route.primary);
-    let extras = route
-        .and_then(|route| route.extras.as_deref())
-        .unwrap_or(&prices.extras);
+    };
     if extras.is_empty() {
         return x402_payment(State(Arc::clone(config)), req, next).await;
     }
     // Use the same route options for the challenge, verification and settlement.
-    let mut options = vec![PaymentOption::new(config.chain, config.price_usd.clone())];
-    options.extend_from_slice(extras);
     let multi = Arc::new(MultiPaymentConfig {
         pay_to: config.pay_to.clone(),
-        options,
+        options: payment_options(config, extras),
         description: config.description.clone(),
         facilitator: config.facilitator.clone(),
         expiration_guard: config.expiration_guard,

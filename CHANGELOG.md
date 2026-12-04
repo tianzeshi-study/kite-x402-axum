@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `GET /.well-known/x402/quote` reports the configured x402 payment options for a
+  method and path before the client sends the business request.
+
 - Python client: `--quote-only` displays a route's selected x402 payment option
   without a payer key or a signed request.
 - `service`: `/metrics/prometheus` now exports the whole webhook picture
