@@ -49,8 +49,8 @@ fn sample() -> Value {
     })
 }
 
-fn assert_private_rejection(body: Value, marker: &str) {
-    let bytes = serde_json::to_vec_pretty(&body).unwrap();
+fn assert_private_rejection(body: &Value, marker: &str) {
+    let bytes = serde_json::to_vec_pretty(body).unwrap();
     let header = STANDARD.encode(&bytes);
     let error =
         serde_json::from_slice::<kite_x402_axum::types::PaymentPayload>(&bytes).unwrap_err();
@@ -79,7 +79,7 @@ fn wire_log_privacy_rejects_string_version_without_echoing_it() {
     let marker = ["fixture", "version", "private", "value"].join("-");
     let mut body = sample();
     body["x402Version"] = json!(marker);
-    assert_private_rejection(body, &marker);
+    assert_private_rejection(&body, &marker);
 }
 
 #[test]
@@ -87,13 +87,13 @@ fn wire_log_privacy_rejects_string_timeout_without_echoing_it() {
     let marker = ["fixture", "timeout", "private", "value"].join("-");
     let mut body = sample();
     body["accepted"]["maxTimeoutSeconds"] = json!(marker);
-    assert_private_rejection(body, &marker);
+    assert_private_rejection(&body, &marker);
 }
 
 #[test]
 fn wire_log_privacy_rejects_top_level_string_without_echoing_it() {
     let marker = ["fixture", "root", "private", "value"].join("-");
-    assert_private_rejection(json!(marker), &marker);
+    assert_private_rejection(&json!(marker), &marker);
 }
 
 #[test]
