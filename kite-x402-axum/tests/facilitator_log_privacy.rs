@@ -67,6 +67,32 @@ fn facilitator_privacy_error_formats_keep_status_and_explicit_body_access() {
 }
 
 #[test]
+fn facilitator_privacy_local_capability_details_require_safe_network_identifiers() {
+    const PREFIX: &str = "x402 v2 exact capability is not offered for: ";
+    let local = FacilitatorError::BadResponse {
+        op: "probe",
+        status: 200,
+        body: format!("{PREFIX}eip155:2366, solana:mainnet"),
+    };
+    assert!(local.to_string().contains("eip155:2366, solana:mainnet"));
+    for (op, status, value) in [
+        ("probe", 200, MARKER.to_owned()),
+        ("probe", 200, format!("eip155:2366, {MARKER}")),
+        ("probe", 200, format!("eip155:{MARKER}?credential=value")),
+        ("probe", 503, MARKER.to_owned()),
+        ("verify", 200, MARKER.to_owned()),
+    ] {
+        let error = FacilitatorError::BadResponse {
+            op,
+            status,
+            body: format!("{PREFIX}{value}"),
+        };
+        assert_private(&error.to_string());
+        assert_private(&format!("{error:?}"));
+    }
+}
+
+#[test]
 fn facilitator_privacy_client_debug_keeps_endpoint_without_url_values() {
     let url = format!("https://{MARKER}:{MARKER}@example.test:8443/v2?key={MARKER}#{MARKER}");
     let client = FacilitatorClient::new(&url);
