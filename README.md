@@ -862,6 +862,12 @@ challenge and connection timeouts are 30 seconds. If the signed request times
 out, use the printed reconciliation command to check the original authorization
 before attempting another payment.
 
+The client exits successfully only with an HTTP 2xx response and a matching
+successful settlement receipt. An informational response such as HTTP 103 does
+not confirm that the paid operation completed, even if it includes a settlement
+header. Reconcile the original authorization before retrying; the client does
+not send another payment automatically.
+
 ### Inspect a route's payment quote
 
 With `eth-account` and `requests` installed, run the Python client against a
