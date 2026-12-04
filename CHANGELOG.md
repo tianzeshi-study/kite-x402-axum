@@ -72,6 +72,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The service keeps delivering settlement webhooks as HTTP requests drain on
   shutdown. Active and due deliveries can finish within the existing shutdown
   deadline.
+- `service`: `X-RateLimit-Limit` advertised the bucket's refill rate
+  (`RATE_LIMIT_RPS`) instead of its capacity, so a deployment that configures a
+  burst above the refill rate — the shape the README's own example uses — could
+  answer an admitted request with more `X-RateLimit-Remaining` than
+  `X-RateLimit-Limit`. The header now reports the bucket capacity
+  (`RATE_LIMIT_BURST`), which is the number `remaining` counts down from, on both
+  admitted and `429` responses.
 - `kite-x402-axum`: `SlidingWindowLimiter` expired every retained timestamp for
   the first window of uptime. It derived its cutoff as `now - window`, which is
   not representable on a host that booted less than one window ago, and the

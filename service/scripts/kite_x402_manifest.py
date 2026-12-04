@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Validate the service catalog and compare it with the Axum binary's unpaid quotes."""
+
+import argparse
+import base64
+from contextlib import contextmanager
+from http.client import HTTPConnection, HTTPException
+import json
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import quote, urlencode
+
+from dotenv import dotenv_values
+from jsonschema import Draft202012Validator
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[2]
+# Keep expected chain data independent of the binary being checked.
+ASSETS = {
+    "eip155:2366": ("0x7ab6f3ed87c42ef0adb67ed95090f8bf5240149e", 6),
+    "eip155:2368": ("0x38129cf4ce5e183eff248f42a7d345bb1b47621a", 18),
+}
+PRICING_ENV = {
+    "PAY_TO", "KITE_NETWORK", "PRICE_USD", "EXTRA_PAYMENT_OPTIONS",
+    "ROUTE_PRICES_USD", "ROUTE_PRICES_REQUIRE_MATCH",
+}
+PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+
+
+class ManifestError(ValueError):
+    """The manifest, pricing configuration, or observed quote is invalid."""
+
+
+class ManifestLoader(yaml.SafeLoader):
+    """Reject repeated YAML keys instead of silently using the last value."""
+
+    def construct_mapping(self, node, deep=False):
+        mapping = super().construct_mapping(node, deep=deep)
+        if len(mapping) != len(node.value):
+            raise ManifestError(f"duplicate YAML key at line {node.start_mark.line + 1}")
+        return mapping
+
+
+def expected_options(manifest, endpoint):
+    options = [{"network": manifest["network"], "price_usd": endpoint["price_usd"]}]
+    options.extend(endpoint.get("extra_payment_options", []))
+    expected = []
+    for option in options:
+        network = option["network"]
+        asset, decimals = ASSETS[network]
+        price = option["price_usd"]
+        whole, _, fraction = price.partition(".")
+        if len(fraction) > decimals:
+            raise ManifestError(f"{price} exceeds {decimals} decimal places on {network}")
+        amount = (whole + fraction.ljust(decimals, "0")).lstrip("0") or "0"
+        if amount == "0" or len(amount) > 78 or int(amount) >= 2 ** 256:
+            raise ManifestError(f"price {price} is outside the positive uint256 range on {network}")
+        requirements = {
+            "scheme": "exact", "network": network, "asset": asset,
+            "payTo": manifest["pay_to"].lower(), "amount": amount,
+        }
+        if requirements in expected:
+            raise ManifestError(f"duplicate payment option on {network} for {price}")
+        expected.append(requirements)
+    return expected
+
+
+def example_target(endpoint):
+    example = endpoint["example_request"]
+    path = endpoint["path"]
+    params = example.get("path_params", {})
+    names = set()
+    segments = []
+    for segment in path.split("/"):
+        placeholder = PLACEHOLDER.fullmatch(segment)
+        if placeholder:
+            name = placeholder[1]
+            names.add(name)
+            value = params.get(name)
+            if value is None or value in {".", ".."} or "/" in value or "\\" in value:
+                raise ManifestError(f"{path} needs a usable example_request.path_params.{name}")
+            segment = quote(value, safe="")
+        elif "{" in segment or "}" in segment:
+            raise ManifestError(f"invalid placeholder segment {segment!r} in {path}")
+        segments.append(segment)
+    if params.keys() != names:
+        raise ManifestError(f"example_request.path_params must match the placeholders in {path}")
+    query = urlencode(example.get("query", {}), doseq=True)
+    return "/".join(segments) + (f"?{query}" if query else "")
+
+
+def load_manifest(path, validator):
+    manifest = yaml.load(path.read_text(encoding="utf-8"), Loader=ManifestLoader)
+    error = next(validator.iter_errors(manifest), None)
+    if error:
+        field = ".".join(map(str, error.absolute_path)) or "manifest"
+        raise ManifestError(f"{field}: {error.message}")
+    if manifest["name"] != path.parent.name:
+        raise ManifestError("name must match the directory name")
+
+    keys = {(endpoint["method"], endpoint["path"]) for endpoint in manifest["endpoints"]}
+    if len(keys) != len(manifest["endpoints"]):
+        raise ManifestError("duplicate method and path in manifest endpoints")
+    probes = []
+    for endpoint in manifest["endpoints"]:
+        method, path = endpoint["method"], endpoint["path"]
+        try:
+            target = example_target(endpoint)
+            example_path = target.partition("?")[0]
+            if example_path != path and (method, example_path) in keys:
+                raise ManifestError(f"example resolves to the higher-priority route {example_path}")
+            options = expected_options(manifest, endpoint)
+        except ManifestError as error:
+            raise ManifestError(f"{method} {path}: {error}") from error
+        probes.append((method, target, options))
+    return keys, probes
+
+
+def load_pricing(path, manifest_routes):
+    if not path.is_file():
+        raise ManifestError(f"missing {path.name}")
+    values = dotenv_values(path, interpolate=False, encoding="utf-8")
+    env = {key: value for key, value in values.items() if key in PRICING_ENV and value is not None}
+    if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
+        raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
+    rules = json.loads(env.get("ROUTE_PRICES_USD", "[]"))
+    if not isinstance(rules, list):
+        raise ManifestError("ROUTE_PRICES_USD must be a JSON array")
+    configured_routes = set()
+    for rule in rules:
+        if not isinstance(rule, dict) or not all(isinstance(rule.get(key), str) for key in ("method", "path")):
+            raise ManifestError("each ROUTE_PRICES_USD rule needs a method and path")
+        configured_routes.add((rule["method"], rule["path"]))
+    if configured_routes != manifest_routes:
+        missing = sorted(manifest_routes - configured_routes)
+        extra = sorted(configured_routes - manifest_routes)
+        raise ManifestError(f"route list differs from manifest: missing in config {missing}, extra in config {extra}")
+    return env
+
+
+def request(port, method, target):
+    connection = HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        connection.request(method, target)
+        response = connection.getresponse()
+        return response.status, response.getheader("PAYMENT-REQUIRED")
+    finally:
+        connection.close()
+
+
+def check_quote(status, header, expected):
+    if status != 402:
+        raise ManifestError(f"expected HTTP 402, got {status}")
+    try:
+        challenge = json.loads(base64.b64decode(header or "", validate=True))
+    except ValueError:
+        raise ManifestError("missing or malformed PAYMENT-REQUIRED header") from None
+    version = challenge.get("x402Version") if isinstance(challenge, dict) else None
+    if type(version) is not int or version != 2:
+        raise ManifestError("expected x402Version 2 in PAYMENT-REQUIRED")
+    accepts = challenge.get("accepts")
+    if not isinstance(accepts, list) or len(accepts) != len(expected):
+        raise ManifestError(f"expected {len(expected)} payment options, got {accepts!r}")
+    for index, (got, wanted) in enumerate(zip(accepts, expected), start=1):
+        if not isinstance(got, dict):
+            raise ManifestError(f"payment option {index} must be an object")
+        for field, value in wanted.items():
+            actual = got.get(field)
+            if field in {"asset", "payTo"} and isinstance(actual, str):
+                actual = actual.lower()
+            if actual != value:
+                raise ManifestError(f"payment option {index} {field}: expected {value!r}, got {actual!r}")
+
+
+@contextmanager
+def running_service(binary, pricing_env):
+    with socket.socket() as listener:
+        listener.bind(("0.0.0.0", 0))
+        port = listener.getsockname()[1]
+    env = {
+        **pricing_env,
+        "PORT": str(port),
+        "UPSTREAM_URL": "http://127.0.0.1:0",
+        "FACILITATOR_URL": "http://127.0.0.1:0",
+        "RUST_LOG": "warn",
+    }
+    with tempfile.TemporaryDirectory(prefix="kite-x402-quotes-") as directory, tempfile.TemporaryFile() as logs:
+        # Stop dotenvy from picking up credentials in any parent directory.
+        (Path(directory) / ".env").touch()
+        with subprocess.Popen([binary], env=env, cwd=directory, stdout=logs, stderr=logs) as child:
+            try:
+                deadline = time.monotonic() + 10
+                while child.poll() is None and time.monotonic() < deadline:
+                    try:
+                        status, _ = request(port, "GET", "/healthz")
+                        if status == 200:
+                            break
+                    except (OSError, HTTPException):
+                        pass
+                    time.sleep(0.05)
+                else:
+                    logs.seek(0)
+                    output = logs.read().decode(errors="replace").strip()
+                    raise ManifestError(f"service did not become healthy (exit {child.poll()}): {output}")
+                yield port
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+
+
+def validate_service(path, validator, binary):
+    routes, probes = load_manifest(path, validator)
+    pricing = load_pricing(path.with_name(".env.example"), routes)
+    with running_service(binary, pricing) as port:
+        for method, target, expected in probes:
+            try:
+                check_quote(*request(port, method, target), expected)
+            except (ValueError, OSError, HTTPException) as error:
+                raise ManifestError(f"{method} {target}: {error}") from error
+            print(f"{path.parent.name}: {method} {target} — HTTP 402, {len(expected)} payment option(s) match")
+        status, _ = request(port, "OPTIONS", probes[0][1])
+        if status != 404:
+            raise ManifestError(f"undeclared method OPTIONS must return HTTP 404, got {status}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--service-bin", required=True, type=Path, help="path to the built kite-x402-service binary")
+    args = parser.parse_args()
+    schema = json.loads((ROOT / "schema/service.schema.json").read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(schema)
+    validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+    directories = sorted(
+        path for path in (ROOT / "services").iterdir()
+        if path.is_dir() and not path.name.startswith(".")
+    )
+    if not directories:
+        parser.exit(1, "no service manifests found\n")
+    failures = 0
+    for directory in directories:
+        path = directory / "service.yaml"
+        try:
+            validate_service(path, validator, args.service_bin.resolve())
+        except (OSError, ValueError, yaml.YAMLError, HTTPException) as error:
+            print(f"{path.relative_to(ROOT)}: {error}", file=sys.stderr)
+            failures += 1
+    return bool(failures)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
