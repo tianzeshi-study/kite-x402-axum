@@ -233,6 +233,11 @@ contract before using the configured precision for USDC.e on Kite mainnet
 or pieUSD on Kite testnet. It refuses to sign for other assets or for prices
 above the cap. Use `--quote-only` to inspect the quoted asset and atomic amount.
 
+For JSON requests, pass `--method POST --body '<JSON>'`. An explicit
+`--body 'null'` sends the JSON literal `null` with `Content-Type: application/json`
+on the initial request and the signed retry; omitting `--body` sends no body.
+Quote-only mode preserves the same body without loading a payer key or signing.
+
 ### Reconcile an uncertain Kite payment
 
 Before sending `PAYMENT-SIGNATURE`, the Python client prints a reconciliation
