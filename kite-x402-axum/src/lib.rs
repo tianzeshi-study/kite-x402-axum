@@ -65,6 +65,7 @@
 pub mod cache_store;
 pub mod circuit_breaker;
 pub mod cors_guard;
+mod diagnostics;
 pub mod expiration;
 pub mod facilitator;
 pub mod firewall;

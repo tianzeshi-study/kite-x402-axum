@@ -4719,3 +4719,94 @@ async fn prometheus_counts_a_failed_attempt_and_the_resulting_abandonment_separa
         Some(0)
     );
 }
+
+// URL 查询参数可能包含调用凭据；诊断日志不能复制它们，实际转发仍须保留。
+#[tokio::test]
+async fn debug_query_paid_requests_preserve_forwarding_without_logging_values() {
+    let mocks = Mocks::start().await;
+    let svc = Service::start(Service::debug_env(&mocks, free_port())).await;
+    let path = "/v1/forecast?api_key=query-privacy-fixture&region=north";
+    let challenge = svc.get(path).await;
+    assert_eq!(challenge.status(), 402);
+    let requirements =
+        serde_json::from_value(header_json(&challenge, "payment-required")["accepts"][0].clone())
+            .unwrap();
+    let response = svc
+        .http
+        .get(svc.url(path))
+        .header("PAYMENT-SIGNATURE", payment_header(&requirements))
+        .header("X-Request-Id", "query-log-paid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.headers()["x-request-id"], "query-log-paid");
+    assert_eq!(
+        mocks.upstream.last().path_and_query,
+        "/forecast?api_key=query-privacy-fixture&region=north"
+    );
+    assert_eq!(mocks.facilitator.settle_count(), 1);
+    let logs = svc.stop_and_read_logs();
+    assert!(
+        !logs.contains("query-privacy-fixture"),
+        "request query leaked into paid service logs"
+    );
+    assert!(
+        logs.contains("/v1/forecast")
+            && logs.contains("status=200")
+            && logs.contains("query-log-paid")
+    );
+}
+
+#[tokio::test]
+async fn debug_query_free_and_unpaid_paths_do_not_log_query_values() {
+    let mocks = Mocks::start().await;
+    let svc = Service::start(Service::debug_env(&mocks, free_port())).await;
+    for (path, status) in [
+        ("/healthz?token=query-privacy-fixture", 200),
+        ("/missing?token=query-privacy-fixture", 404),
+        ("/v1/forecast?token=query-privacy-fixture", 402),
+    ] {
+        assert_eq!(svc.get(path).await.status(), status);
+    }
+    assert_eq!(mocks.upstream.count(), 0);
+    assert_eq!(mocks.facilitator.verify_count(), 0);
+    let logs = svc.stop_and_read_logs();
+    assert!(
+        !logs.contains("query-privacy-fixture"),
+        "request query leaked into unpaid service logs"
+    );
+    assert!(
+        logs.contains("status=200") && logs.contains("status=404") && logs.contains("status=402")
+    );
+}
+
+#[tokio::test]
+async fn debug_query_transport_failures_do_not_reintroduce_urls_through_errors() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::debug_env(&mocks, free_port());
+    env.push(("UPSTREAM_URL".into(), "http://127.0.0.1:0".into()));
+    let svc = Service::start(env).await;
+    let path = "/v1/forecast?token=query-privacy-fixture";
+    let challenge = svc.get(path).await;
+    assert_eq!(challenge.status(), 402);
+    let requirements =
+        serde_json::from_value(header_json(&challenge, "payment-required")["accepts"][0].clone())
+            .unwrap();
+    let response = svc
+        .http
+        .get(svc.url(path))
+        .header("PAYMENT-SIGNATURE", payment_header(&requirements))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 502);
+    assert_eq!(mocks.facilitator.verify_count(), 1);
+    assert_eq!(mocks.facilitator.settle_count(), 0);
+    let logs = svc.stop_and_read_logs();
+    assert!(
+        !logs.contains("query-privacy-fixture"),
+        "request query leaked into transport-error logs"
+    );
+    assert!(logs.contains("Upstream API request failed") && logs.contains("status=502"));
+}

@@ -79,7 +79,7 @@ pub struct UpstreamConfig {
 impl std::fmt::Debug for UpstreamConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("UpstreamConfig")
-            .field("base_url", &self.base_url)
+            .field("base_url", &crate::diagnostics::url_for_log(&self.base_url))
             .field("auth_header", &self.auth_header)
             .field(
                 "auth_value",
@@ -181,8 +181,10 @@ pub async fn proxy(State(cfg): State<Arc<UpstreamConfig>>, req: Request) -> Resp
         .unwrap_or("/")
         .to_owned();
 
+    let log_path = crate::diagnostics::url_for_log(&path_and_query);
+
     if has_dot_segment(&path_and_query) {
-        tracing::warn!(path = %path_and_query, "Rejected request with dot segments in the path");
+        tracing::warn!(path = %log_path, "Rejected request with dot segments in the path");
         return (
             StatusCode::BAD_REQUEST,
             axum::Json(json!({ "error": "invalid request path" })),
@@ -205,10 +207,11 @@ pub async fn proxy(State(cfg): State<Arc<UpstreamConfig>>, req: Request) -> Resp
     };
 
     let url = format!("{}{}", cfg.base_url, forwarded);
+    let log_url = crate::diagnostics::url_for_log(&url);
 
     tracing::debug!(
-        original_path = %path_and_query,
-        forwarded_url = %url,
+        original_path = %log_path,
+        forwarded_url = %log_url,
         "Proxying request to upstream"
     );
 
@@ -270,7 +273,7 @@ pub async fn proxy(State(cfg): State<Arc<UpstreamConfig>>, req: Request) -> Resp
 
     tracing::debug!(
         method = %method,
-        url = %url,
+        url = %log_url,
         body_len = body_bytes.len(),
         "Dispatching request to upstream API"
     );
@@ -287,8 +290,9 @@ pub async fn proxy(State(cfg): State<Arc<UpstreamConfig>>, req: Request) -> Resp
         Ok(r) => r,
         Err(e) => {
             tracing::error!(
-                url = %url,
-                error = %e,
+                url = %log_url,
+                // reqwest 错误也包含请求 URL，不能绕过去除查询值的日志表示。
+                error = %e.without_url(),
                 "Upstream API request failed (unreachable or timed out)"
             );
             // >= 400, so the payment middleware will not settle this call.
@@ -306,7 +310,7 @@ pub async fn proxy(State(cfg): State<Arc<UpstreamConfig>>, req: Request) -> Resp
         .unwrap_or(StatusCode::BAD_GATEWAY);
 
     tracing::debug!(
-        url = %url,
+        url = %log_url,
         status = status.as_u16(),
         "Received response from upstream API"
     );

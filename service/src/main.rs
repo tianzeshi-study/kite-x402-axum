@@ -761,7 +761,8 @@ async fn http_request_logger(
 
     let start = std::time::Instant::now();
     let method = req.method().clone();
-    let uri = req.uri().clone();
+    // 仅日志使用路径；原始请求及其完整查询参数继续传给业务链路。
+    let uri = req.uri().path().to_owned();
 
     let request_id = req
         .headers()
