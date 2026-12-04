@@ -493,7 +493,7 @@ async fn verify_facilitator_errors_are_402_with_unavailable_message() {
 }
 
 #[tokio::test]
-async fn verify_http_error_includes_status_and_body_in_the_message() {
+async fn verify_http_error_keeps_status_without_echoing_body() {
     let mocks = Mocks::start().await;
     mocks.facilitator.set_verify(Reply::Raw {
         status: 503,
@@ -501,12 +501,18 @@ async fn verify_http_error_includes_status_and_body_in_the_message() {
     });
     let resp = pay_get(&mocks.app(), "/v1/forecast").await;
 
+    assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
     let err = header_json(resp.headers(), "PAYMENT-REQUIRED")["error"]
         .as_str()
         .unwrap()
         .to_owned();
     assert!(err.contains("503"), "{err}");
-    assert!(err.contains("maintenance window"), "{err}");
+    // 保留失败定位信息，但不能把可能回显授权的远端响应体发送给买方。
+    assert!(err.starts_with("facilitator verify unavailable"), "{err}");
+    assert!(!err.contains("maintenance window"), "{err}");
+    assert_eq!(mocks.facilitator.verify_count(), 1);
+    assert_eq!(mocks.upstream.count(), 0);
+    assert_eq!(mocks.facilitator.settle_count(), 0);
 }
 
 #[tokio::test]
