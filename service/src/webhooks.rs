@@ -15,11 +15,22 @@ const MAX_RETRIES_LIMIT: u32 = 20;
 const DEFAULT_MAX_RETRIES: u32 = 5;
 
 /// Validated webhook settings.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(crate) struct WebhookSettings {
     pub(crate) urls: Vec<String>,
     pub(crate) secret: Option<String>,
     pub(crate) max_retries: u32,
+}
+
+impl std::fmt::Debug for WebhookSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 服务解析阶段的配置也可能进入诊断，转换为 SDK 配置前同样需要隐藏密钥。
+        f.debug_struct("WebhookSettings")
+            .field("urls", &self.urls)
+            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
 }
 
 impl WebhookSettings {
@@ -127,6 +138,31 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         WebhookSettings::from_lookup(|k| map.get(k).cloned())
+    }
+
+    #[test]
+    fn webhook_debug_redacts_parsed_settings_secret() {
+        let secret = ["fixture", "only", "not", "a", "deployed", "key"].join("-");
+        let settings = parse(&[
+            ("WEBHOOK_URLS", "https://merchant.example/hook"),
+            ("WEBHOOK_SECRET", &secret),
+        ])
+        .unwrap()
+        .unwrap();
+        for output in [format!("{settings:?}"), format!("{settings:#?}")] {
+            assert!(
+                !output.contains(&secret),
+                "parsed HMAC key appeared in Debug"
+            );
+            assert!(output.contains("[REDACTED]"));
+            assert!(output.contains("max_retries: 5"));
+        }
+        let config = settings.into_config();
+        assert_eq!(config.signing_secret.as_deref(), Some(secret.as_str()));
+        let unsigned = parse(&[("WEBHOOK_URLS", "https://merchant.example/hook")])
+            .unwrap()
+            .unwrap();
+        assert!(format!("{unsigned:?}").contains("secret: None"));
     }
 
     #[test]

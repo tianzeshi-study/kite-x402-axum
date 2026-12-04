@@ -94,7 +94,7 @@ pub struct WebhookDeliveryRecord {
 }
 
 /// Configuration for webhook dispatcher.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebhookConfig {
     /// Endpoints to deliver events to.
     pub target_urls: Vec<String>,
@@ -106,6 +106,22 @@ pub struct WebhookConfig {
     pub max_queue_size: usize,
     /// Optional secret used to sign delivery payloads.
     pub signing_secret: Option<String>,
+}
+
+impl std::fmt::Debug for WebhookConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Debug 常用于诊断日志；只显示密钥是否配置，不能输出共享 HMAC 密钥本身。
+        f.debug_struct("WebhookConfig")
+            .field("target_urls", &self.target_urls)
+            .field("max_retries", &self.max_retries)
+            .field("initial_backoff", &self.initial_backoff)
+            .field("max_queue_size", &self.max_queue_size)
+            .field(
+                "signing_secret",
+                &self.signing_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 impl Default for WebhookConfig {
@@ -681,6 +697,67 @@ fn retry_is_due(record: &WebhookDeliveryRecord, now_ms: u64, delay: Duration) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn webhook_debug_redacts_config_signing_secret() {
+        let secret = ["fixture", "only", "not", "a", "deployed", "key"].join("-");
+        let config = WebhookConfig {
+            signing_secret: Some(secret.clone()),
+            max_retries: 7,
+            ..Default::default()
+        };
+        for output in [format!("{config:?}"), format!("{config:#?}")] {
+            assert!(
+                !output.contains(&secret),
+                "configured HMAC key appeared in Debug"
+            );
+            assert!(output.contains("[REDACTED]"));
+            assert!(output.contains("max_retries: 7"));
+        }
+        let unset = format!("{:?}", WebhookConfig::default());
+        assert!(unset.contains("signing_secret: None"));
+    }
+
+    #[test]
+    fn webhook_debug_redacts_nested_signing_secret() {
+        let secret = ["fixture", "only", "not", "a", "deployed", "key"].join("-");
+        let dispatcher = WebhookDispatcher::new(WebhookConfig {
+            signing_secret: Some(secret.clone()),
+            ..Default::default()
+        });
+        for copy in [dispatcher.clone(), dispatcher] {
+            for output in [format!("{copy:?}"), format!("{copy:#?}")] {
+                // 嵌套和克隆对象同样走配置的安全诊断表示，不能经dispatcher再次暴露密钥。
+                assert!(
+                    !output.contains(&secret),
+                    "nested HMAC key appeared in Debug"
+                );
+                assert!(output.contains("[REDACTED]"));
+            }
+        }
+    }
+
+    #[test]
+    fn webhook_debug_preserves_signing_material() {
+        let secret = ["fixture", "only", "not", "a", "deployed", "key"].join("-");
+        let config = WebhookConfig {
+            signing_secret: Some(secret.clone()),
+            ..Default::default()
+        };
+        let expected = crate::webhook_signing::sign_payload(&secret, 42, b"synthetic-body");
+        let _ = format!("{config:#?}");
+        let cloned = config.clone();
+        // 只改变Debug输出；真实签名所用值和Clone行为必须保持原样。
+        assert_eq!(
+            crate::webhook_signing::sign_payload(
+                cloned.signing_secret.as_deref().unwrap(),
+                42,
+                b"synthetic-body"
+            ),
+            expected
+        );
+        assert_eq!(config.signing_secret.as_deref(), Some(secret.as_str()));
+    }
 
     #[test]
     fn metrics_snapshot_tracks_queue_attempts_and_abandonment() {
