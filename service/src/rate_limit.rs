@@ -249,7 +249,7 @@ pub(crate) async fn rate_limit_middleware(
         match limiter.acquire(client_ip, Instant::now()) {
             Ok(remaining) => {
                 let mut response = next.run(req).await;
-                if let Ok(limit_val) = limiter.config.rps.to_string().parse() {
+                if let Ok(limit_val) = limiter.config.burst.to_string().parse() {
                     response
                         .headers_mut()
                         .insert("x-ratelimit-limit", limit_val);
@@ -280,7 +280,7 @@ pub(crate) async fn rate_limit_middleware(
                 if let Ok(retry_val) = retry_after.to_string().parse() {
                     res.headers_mut().insert("retry-after", retry_val);
                 }
-                if let Ok(limit_val) = limiter.config.rps.to_string().parse() {
+                if let Ok(limit_val) = limiter.config.burst.to_string().parse() {
                     res.headers_mut().insert("x-ratelimit-limit", limit_val);
                 }
                 if let Ok(rem_val) = "0".parse() {
@@ -665,6 +665,66 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_advertised_limit_is_the_burst_capacity_not_the_refill_rate() {
+        // The README's own example config sets `RATE_LIMIT_BURST` above
+        // `RATE_LIMIT_RPS` (a bucket that admits a short burst and then refills
+        // slowly). Advertising `rps` as the limit made the very first admitted
+        // response claim more remaining tokens than the limit allows, which no
+        // client that clamps `remaining` to `limit` can render.
+        let limiter = Arc::new(Some(TokenBucketRateLimiter::new(RateLimiterConfig {
+            burst: 5.0,
+            ..config(1.0)
+        })));
+        let app = Router::new()
+            .route("/test", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                limiter,
+                rate_limit_middleware,
+            ));
+        let request = || {
+            Request::builder()
+                .uri("/test")
+                .extension(ConnectInfo(
+                    "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+                ))
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        let mut admitted = 0;
+        for _ in 0..5 {
+            let response = app.clone().oneshot(request()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let limit: u64 = response.headers()["x-ratelimit-limit"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let remaining: u64 = response.headers()["x-ratelimit-remaining"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert_eq!(
+                limit, 5,
+                "the limit must describe the bucket, not its refill rate"
+            );
+            assert!(
+                remaining <= limit,
+                "remaining {remaining} exceeds limit {limit}"
+            );
+            admitted += 1;
+        }
+        assert_eq!(admitted, 5);
+
+        let response = app.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["x-ratelimit-limit"], "5");
+        assert_eq!(response.headers()["x-ratelimit-remaining"], "0");
+        assert_eq!(response.headers()["retry-after"], "1");
     }
 
     #[tokio::test]

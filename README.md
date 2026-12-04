@@ -157,6 +157,10 @@ Clients exceeding their quota receive `429 Too Many Requests` with
 `Retry-After: <seconds>`, `X-RateLimit-Limit`, `X-RateLimit-Remaining: 0`, and
 `Cache-Control: no-store`. Successful admission also sets `X-RateLimit-Limit` and
 `X-RateLimit-Remaining` on the response, including a payment challenge.
+`X-RateLimit-Limit` reports the client's bucket capacity (`RATE_LIMIT_BURST`), not
+the refill rate, and `X-RateLimit-Remaining` the whole tokens left after the
+request — so `remaining` never exceeds `limit`, including when a deployment
+configures a burst above its refill rate.
 Rejected requests never contact the facilitator or upstream and incur no payment.
 `/healthz`, `/livez`, and `/metrics` remain free and outside this limiter.
 
