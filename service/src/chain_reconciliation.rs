@@ -245,6 +245,13 @@ fn receipt_state(
     let receipt_block_hash = hex_field(&receipt["blockHash"], 32);
     let receipt_block = quantity(&receipt["blockNumber"]);
     for log in logs {
+        // 旧 RPC 可省略索引；已提供的索引必须是有效数量，不能用数组位置替代链上证据。
+        if log
+            .get("logIndex")
+            .is_some_and(|value| quantity(value).is_none())
+        {
+            return Err(error("Receipt log has an invalid log index"));
+        }
         if let Some(tx) = log.get("transactionHash") {
             if hex_field(tx, 32).as_ref() != receipt_tx.as_ref() {
                 return Err(error(
@@ -287,10 +294,20 @@ fn receipt_state(
     let pay_to = padded_address(&payment.pay_to);
     let transfer = [TRANSFER, used[1], pay_to.as_str()];
     // In Kite's EIP-3009 tokens the transfer follows its authorization event.
-    if logs.get(position + 1).is_some_and(|next| {
+    if let Some(next) = logs.get(position + 1).filter(|next| {
         matches_event(next, &payment.asset, &transfer)
             && hex_field(&next["data"], 32).as_ref() == Some(&data)
     }) {
+        // 授权索引已绑定eth_getLogs；数组相邻不能掩盖转账索引的重复、跳跃或溢出。
+        if next.get("logIndex").is_some_and(|value| {
+            index
+                .checked_add(1)
+                .is_none_or(|expected| quantity(value) != Some(expected))
+        }) {
+            return Err(error(
+                "Receipt transfer log index is not adjacent to its authorization",
+            ));
+        }
         Ok("confirmed")
     } else {
         Ok("transfer_mismatch")
@@ -365,20 +382,28 @@ mod tests {
     }
 
     async fn mock_rpc(foreign_transfer: bool) -> String {
+        let (events, receipt) = payloads(foreign_transfer);
+        mock_rpc_payloads(events, receipt).await
+    }
+
+    async fn mock_rpc_payloads(events: Value, receipt: Value) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let router = Router::new().route(
             "/",
-            post(move |Json(req): Json<Value>| async move {
-                let (events, receipt) = payloads(foreign_transfer);
-                let result = match req["method"].as_str().unwrap() {
-                    "eth_chainId" => json!("0x940"),
-                    "eth_blockNumber" => json!("0x130"),
-                    "eth_getLogs" => events,
-                    "eth_getTransactionReceipt" => receipt,
-                    other => panic!("unexpected RPC method: {other}"),
-                };
-                Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
+            post(move |Json(req): Json<Value>| {
+                let events = events.clone();
+                let receipt = receipt.clone();
+                async move {
+                    let result = match req["method"].as_str().unwrap() {
+                        "eth_chainId" => json!("0x940"),
+                        "eth_blockNumber" => json!("0x130"),
+                        "eth_getLogs" => events,
+                        "eth_getTransactionReceipt" => receipt,
+                        other => panic!("unexpected RPC method: {other}"),
+                    };
+                    Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
+                }
             }),
         );
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -413,5 +438,121 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn indexed_receipt(index: i64, transfer_index: Option<Value>) -> Value {
+        let (_, mut receipt) = payloads(false);
+        receipt["logs"][0]["logIndex"] = json!(format!("0x{index:x}"));
+        if let Some(value) = transfer_index {
+            receipt["logs"][1]["logIndex"] = value;
+        }
+        receipt
+    }
+
+    fn state_for_indexed_receipt(
+        receipt: &Value,
+        index: i64,
+    ) -> Result<&'static str, SettlementStorageError> {
+        let payment = payment();
+        let payer = padded_address(&payment.payer);
+        let used = [USED, payer.as_str(), payment.nonce.as_str()];
+        let canceled = [CANCELED, payer.as_str(), payment.nonce.as_str()];
+        receipt_state(receipt, &payment, &used, &canceled, index, false)
+    }
+
+    #[test]
+    fn reconciliation_log_index_rejects_nonadjacent_transfer_indices() {
+        for value in ["0x0", "0x1", "0x3", "0x80"] {
+            let receipt = indexed_receipt(1, Some(json!(value)));
+            let result = state_for_indexed_receipt(&receipt, 1);
+            assert!(
+                result.is_err(),
+                "contradictory transfer log index confirmed: {value}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconciliation_log_index_rejects_malformed_supplied_indices() {
+        for value in [
+            json!(2),
+            json!(-1),
+            Value::Null,
+            json!(true),
+            json!("0x"),
+            json!("0x02"),
+            json!("bad"),
+        ] {
+            for position in [1, 2] {
+                let mut receipt = indexed_receipt(1, None);
+                if position == 2 {
+                    receipt["logs"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!({"logIndex": value}));
+                } else {
+                    receipt["logs"][1]["logIndex"] = value.clone();
+                }
+                let result = state_for_indexed_receipt(&receipt, 1);
+                assert!(
+                    result.is_err(),
+                    "malformed receipt log index confirmed at {position}: {value}: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reconciliation_log_index_preserves_missing_consecutive_and_global_indices() {
+        for (index, next) in [
+            (1, None),
+            (1, Some(json!("0x2"))),
+            (128, Some(json!("0x81"))),
+        ] {
+            let receipt = indexed_receipt(index, next);
+            assert_eq!(
+                state_for_indexed_receipt(&receipt, index).unwrap(),
+                "confirmed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_log_index_scan_rejects_contradictory_transfer_index() {
+        let (events, _) = payloads(false);
+        let receipt = indexed_receipt(1, Some(json!("0x3")));
+        let url = mock_rpc_payloads(events, receipt).await;
+        let rpc = ChainRpc::new(&url, &url).unwrap();
+        let result = rpc.scan(&payment(), 0).await;
+        assert!(
+            result.is_err(),
+            "HTTP RPC scan confirmed contradictory log indices: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconciliation_log_index_scan_preserves_missing_and_consecutive_indices() {
+        for next in [None, Some(json!("0x2"))] {
+            let (events, _) = payloads(false);
+            let url = mock_rpc_payloads(events, indexed_receipt(1, next)).await;
+            let rpc = ChainRpc::new(&url, &url).unwrap();
+            assert!(matches!(
+                rpc.scan(&payment(), 0).await,
+                Ok(ScanResult::Resolved {
+                    state: "confirmed",
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn reconciliation_log_index_rejects_overflow_instead_of_confirming() {
+        let receipt = indexed_receipt(i64::MAX, Some(json!(format!("0x{:x}", i64::MAX))));
+        let result = state_for_indexed_receipt(&receipt, i64::MAX);
+        assert!(
+            result.is_err(),
+            "overflowing adjacent log index confirmed: {result:?}"
+        );
     }
 }
