@@ -465,6 +465,8 @@ async fn payment_gate_inner(
         .map(|OriginalUri(uri)| uri.to_string())
         .unwrap_or_else(|| req.uri().to_string());
     let resource_url = absolute_resource_url(&req, &path_and_query);
+    // 支付资源仍绑定完整查询串；诊断字段只保留去除查询值的表示。
+    let log_resource_url = crate::diagnostics::url_for_log(&resource_url);
     let method = req.method().clone();
 
     if let Some(metrics) = &cfg.metrics {
@@ -473,7 +475,7 @@ async fn payment_gate_inner(
 
     tracing::debug!(
         method = %method,
-        uri = %resource_url,
+        uri = %log_resource_url,
         "Processing request through x402 payment gate"
     );
 
@@ -486,11 +488,11 @@ async fn payment_gate_inner(
 
     let Some(header_value) = header_value else {
         tracing::info!(
-            uri = %resource_url,
+            uri = %log_resource_url,
             "No payment signature header found; returning 402 Payment Required challenge"
         );
         tracing::debug!(
-            uri = %resource_url,
+            uri = %log_resource_url,
             options = ?options,
             "402 challenge requirements details"
         );
@@ -501,13 +503,13 @@ async fn payment_gate_inner(
     };
 
     tracing::debug!(
-        uri = %resource_url,
+        uri = %log_resource_url,
         "Payment signature header present; decoding payload"
     );
 
     let Ok(payload) = decode_payment_payload(&header_value) else {
         tracing::warn!(
-            uri = %resource_url,
+            uri = %log_resource_url,
             "Failed to decode payment signature header; returning 402"
         );
         if let Some(metrics) = &cfg.metrics {
@@ -527,7 +529,7 @@ async fn payment_gate_inner(
         crate::payment_options::find_matching_requirements(&payload.accepted, options)
     else {
         tracing::warn!(
-            uri = %resource_url,
+            uri = %log_resource_url,
             expected = ?options,
             actual = ?payload.accepted,
             "Payment requirements mismatch; returning 402"
@@ -566,7 +568,7 @@ async fn payment_gate_inner(
             // different scheme and still skip the guard on purpose.
             let (Some(valid_after), Some(valid_before)) = (valid_after, valid_before) else {
                 tracing::warn!(
-                    uri = %resource_url,
+                    uri = %log_resource_url,
                     "Payment authorization has a missing or malformed validity window; returning 402"
                 );
                 if let Some(metrics) = &cfg.metrics {
@@ -582,7 +584,7 @@ async fn payment_gate_inner(
 
             if let Err(e) = guard.validate_now(valid_after, valid_before) {
                 tracing::warn!(
-                    uri = %resource_url,
+                    uri = %log_resource_url,
                     error = %e,
                     "Payment authorization rejected by expiration guard; returning 402"
                 );
@@ -634,7 +636,7 @@ async fn payment_gate_inner(
                 }
                 Err(error) => {
                     tracing::warn!(
-                        uri = %resource_url,
+                        uri = %log_resource_url,
                         error = %error,
                         "Payment authorization rejected by nonce replay guard; returning 402"
                     );
@@ -654,7 +656,7 @@ async fn payment_gate_inner(
         };
 
     tracing::debug!(
-        uri = %resource_url,
+        uri = %log_resource_url,
         facilitator = %cfg.facilitator.base_url(),
         network = %requirements.network,
         amount = %requirements.amount,
@@ -672,7 +674,7 @@ async fn payment_gate_inner(
             // Facilitator unreachable / bad response: 402, not 500/502.
             // See the crate-level docs for why.
             tracing::error!(
-                uri = %resource_url,
+                uri = %log_resource_url,
                 error = %e,
                 "Facilitator verify unavailable; returning 402"
             );
@@ -697,7 +699,7 @@ async fn payment_gate_inner(
             .invalid_reason
             .unwrap_or_else(|| "Payment invalid".to_owned());
         tracing::warn!(
-            uri = %resource_url,
+            uri = %log_resource_url,
             reason = %reason,
             payer = ?verify.payer,
             "Payment rejected by facilitator; returning 402"
@@ -719,7 +721,7 @@ async fn payment_gate_inner(
     }
 
     tracing::info!(
-        uri = %resource_url,
+        uri = %log_resource_url,
         payer = ?verify.payer,
         "Payment signature verified successfully by facilitator"
     );
@@ -729,7 +731,7 @@ async fn payment_gate_inner(
     // templates call out explicitly: never settle before the upstream call
     // succeeds.
     tracing::debug!(
-        uri = %resource_url,
+        uri = %log_resource_url,
         "Running inner handler (forwarding to upstream)"
     );
     // Cancellation after entering the handler has an uncertain execution outcome.
@@ -765,7 +767,7 @@ async fn payment_gate_inner(
             reservation.release();
         }
         tracing::warn!(
-            uri = %resource_url,
+            uri = %log_resource_url,
             status = status.as_u16(),
             "Upstream returned HTTP status >= 400; skipping settlement"
         );
@@ -780,7 +782,7 @@ async fn payment_gate_inner(
     }
 
     tracing::info!(
-        uri = %resource_url,
+        uri = %log_resource_url,
         status = status.as_u16(),
         payer = ?verify.payer,
         "Upstream succeeded; settling payment with facilitator"
@@ -795,7 +797,7 @@ async fn payment_gate_inner(
     let settle_outcome = cfg.facilitator.settle(&payload, requirements).await;
     let settle_duration = settle_start.elapsed();
     let mut settle = settle_outcome.unwrap_or_else(|error| {
-        tracing::error!(%error, uri = %resource_url, "Facilitator settle unavailable");
+        tracing::error!(%error, uri = %log_resource_url, "Facilitator settle unavailable");
         SettleResponse {
             success: false,
             error_reason: Some(format!("facilitator settle unavailable: {error}")),
@@ -900,7 +902,7 @@ async fn payment_gate_inner(
 
     if !settle.success {
         tracing::error!(
-            uri = %resource_url,
+            uri = %log_resource_url,
             error_reason = ?settle.error_reason,
             error_message = ?settle.error_message,
             "Facilitator settlement failed"
@@ -908,7 +910,7 @@ async fn payment_gate_inner(
         tracing::warn!(
             target: "kite_x402::audit",
             event = "settlement_failure",
-            uri = %resource_url,
+            uri = %log_resource_url,
             error_reason = ?settle.error_reason,
             "Payment settlement audit: failed"
         );
@@ -916,7 +918,7 @@ async fn payment_gate_inner(
     }
 
     tracing::info!(
-        uri = %resource_url,
+        uri = %log_resource_url,
         tx = %settle.transaction,
         network = %settle.network,
         payer = ?settle.payer,
@@ -926,7 +928,7 @@ async fn payment_gate_inner(
     tracing::info!(
         target: "kite_x402::audit",
         event = "settlement_success",
-        uri = %resource_url,
+        uri = %log_resource_url,
         tx = %settle.transaction,
         network = %settle.network,
         payer = ?settle.payer,
