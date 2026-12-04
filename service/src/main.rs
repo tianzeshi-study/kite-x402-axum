@@ -9,6 +9,7 @@
 use std::{
     env,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    process::ExitCode,
     sync::{
         atomic::{AtomicI64, AtomicU64, Ordering},
         Arc,
@@ -50,10 +51,29 @@ use rate_limit::{
 use route_prices::{route_payment, validate_payment_options, RoutePrices};
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     // Load .env file automatically if present (does not override existing env vars)
     dotenvy::dotenv().ok();
 
+    let mut args = env::args_os().skip(1);
+    match args.next() {
+        None => run_service().await,
+        Some(arg) if arg == "--check-config" && args.next().is_none() => {
+            if let Err(error) = PaymentSettings::from_env().and_then(PaymentSettings::check) {
+                eprintln!("Invalid payment configuration: {error}");
+                return ExitCode::FAILURE;
+            }
+            println!("Payment configuration is valid");
+        }
+        Some(_) => {
+            eprintln!("Usage: kite-x402-service [--check-config]");
+            return ExitCode::from(2);
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+async fn run_service() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -66,26 +86,18 @@ async fn main() {
     let port: u16 =
         parse_listen_port(&env_or("PORT", "8402")).unwrap_or_else(|message| panic!("{message}"));
 
-    let pay_to = require_pay_to(&env::var("PAY_TO").unwrap_or_default());
     let upstream_url = env::var("UPSTREAM_URL")
         .expect("UPSTREAM_URL is required (the API being wrapped)")
         .trim_end_matches('/')
         .to_owned();
-    let price_usd = env_or("PRICE_USD", "0.001");
-    let network_name = env_or("KITE_NETWORK", "mainnet");
-    let chain = kite_chain_by_name(&network_name)
-        .unwrap_or_else(|e| panic!("invalid KITE_NETWORK={network_name:?}: {e}"));
+    let PaymentSettings {
+        pay_to,
+        network_name,
+        chain,
+        price_usd,
+        extra_payment_options,
+    } = PaymentSettings::from_env().unwrap_or_else(|error| panic!("{error}"));
     let facilitator_url = env_or("FACILITATOR_URL", FACILITATOR_URL);
-    let extra_payment_options = parse_extra_payment_options(&env_or("EXTRA_PAYMENT_OPTIONS", ""));
-    if !extra_payment_options.is_empty() {
-        let primary_payment_option = PaymentOption::new(chain, price_usd.clone());
-        validate_payment_options(
-            &primary_payment_option,
-            &extra_payment_options,
-            "default payment options",
-        )
-        .unwrap_or_else(|err| panic!("invalid EXTRA_PAYMENT_OPTIONS: {err}"));
-    }
     let description = env_or("SERVICE_DESCRIPTION", "Paid API access via Kite x402");
     let upstream_auth_header = env_or("UPSTREAM_AUTH_HEADER", "Authorization");
     let upstream_auth_value = env_or("UPSTREAM_AUTH_VALUE", "");
@@ -325,29 +337,8 @@ async fn main() {
         pay_to: payment_cfg.pay_to.clone(),
         description: payment_cfg.description.clone(),
     };
-    let route_prices_env = env::var_os("ROUTE_PRICES_USD")
-        .map(|value| {
-            value
-                .into_string()
-                .expect("ROUTE_PRICES_USD must be valid UTF-8")
-        })
-        .unwrap_or_default();
-    let route_prices_require_match = env::var_os("ROUTE_PRICES_REQUIRE_MATCH")
-        .map(|value| {
-            value
-                .into_string()
-                .expect("ROUTE_PRICES_REQUIRE_MATCH must be valid UTF-8")
-                .parse::<bool>()
-                .expect("ROUTE_PRICES_REQUIRE_MATCH must be true or false")
-        })
-        .unwrap_or(false);
-    let route_prices = RoutePrices::parse(
-        &route_prices_env,
-        route_prices_require_match,
-        Arc::clone(&payment_cfg),
-        extra_payment_options,
-    )
-    .unwrap_or_else(|err| panic!("invalid ROUTE_PRICES_USD: {err}"));
+    let route_prices = load_route_prices(Arc::clone(&payment_cfg), extra_payment_options)
+        .unwrap_or_else(|error| panic!("{error}"));
 
     let route_prices = Arc::new(route_prices);
 
@@ -1184,20 +1175,106 @@ async fn well_known_x402(State(info): State<DiscoveryInfo>) -> impl IntoResponse
     ([(header::CACHE_CONTROL, "no-store")], Json(info.document()))
 }
 
+struct PaymentSettings {
+    pay_to: String,
+    network_name: String,
+    chain: KiteChain,
+    price_usd: String,
+    extra_payment_options: Vec<PaymentOption>,
+}
+
+impl PaymentSettings {
+    fn from_env() -> Result<Self, String> {
+        let pay_to = require_pay_to(&env::var("PAY_TO").unwrap_or_default())?;
+        let network_name = env_or("KITE_NETWORK", "mainnet");
+        let chain = kite_chain_by_name(&network_name)
+            .map_err(|_| "invalid KITE_NETWORK: expected mainnet or testnet".to_owned())?;
+        let price_usd = env_or("PRICE_USD", "0.001");
+        let extra_payment_options =
+            parse_extra_payment_options(&env_or("EXTRA_PAYMENT_OPTIONS", ""))?;
+        if !extra_payment_options.is_empty() {
+            let primary = PaymentOption::new(chain, price_usd.clone());
+            validate_payment_options(&primary, &extra_payment_options, "default payment options")
+                .map_err(|error| format!("invalid EXTRA_PAYMENT_OPTIONS: {error}"))?;
+        }
+        Ok(Self {
+            pay_to,
+            network_name,
+            chain,
+            price_usd,
+            extra_payment_options,
+        })
+    }
+
+    fn check(self) -> Result<(), String> {
+        self.chain
+            .parse_price(&self.price_usd)
+            .map_err(|_| invalid_price("PRICE_USD", self.chain))?;
+        for (index, option) in self.extra_payment_options.iter().enumerate() {
+            option.chain.parse_price(&option.price_usd).map_err(|_| {
+                invalid_price(
+                    &format!("EXTRA_PAYMENT_OPTIONS entry {}", index + 1),
+                    option.chain,
+                )
+            })?;
+        }
+        let payment = PaymentConfig::new(
+            self.pay_to,
+            self.chain,
+            self.price_usd,
+            "",
+            FacilitatorClient::new(FACILITATOR_URL),
+        );
+        load_route_prices(Arc::new(payment), self.extra_payment_options)?;
+        Ok(())
+    }
+}
+
+fn invalid_price(setting: &str, chain: KiteChain) -> String {
+    format!(
+        "invalid {setting}: expected a positive decimal with up to {} fractional digits and an amount that fits in a uint256",
+        chain.asset_decimals
+    )
+}
+
+fn load_route_prices(
+    default: Arc<PaymentConfig>,
+    extras: Vec<PaymentOption>,
+) -> Result<RoutePrices, String> {
+    let rules = match env::var("ROUTE_PRICES_USD") {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => String::new(),
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("ROUTE_PRICES_USD must be valid UTF-8".into())
+        }
+    };
+    let require_match = match env::var("ROUTE_PRICES_REQUIRE_MATCH") {
+        Ok(value) => value
+            .parse::<bool>()
+            .map_err(|_| "ROUTE_PRICES_REQUIRE_MATCH must be true or false".to_owned())?,
+        Err(env::VarError::NotPresent) => false,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("ROUTE_PRICES_REQUIRE_MATCH must be valid UTF-8".into());
+        }
+    };
+    RoutePrices::parse(&rules, require_match, default, extras)
+        .map_err(|error| format!("invalid ROUTE_PRICES_USD: {error}"))
+}
+
 /// `PAY_TO` must be present and be the 20-byte address the facilitator will
 /// settle to. The catalog schema uses the same `0x` + 40 hex pattern.
-fn require_pay_to(raw: &str) -> String {
-    let pay_to = raw.trim().to_owned();
+fn require_pay_to(raw: &str) -> Result<String, &'static str> {
+    let pay_to = raw.trim();
     if pay_to.is_empty() {
-        panic!("PAY_TO is required (the wallet that receives payment)");
+        return Err("PAY_TO is required (the wallet that receives payment)");
     }
-    let Some(hex) = pay_to.strip_prefix("0x") else {
-        panic!("PAY_TO must be a 0x-prefixed 40-character hex address, got {pay_to:?}");
-    };
-    if hex.len() != 40 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        panic!("PAY_TO must be a 0x-prefixed 40-character hex address, got {pay_to:?}");
+    let hex_is_valid = pay_to
+        .strip_prefix("0x")
+        .is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    if !hex_is_valid {
+        return Err("PAY_TO must be a 0x-prefixed 40-character hex address");
     }
-    pay_to
+    Ok(pay_to.to_owned())
 }
 
 async fn healthz(State(info): State<HealthInfo>) -> Json<serde_json::Value> {
@@ -1357,17 +1434,23 @@ fn parse_settlement_ledger_capacity(raw: Option<&str>) -> Result<Option<usize>, 
 /// These are advertised in the 402 challenge after the primary
 /// `KITE_NETWORK`/`PRICE_USD` pair. Unknown networks abort startup; prices
 /// are validated at request time like the primary price.
-fn parse_extra_payment_options(spec: &str) -> Vec<PaymentOption> {
+fn parse_extra_payment_options(spec: &str) -> Result<Vec<PaymentOption>, String> {
     let mut options = Vec::new();
-    for entry in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    for (index, entry) in spec
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .enumerate()
+    {
+        let location = || format!("invalid EXTRA_PAYMENT_OPTIONS entry {}", index + 1);
         let Some((network, price)) = entry.split_once(':') else {
-            panic!("invalid EXTRA_PAYMENT_OPTIONS entry {entry:?}: want <network>:<price>");
+            return Err(format!("{}: expected <network>:<price>", location()));
         };
         let chain = kite_chain_by_name(network.trim())
-            .unwrap_or_else(|e| panic!("invalid EXTRA_PAYMENT_OPTIONS entry {entry:?}: {e}"));
+            .map_err(|_| format!("{}: expected mainnet or testnet", location()))?;
         options.push(PaymentOption::new(chain, price.trim()));
     }
-    options
+    Ok(options)
 }
 
 async fn shutdown_signal() {
@@ -1630,7 +1713,7 @@ mod tests {
     #[test]
     fn pay_to_must_be_a_20_byte_hex_address() {
         assert_eq!(
-            require_pay_to("  0xE2E0000000000000000000000000000000000E2E  "),
+            require_pay_to("  0xE2E0000000000000000000000000000000000E2E  ").unwrap(),
             "0xE2E0000000000000000000000000000000000E2E"
         );
         for bad in [
@@ -1640,8 +1723,7 @@ mod tests {
             "not-an-address",
             "0xZZZZ000000000000000000000000000000000000",
         ] {
-            let result = std::panic::catch_unwind(|| require_pay_to(bad));
-            assert!(result.is_err(), "{bad} should be rejected");
+            assert!(require_pay_to(bad).is_err(), "{bad} should be rejected");
         }
     }
 

@@ -348,6 +348,25 @@ response may conceal a successful charge: reconcile the original payment before
 issuing another authorization. The library exposes this new failure as
 `FacilitatorError::ResponseTooLarge`; exhaustive error matches must handle it.
 
+### Check payment configuration before deployment
+
+Run the service with `--check-config` using the same environment or `.env` file
+as the deployment.
+
+```sh
+cargo run --locked -p kite-x402-service -- --check-config
+```
+
+The command checks the receiving address, Kite network, default and alternate
+prices, and route pricing rules. It applies the same strict matching and option
+inheritance rules as the service. Global prices must be valid even if every
+route overrides them, because `/.well-known/x402` publishes the default pricing.
+
+Exit code `0` confirms valid payment settings. Exit code `1` reports an invalid
+setting or route rule on stderr. This check runs offline without binding a port
+or connecting to the facilitator, upstream, or settlement database. Runtime
+settings and external dependencies still require the usual deployment checks.
+
 ## Logging
 
 The service and library use [`tracing`](https://crates.io/crates/tracing) for structured diagnostic and protocol logging.
