@@ -195,6 +195,12 @@ async fn run_service() {
     let cors_origin = env_or("CORS_ORIGIN", "");
     let cors_cfg = Arc::new(CorsConfig::from_env(Some(&cors_origin)));
 
+    // 复用实际客户端的安全Debug，启动日志不能再次复制facilitator URL凭据。
+    let facilitator = FacilitatorClient::with_timeout(
+        facilitator_url,
+        Duration::from_millis(facilitator_timeout_ms),
+    )
+    .with_retry_config(retry_cfg);
     tracing::info!(
         port = port,
         network = %network_name,
@@ -203,7 +209,7 @@ async fn run_service() {
         price_usd = %price_usd,
         pay_to = %pay_to,
         upstream_url = %upstream_url,
-        facilitator_url = %facilitator_url,
+        facilitator = ?facilitator,
         rate_limit_rps = rate_limit_rps,
         rate_limit_burst = rate_limit_burst,
         upstream_timeout_ms = upstream_timeout_ms,
@@ -319,11 +325,7 @@ async fn run_service() {
         chain,
         price_usd,
         description,
-        facilitator: FacilitatorClient::with_timeout(
-            facilitator_url,
-            Duration::from_millis(facilitator_timeout_ms),
-        )
-        .with_retry_config(retry_cfg),
+        facilitator,
         expiration_guard,
         metrics: Some(Arc::clone(&metrics)),
         nonce_guard,

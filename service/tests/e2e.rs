@@ -5108,6 +5108,116 @@ async fn prometheus_counts_a_failed_attempt_and_the_resulting_abandonment_separa
     );
 }
 
+// 非成功/畸形facilitator响应可能回显签名；错误格式化不能复制到日志或买方响应。
+#[tokio::test]
+async fn facilitator_privacy_verify_failures_keep_402_and_retry_counts() {
+    const MARKER: &str = "synthetic-facilitator-private-value";
+    for (status, body, calls) in [
+        (503, MARKER.to_owned(), 2),
+        (200, json!({"isValid": MARKER}).to_string(), 1),
+    ] {
+        let mocks = Mocks::start().await;
+        mocks.facilitator.set_verify(Reply::Raw { status, body });
+        let mut env = Service::debug_env(&mocks, free_port());
+        env.push(("FACILITATOR_VERIFY_RETRIES".into(), "1".into()));
+        let svc = Service::start(env).await;
+        let response = svc.pay_get("/v1/forecast").await;
+        assert_eq!(response.status(), 402);
+        let challenge = header_json(&response, "payment-required");
+        let body = response.text().await.unwrap();
+        assert_eq!(mocks.facilitator.verify_count(), calls);
+        assert_eq!(mocks.facilitator.settle_count(), 0);
+        assert_eq!(mocks.upstream.count(), 0);
+        assert!(challenge["error"]
+            .as_str()
+            .unwrap()
+            .contains("facilitator verify unavailable"));
+        assert!(
+            !challenge.to_string().contains(MARKER) && !body.contains(MARKER),
+            "facilitator body exposed to buyer"
+        );
+        let logs = svc.stop_and_read_logs();
+        assert!(
+            !logs.contains(MARKER),
+            "facilitator body exposed in verify logs"
+        );
+        assert!(logs.contains("Facilitator verify unavailable") && logs.contains("status=402"));
+        if status == 503 {
+            assert!(logs.contains("retrying with backoff"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn facilitator_privacy_settle_failures_remain_unconfirmed_and_single_attempt() {
+    const MARKER: &str = "synthetic-facilitator-private-value";
+    for (status, body) in [
+        (503, MARKER.to_owned()),
+        (200, json!({"success": MARKER}).to_string()),
+    ] {
+        let mocks = Mocks::start().await;
+        mocks.facilitator.set_settle(Reply::Raw { status, body });
+        let mut env = Service::debug_env(&mocks, free_port());
+        env.push(("FACILITATOR_VERIFY_RETRIES".into(), "2".into()));
+        let svc = Service::start(env).await;
+        let response = svc.pay_get("/v1/forecast").await;
+        assert_eq!(response.status(), 402);
+        let receipt = header_json(&response, "payment-response");
+        let body = response.text().await.unwrap();
+        assert_eq!(receipt["success"], false);
+        assert!(receipt["errorReason"]
+            .as_str()
+            .unwrap()
+            .contains("facilitator settle unavailable"));
+        assert_eq!(mocks.facilitator.verify_count(), 1);
+        assert_eq!(mocks.facilitator.settle_count(), 1);
+        assert_eq!(mocks.upstream.count(), 1);
+        assert!(
+            !receipt.to_string().contains(MARKER) && !body.contains(MARKER),
+            "facilitator body exposed in unconfirmed receipt"
+        );
+        let logs = svc.stop_and_read_logs();
+        assert!(
+            !logs.contains(MARKER),
+            "facilitator body exposed in settlement logs"
+        );
+        assert!(logs.contains("Facilitator returned") && logs.contains("status=402"));
+    }
+}
+
+#[tokio::test]
+async fn facilitator_privacy_transport_and_startup_omit_endpoint_credentials() {
+    const MARKER: &str = "synthetic-facilitator-private-value";
+    let mocks = Mocks::start().await;
+    // 端口0无监听，显式失败而不依赖外部网络；凭据仅为公开合成夹具。
+    let target = format!("http://{MARKER}:{MARKER}@127.0.0.1:0/v2?key={MARKER}#{MARKER}");
+    let mut env = Service::debug_env(&mocks, free_port());
+    env.push(("FACILITATOR_URL".into(), target));
+    let svc = Service::start(env).await;
+    let ready = svc.get("/readyz").await;
+    assert_eq!(ready.status(), 503);
+    let ready_body = ready.text().await.unwrap();
+    let response = svc.pay_get("/v1/forecast").await;
+    assert_eq!(response.status(), 402);
+    let challenge = header_json(&response, "payment-required");
+    assert_eq!(mocks.facilitator.verify_count(), 0);
+    assert_eq!(mocks.upstream.count(), 0);
+    assert!(
+        !ready_body.contains(MARKER) && !challenge.to_string().contains(MARKER),
+        "facilitator URL exposed in error response"
+    );
+    let logs = svc.stop_and_read_logs();
+    assert!(
+        !logs.contains(MARKER),
+        "facilitator URL exposed in startup or request logs"
+    );
+    assert!(logs.contains("127.0.0.1:0/v2"));
+    assert!(
+        logs.contains("Configured kite-x402 wrapper")
+            && logs.contains("Facilitator HTTP request failed")
+    );
+}
+
 // URL 查询参数可能包含调用凭据；诊断日志不能复制它们，实际转发仍须保留。
 #[tokio::test]
 async fn debug_query_paid_requests_preserve_forwarding_without_logging_values() {

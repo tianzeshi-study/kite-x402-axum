@@ -65,7 +65,7 @@ impl RetryConfig {
 /// facilitator successfully answering "payment invalid" or "settlement
 /// failed", which are ordinary [`VerifyResponse`]/[`SettleResponse`]
 /// values, not errors.
-#[derive(Debug, Error)]
+#[derive(Error)]
 pub enum FacilitatorError {
     /// Response exceeded the bounded buffer; this failure is never retried.
     #[error("facilitator {op} response exceeds {limit} bytes (HTTP {status})")]
@@ -78,18 +78,67 @@ pub enum FacilitatorError {
         limit: usize,
     },
     /// The HTTP request to the facilitator failed (network, TLS, timeout, or decoding error).
-    #[error("facilitator request failed: {0}")]
-    Request(#[from] reqwest::Error),
+    #[error("facilitator request failed: {}", request_error_kind(.0))]
+    Request(#[source] reqwest::Error),
     /// The facilitator answered with a non-success status or an unparseable body.
-    #[error("facilitator {op} returned {status}: {body}")]
+    #[error("facilitator {op} returned {status} (response details omitted)")]
     BadResponse {
         /// The operation being performed (e.g. `verify` or `settle`).
         op: &'static str,
         /// HTTP status code returned by the facilitator.
         status: u16,
-        /// Response body returned by the facilitator.
+        /// Response body or parse detail, retained for explicit inspection.
+        ///
+        /// This may contain sensitive data. Display and Debug omit it; callers
+        /// must review it before sending it to logs or HTTP clients.
         body: String,
     },
+}
+
+fn request_error_kind(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connection"
+    } else if error.is_body() {
+        "body"
+    } else if error.is_decode() {
+        "decode"
+    } else if error.is_builder() {
+        "request construction"
+    } else {
+        "transport"
+    }
+}
+
+impl From<reqwest::Error> for FacilitatorError {
+    fn from(error: reqwest::Error) -> Self {
+        // 保留超时/连接分类及错误源；URL副本可能包含部署凭据，不能随错误链传播。
+        Self::Request(error.without_url())
+    }
+}
+
+impl std::fmt::Debug for FacilitatorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ResponseTooLarge { op, status, limit } => f
+                .debug_struct("ResponseTooLarge")
+                .field("op", op)
+                .field("status", status)
+                .field("limit", limit)
+                .finish(),
+            Self::Request(error) => f
+                .debug_tuple("Request")
+                .field(&request_error_kind(error))
+                .finish(),
+            Self::BadResponse { op, status, .. } => f
+                .debug_struct("BadResponse")
+                .field("op", op)
+                .field("status", status)
+                .field("body", &"[redacted]")
+                .finish(),
+        }
+    }
 }
 
 /// Check actual bytes without relying on response length metadata.
@@ -115,11 +164,20 @@ async fn read_bounded_body(
 /// HTTP client for one facilitator base URL (e.g.
 /// `https://facilitator.pieverse.io/v2`, keeping the `/v2`: the facilitator
 /// appends `/verify` and `/settle` to whatever base URL it is given).
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FacilitatorClient {
     http: reqwest::Client,
     base_url: String,
     retry_config: RetryConfig,
+}
+
+impl std::fmt::Debug for FacilitatorClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FacilitatorClient")
+            .field("base_url", &crate::diagnostics::url_for_log(&self.base_url))
+            .field("retry_config", &self.retry_config)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Serialize)]
@@ -342,13 +400,15 @@ impl FacilitatorClient {
         };
 
         let url = format!("{}/{op}", self.base_url);
-        tracing::debug!(op = %op, url = %url, "Sending HTTP request to facilitator");
+        let log_url = crate::diagnostics::url_for_log(&url);
+        tracing::debug!(op = %op, url = %log_url, "Sending HTTP request to facilitator");
 
         let response = match self.http.post(&url).json(&body).send().await {
             Ok(resp) => resp,
             Err(err) => {
-                tracing::error!(op = %op, url = %url, error = %err, "Facilitator HTTP request failed");
-                return Err(FacilitatorError::Request(err));
+                let error = FacilitatorError::from(err);
+                tracing::error!(op = %op, url = %log_url, error = %error, "Facilitator HTTP request failed");
+                return Err(error);
             }
         };
 
@@ -359,9 +419,9 @@ impl FacilitatorClient {
         if !status.is_success() {
             tracing::warn!(
                 op = %op,
-                url = %url,
+                url = %log_url,
                 status = status.as_u16(),
-                body = %text,
+                body_bytes = bytes.len(),
                 "Facilitator returned non-success HTTP status"
             );
             return Err(FacilitatorError::BadResponse {
@@ -373,7 +433,7 @@ impl FacilitatorClient {
 
         tracing::debug!(
             op = %op,
-            url = %url,
+            url = %log_url,
             status = status.as_u16(),
             "Facilitator returned success HTTP status"
         );
@@ -381,10 +441,13 @@ impl FacilitatorClient {
         serde_json::from_slice(&bytes).map_err(|e| {
             tracing::error!(
                 op = %op,
-                url = %url,
+                url = %log_url,
                 status = status.as_u16(),
-                error = %e,
-                body = %text,
+                // serde类型错误可能回显响应字符串；诊断只保留固定类别与位置。
+                category = ?e.classify(),
+                line = e.line(),
+                column = e.column(),
+                body_bytes = bytes.len(),
                 "Failed to parse facilitator JSON response"
             );
             FacilitatorError::BadResponse {
@@ -857,13 +920,17 @@ mod tests {
     }
 
     #[test]
-    fn error_messages_name_the_operation_status_and_body() {
+    fn error_messages_name_the_operation_and_status_without_the_body() {
         let e = FacilitatorError::BadResponse {
             op: "verify",
             status: 503,
             body: "down".into(),
         };
-        assert_eq!(e.to_string(), "facilitator verify returned 503: down");
+        assert_eq!(
+            e.to_string(),
+            "facilitator verify returned 503 (response details omitted)"
+        );
+        assert!(matches!(e, FacilitatorError::BadResponse { body, .. } if body == "down"));
     }
 
     #[tokio::test]

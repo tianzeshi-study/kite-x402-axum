@@ -657,7 +657,7 @@ async fn payment_gate_inner(
 
     tracing::debug!(
         uri = %log_resource_url,
-        facilitator = %cfg.facilitator.base_url(),
+        facilitator = %crate::diagnostics::url_for_log(cfg.facilitator.base_url()),
         network = %requirements.network,
         amount = %requirements.amount,
         pay_to = %requirements.pay_to,
