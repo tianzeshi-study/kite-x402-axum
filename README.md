@@ -923,6 +923,13 @@ evidence. Once the script prints the nonce to stderr, reconcile that nonce
 before rerunning after an uncertain outcome. Only the read-only receipt lookup
 is retried. The automated tests mock the network and use no funded wallet.
 
+JSON exceeding the interpreter's decoding or encoding depth limit follows the
+same error paths as other unusable JSON. An invalid challenge stops before
+signing; an invalid settlement header keeps the nonce reconciliation warning.
+If the transfer is confirmed but the paid body cannot be decoded, the command
+reports the confirmed transfer and fails upstream verification without resending.
+An unusable `--expect-json` is a usage error before payment preflight.
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to `main` and every pull

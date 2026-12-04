@@ -27,7 +27,8 @@ class SmokeError(Exception):
 def read_header(response, name):
     try:
         return b64_decode_json(response.headers[name])
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, RecursionError):
+        # 语法正确的 JSON 也可能超出解码深度，仍走无效回执与先对账的既有分支。
         raise SmokeError(f"missing or invalid {name} header") from None
 
 
@@ -115,7 +116,8 @@ def check_payment(http, args, private_key):
 
     try:
         actual = json.dumps(response.json(), sort_keys=True, allow_nan=False)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # 此时链上转账已核实；正文解码失败只代表上游验收失败，不能暗示付款未发生。
         raise SmokeError("transfer confirmed, but the paid response was not valid JSON") from None
     if actual != args.expect_json:
         raise SmokeError("transfer confirmed, but the paid JSON did not match --expect-json")
@@ -152,7 +154,7 @@ def main(argv=None):
         parser.error("--amount must be a positive uint256")
     try:
         args.expect_json = json.dumps(json.loads(args.expect_json), sort_keys=True, allow_nan=False)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         parser.error("--expect-json must be valid JSON")
     args.network, args.asset = NETWORK, ASSET
     private_key = os.environ.get("X402_PRIVATE_KEY")
