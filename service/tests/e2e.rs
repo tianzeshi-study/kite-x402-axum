@@ -2854,6 +2854,100 @@ fn route_prices_reject_invalid_configuration_at_startup() {
 // startup failures
 // ===========================================================================
 
+fn check_payment_config(env: &[(&str, &str)]) -> std::process::Output {
+    Command::new(BIN)
+        .arg("--check-config")
+        .env_clear()
+        .env("PORT", "invalid")
+        .env("SETTLEMENT_DATABASE_URL", "invalid")
+        .envs(env.iter().copied())
+        .output()
+        .expect("run payment configuration check")
+}
+
+#[test]
+fn check_config_accepts_defaults_and_strict_route_overrides() {
+    for config in [
+        vec![("PAY_TO", PAY_TO)],
+        vec![
+            ("PAY_TO", PAY_TO),
+            ("KITE_NETWORK", "testnet"),
+            ("EXTRA_PAYMENT_OPTIONS", "testnet:0.02"),
+            ("ROUTE_PRICES_REQUIRE_MATCH", "true"),
+            (
+                "ROUTE_PRICES_USD",
+                r#"[{"method":"GET","path":"/v1/reports/{id}","price":"0.02","extra_payment_options":[]}]"#,
+            ),
+        ],
+    ] {
+        let output = check_payment_config(&config);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            "Payment configuration is valid"
+        );
+    }
+}
+
+#[test]
+fn check_config_rejects_invalid_payment_settings_before_serving() {
+    for (config, expected) in [
+        (vec![("PAY_TO", "")], "PAY_TO is required"),
+        (vec![("KITE_NETWORK", "unknown")], "invalid KITE_NETWORK"),
+        (vec![("PRICE_USD", "0.0000001")], "invalid PRICE_USD"),
+        (
+            vec![("EXTRA_PAYMENT_OPTIONS", "testnet:0.01,mainnet:0")],
+            "invalid EXTRA_PAYMENT_OPTIONS entry 2",
+        ),
+        (
+            vec![("EXTRA_PAYMENT_OPTIONS", "mainnet:0.001")],
+            "invalid EXTRA_PAYMENT_OPTIONS",
+        ),
+        (
+            vec![("ROUTE_PRICES_REQUIRE_MATCH", "yes")],
+            "ROUTE_PRICES_REQUIRE_MATCH must be true or false",
+        ),
+        (
+            vec![
+                ("ROUTE_PRICES_REQUIRE_MATCH", "true"),
+                ("ROUTE_PRICES_USD", "[]"),
+            ],
+            "requires at least one route rule",
+        ),
+        (
+            vec![(
+                "ROUTE_PRICES_USD",
+                r#"[{"method":"GET","path":"/v1/report","price":"0"}]"#,
+            )],
+            "rule 1 has an invalid USD price",
+        ),
+        (
+            vec![
+                ("KITE_NETWORK", "testnet"),
+                ("EXTRA_PAYMENT_OPTIONS", "testnet:0.02"),
+                ("ROUTE_PRICES_REQUIRE_MATCH", "true"),
+                (
+                    "ROUTE_PRICES_USD",
+                    r#"[{"method":"GET","path":"/v1/reports/{id}","price":"0.02"}]"#,
+                ),
+            ],
+            "rule 1 payment options option 2 duplicates an earlier payment option",
+        ),
+    ] {
+        let mut env = vec![("PAY_TO", PAY_TO)];
+        env.extend(config);
+        let output = check_payment_config(&env);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{expected}: {stderr}");
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+        assert!(output.stdout.is_empty());
+    }
+}
+
 #[test]
 fn refuses_to_start_without_pay_to() {
     let (status, stderr) = run_expecting_failure(vec![
