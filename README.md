@@ -371,6 +371,8 @@ settings and external dependencies still require the usual deployment checks.
 
 The service and library use [`tracing`](https://crates.io/crates/tracing) for structured diagnostic and protocol logging.
 
+JSON decoder diagnostics log only the error category and line/column, because a JSON type-error message can include rejected header values. Both `PAYMENT-SIGNATURE` and legacy `X-PAYMENT` use this decoder and keep the same rejection behavior. This does not sanitize facilitator response bodies or arbitrary values logged by callers.
+
 The log level is configured via the standard `RUST_LOG` environment variable (defaults to `info` if unset):
 
 ```bash

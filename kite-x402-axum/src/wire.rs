@@ -38,7 +38,13 @@ pub fn decode_payment_payload(header_value: &str) -> Result<PaymentPayload, Wire
             Err(WireError)
         }
         Err(e) => {
-            tracing::debug!(error = %e, "Failed to parse JSON payment payload");
+            // serde的类型错误可带上被拒绝的字符串；只记录固定类别与位置，不能回显支付头内的值。
+            tracing::debug!(
+                category = ?e.classify(),
+                line = e.line(),
+                column = e.column(),
+                "Failed to parse JSON payment payload"
+            );
             Err(WireError)
         }
     }
