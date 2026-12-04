@@ -68,6 +68,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   names is unchanged.
 
 ### Fixed
+
+- The service keeps delivering settlement webhooks as HTTP requests drain on
+  shutdown. Active and due deliveries can finish within the existing shutdown
+  deadline.
 - `kite-x402-axum`: `SlidingWindowLimiter` expired every retained timestamp for
   the first window of uptime. It derived its cutoff as `now - window`, which is
   not representable on a host that booted less than one window ago, and the

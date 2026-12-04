@@ -473,8 +473,10 @@ receiver idempotent on `X-Kite-Delivery-Id`. Store and compare the full header
 as an opaque string. Before upgrading the sender, update receivers that parse
 it as an integer to accept both earlier numeric IDs and the new string IDs.
 
-Limits to know about: the queue lives in memory, so events not yet delivered
-are lost on restart or shutdown, and a full queue drops its oldest entries.
+The queue lives in memory, and a full queue drops its oldest entries. During
+[graceful shutdown](#bounded-graceful-shutdown), the service finishes active and
+due webhook deliveries within the shutdown window. Pending deliveries are lost
+when the process exits.
 Use a `https` URL: the payload contains the payer address and amount, and
 startup warns about plain `http` to non-loopback hosts. The library exposes the
 same pieces (`WebhookDispatcher`, `run_delivery_worker`, `sign_payload`,
@@ -502,10 +504,12 @@ The service provides built-in concurrency admission control for metered `/v1/*` 
 `SHUTDOWN_TIMEOUT_SECONDS` bounds draining after `SIGTERM` or Ctrl+C (default
 `30`, valid range `1..=86400` seconds). It does not limit normal server uptime.
 The server stops accepting connections and lets in-flight requests finish their
-upstream processing and settlement. If the deadline expires, the process exits
-without waiting indefinitely. A completed response is still required before
-settlement; a timeout does not authorize a charge. Termination during a settlement
-can leave its outcome unknown: reconcile it instead of automatically retrying.
+upstream processing and settlement. Once HTTP requests finish, the webhook
+worker finishes active and due deliveries using the time left in the same
+window. Retries keep their normal backoff, and the worker exits when there is
+only future retry work. If the deadline expires, the process exits. Settlement
+still requires a completed response. If the process exits during settlement,
+reconcile the outcome before retrying.
 
 Security headers continue to use the existing configurable middleware described
 above; no duplicate response-header layer is installed.
