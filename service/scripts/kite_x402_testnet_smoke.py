@@ -84,7 +84,12 @@ def check_payment(http, args, private_key):
         raise SmokeError("pieUSD balance query returned an invalid result")
     if int(balance, 16) < args.amount:
         raise SmokeError("testnet payer has insufficient pieUSD")
-    header = build_payment_header(private_key, args.payer, requirements, resource=resource)
+    try:
+        header = build_payment_header(private_key, args.payer, requirements, resource=resource)
+    except ValueError:
+        # 授权构造尚未产生签名 HTTP 请求；与发送后需要先对账的未知付款状态区分。
+        # 签名库异常可能包含输入值，只报告固定诊断，不回显底层异常。
+        raise SmokeError("could not construct payment authorization; no signed request was sent") from None
     args.nonce = b64_decode_json(header)["payload"]["authorization"]["nonce"]
     print(json.dumps({
         "stage": "signed_request", "network": NETWORK, "asset": ASSET,
