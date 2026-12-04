@@ -222,6 +222,12 @@ settlement receipt for the requested network and a nonempty transaction ID.
 When the client reports an unconfirmed settlement, reconcile the original
 payment before signing another authorization.
 
+The Python client's automatic request progress banners omit URL userinfo,
+query and fragment components. The actual HTTP requests retain the original
+URL and credentials. This covers those banners; response bodies, explicit
+verbose protocol output and secrets embedded in path segments remain outside
+that diagnostic boundary.
+
 With `EXTRA_PAYMENT_OPTIONS` or `ROUTE_PRICES_USD` the challenge can offer
 several payment options. The Python test client pays the first one unless
 `--network <CAIP-2>` names another (for example `--network eip155:2368` for

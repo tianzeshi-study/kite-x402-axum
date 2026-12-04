@@ -67,6 +67,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from eth_account import Account
@@ -303,6 +304,19 @@ def print_quote(version, requirements: dict) -> int:
     return 0
 
 
+def _url_for_log(value: str) -> str:
+    """Keep endpoint diagnostics without userinfo, query values or fragments."""
+    try:
+        target = urlsplit(value)
+        if target.scheme not in ("http", "https") or not target.hostname:
+            return "[invalid URL]"
+        # 端口/IPv6 等解析失败时也不能回显原值；实际 HTTP 请求仍使用未经修改的 URL。
+        _ = target.port
+        return urlunsplit((target.scheme, target.netloc.rsplit("@", 1)[-1], target.path, "", ""))
+    except (TypeError, ValueError):
+        return "[invalid URL]"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", required=True, help="Final URL of the paid endpoint, e.g. http://localhost:8402/v1/forecast?...")
@@ -378,7 +392,7 @@ def main() -> int:
 
     headers = {}
 
-    print(f"\n--- 1) unauthenticated {args.method} {args.url}")
+    print(f"\n--- 1) unauthenticated {args.method} {_url_for_log(args.url)}")
     try:
         first = requests.request(
             args.method, args.url, json=body, headers=headers, timeout=30, allow_redirects=False,
@@ -492,7 +506,7 @@ def main() -> int:
     ]
     print(f"To reconcile this authorization: {shlex.join(reconcile_command)}", file=sys.stderr, flush=True)
 
-    print(f"\n--- 3) retrying {args.method} {args.url} with PAYMENT-SIGNATURE")
+    print(f"\n--- 3) retrying {args.method} {_url_for_log(args.url)} with PAYMENT-SIGNATURE")
     try:
         second = requests.request(
             args.method,
