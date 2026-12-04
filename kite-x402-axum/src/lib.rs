@@ -87,6 +87,9 @@ pub mod webhook;
 pub mod webhook_signing;
 pub mod wire;
 
+#[cfg(test)]
+mod test_util;
+
 pub use cache_store::{CachedVerification, VerificationCacheStore};
 pub use circuit_breaker::{
     CircuitBreaker, CircuitBreakerConfig, CircuitBreakerError, CircuitBreakerSnapshot, CircuitState,
