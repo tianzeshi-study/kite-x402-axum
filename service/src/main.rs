@@ -387,16 +387,17 @@ async fn main() {
             concurrency_limiter,
         ));
 
-    if let Some(dispatcher) = &webhook_dispatcher {
+    let (webhook_drain_tx, webhook_drain_rx) = tokio::sync::watch::channel(false);
+    let webhook_worker = webhook_dispatcher.as_ref().map(|dispatcher| {
         let client = kite_x402_axum::webhook::delivery_client()
             .expect("failed to build the webhook HTTP client");
-        tokio::spawn(kite_x402_axum::run_delivery_worker(
+        kite_x402_axum::webhook::run_draining_delivery_worker(
             (**dispatcher).clone(),
             client,
             Duration::from_millis(500),
-            shutdown_rx.clone(),
-        ));
-    }
+            webhook_drain_rx,
+        )
+    });
     let readyz_state = Arc::new(ReadyzState {
         payment_cfg,
         networks: advertised_networks,
@@ -544,8 +545,21 @@ async fn main() {
         Ok::<(), std::io::Error>(())
     };
 
+    let http_servers = async move {
+        tokio::try_join!(async { server.await }, settlement_server)?;
+        // In-flight requests can enqueue settlement webhooks during shutdown.
+        let _ = webhook_drain_tx.send(true);
+        Ok::<(), std::io::Error>(())
+    };
+    let webhook_worker = async move {
+        if let Some(worker) = webhook_worker {
+            worker.await;
+        }
+        Ok(())
+    };
+
     tokio::select! {
-        res = async { tokio::try_join!(async { server.await }, settlement_server) } => {
+        res = async { tokio::try_join!(http_servers, webhook_worker) } => {
             res.expect("server error");
             tracing::info!("Server shut down gracefully");
         }
@@ -562,7 +576,6 @@ async fn main() {
             );
         }
     }
-    tracing::info!("Server shut down gracefully");
 }
 
 static REQUEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

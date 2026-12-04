@@ -3252,12 +3252,13 @@ async fn sigterm_shuts_the_service_down_gracefully_with_exit_code_zero() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_in_flight_paid_request_completes_before_shutdown() {
+async fn shutdown_delivers_webhook_for_an_in_flight_paid_request() {
     let mocks = Mocks::start().await;
     let mut reply = UpstreamReply::json(200);
     reply.delay = Some(Duration::from_millis(700));
     mocks.upstream.set_reply(reply);
-    let mut svc = Service::start_with(&mocks).await;
+    let (url, receiver) = start_webhook_receiver(false).await;
+    let mut svc = Service::start(webhook_env(&mocks, url)).await;
 
     let reqs = svc.requirements("/v1/slow").await;
     let client = svc.http.clone();
@@ -3294,6 +3295,47 @@ async fn an_in_flight_paid_request_completes_before_shutdown() {
     );
     assert_eq!(mocks.facilitator.settle_count(), 1);
     assert!(status.success());
+
+    let requests = receiver.requests.lock().unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "shutdown must send the settlement webhook"
+    );
+    let event: Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(event["event_type"], "payment_settled");
+    assert_eq!(
+        event["tx_hash"],
+        header_json(&resp, "payment-response")["transaction"]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_deadline_bounds_wait_for_a_stalled_webhook_receiver() {
+    let mocks = Mocks::start().await;
+    let (url, receiver) = start_webhook_receiver_with(WebhookReceiver {
+        first_response_gate: Some(Arc::new(Semaphore::new(0))),
+        ..Default::default()
+    })
+    .await;
+    let mut env = webhook_env(&mocks, url);
+    env.push(("SHUTDOWN_TIMEOUT_SECONDS".into(), "1".into()));
+    env.push(("RUST_LOG".into(), "kite_x402_service=warn".into()));
+    let mut svc = Service::start(env).await;
+    assert_eq!(svc.pay_get("/v1/forecast").await.status(), 200);
+    wait_for_webhook_count(&receiver, 1).await;
+
+    let start = Instant::now();
+    let status = svc.terminate();
+    assert!(status.success());
+    assert!(start.elapsed() < Duration::from_millis(3500));
+    let logs = svc.logs.take().unwrap().join().unwrap();
+    assert!(
+        logs.contains("Graceful shutdown timeout exceeded"),
+        "{logs}"
+    );
+    assert_eq!(receiver.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

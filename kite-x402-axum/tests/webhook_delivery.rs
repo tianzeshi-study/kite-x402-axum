@@ -356,6 +356,29 @@ async fn worker_delivers_events_enqueued_while_it_is_running_and_retries_failure
 }
 
 #[tokio::test]
+async fn draining_worker_sends_due_deliveries_without_waiting_for_retry_backoff() {
+    let (url, rx) = receiver(&[503]).await;
+    let d = dispatcher(&url, None, 1);
+    enqueue(&d);
+    let (_drain_tx, drain_rx) = tokio::sync::watch::channel(true);
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        kite_x402_axum::webhook::run_draining_delivery_worker(
+            d.clone(),
+            client(),
+            Duration::from_secs(3600),
+            drain_rx,
+        ),
+    )
+    .await
+    .expect("the worker must not wait for the retry backoff");
+
+    assert_eq!(rx.seen.lock().unwrap().len(), 1);
+    assert_eq!(d.pending_count(), 1, "the retry remains queued");
+}
+
+#[tokio::test]
 async fn worker_stops_promptly_even_with_a_long_poll_interval() {
     let (url, _rx) = receiver(&[]).await;
     let (stop, stopped) = tokio::sync::watch::channel(false);

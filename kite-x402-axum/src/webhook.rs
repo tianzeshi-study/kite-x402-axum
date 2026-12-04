@@ -180,16 +180,44 @@ pub async fn run_delivery_worker(
     dispatcher: WebhookDispatcher,
     client: reqwest::Client,
     poll_interval: Duration,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    delivery_loop(dispatcher, client, poll_interval, shutdown, false).await;
+}
+
+/// Runs webhook deliveries and finishes active and due work when `drain` becomes `true`.
+///
+/// Stop producing events before signaling. The worker exits once no attempt is
+/// running and no delivery is due. Dropping the sender stops normal processing.
+/// Bound the worker's lifetime with the application's shutdown deadline.
+pub async fn run_draining_delivery_worker(
+    dispatcher: WebhookDispatcher,
+    client: reqwest::Client,
+    poll_interval: Duration,
+    drain: tokio::sync::watch::Receiver<bool>,
+) {
+    delivery_loop(dispatcher, client, poll_interval, drain, true).await;
+}
+
+async fn delivery_loop(
+    dispatcher: WebhookDispatcher,
+    client: reqwest::Client,
+    poll_interval: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
+    drain: bool,
 ) {
     let mut attempts = tokio::task::JoinSet::new();
     loop {
+        let stopping = *shutdown.borrow_and_update();
+        if stopping && !drain {
+            return;
+        }
         while let Some(result) = attempts.try_join_next() {
             if let Err(error) = result {
                 tracing::error!(%error, "Webhook delivery task failed");
             }
         }
-        while !*shutdown.borrow() {
+        while drain || !*shutdown.borrow() {
             let Some(record) = dispatcher.claim_next_for_idle_target() else {
                 break;
             };
@@ -199,24 +227,28 @@ pub async fn run_delivery_worker(
                 dispatcher.deliver_record(&client, record, now_ms()).await;
             });
         }
-        if *shutdown.borrow() {
-            return;
-        }
-        let wait = dispatcher
-            .next_retry_delay_for_idle_targets()
-            .map_or(poll_interval, |delay| delay.min(poll_interval));
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
-            Some(result) = attempts.join_next(), if !attempts.is_empty() => {
-                if let Err(error) = result {
-                    tracing::error!(%error, "Webhook delivery task failed");
+        let result = if stopping {
+            match attempts.join_next().await {
+                Some(result) => Some(result),
+                None => return,
+            }
+        } else {
+            let wait = dispatcher
+                .next_retry_delay_for_idle_targets()
+                .map_or(poll_interval, |delay| delay.min(poll_interval));
+            tokio::select! {
+                () = tokio::time::sleep(wait) => None,
+                result = attempts.join_next(), if !attempts.is_empty() => result,
+                changed = shutdown.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    None
                 }
             }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    return;
-                }
-            }
+        };
+        if let Some(Err(error)) = result {
+            tracing::error!(%error, "Webhook delivery task failed");
         }
     }
 }
