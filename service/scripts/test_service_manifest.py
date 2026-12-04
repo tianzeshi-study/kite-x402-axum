@@ -62,6 +62,22 @@ class ServiceManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(catalog.ManifestError, r"missing in config .*?/v1/reports"):
             catalog.load_pricing(SAMPLE.with_name(".env.example"), routes | {("GET", "/v1/reports")})
 
+    def test_pricing_rejects_duplicate_method_and_path(self):
+        for route in ("/v1/forecast", "/v1/reports/{id}"):
+            with self.subTest(route=route), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / ".env.example"
+                routes = {("GET", route), ("POST", route)}
+                rules = [
+                    {"method": method, "path": route, "price": "0.001"}
+                    for method in ("GET", "POST")
+                ]
+                config = "ROUTE_PRICES_REQUIRE_MATCH=true\nROUTE_PRICES_USD="
+                path.write_text(config + json.dumps(rules), encoding="utf-8")
+                catalog.load_pricing(path, routes)
+                path.write_text(config + json.dumps([*rules, rules[0]]), encoding="utf-8")
+                with self.assertRaisesRegex(catalog.ManifestError, r"rule 3 duplicates GET /v1/"):
+                    catalog.load_pricing(path, routes)
+
     def test_schema_rejects_numeric_prices_and_duplicate_yaml_keys(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest_path = Path(directory) / "service.yaml"
