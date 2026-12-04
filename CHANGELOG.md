@@ -82,6 +82,19 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `X-RateLimit-Limit`. The header now reports the bucket capacity
   (`RATE_LIMIT_BURST`), which is the number `remaining` counts down from, on both
   admitted and `429` responses.
+- `kite-x402-axum`: `SlidingWindowLimiter` panicked ("overflow when adding duration to
+  instant") on the first rejected request when `window_duration` was large enough to
+  overflow an `Instant` (for example `Duration::MAX`). The retry hint is now computed as
+  `window - age` with saturating arithmetic; ordinary windows give the same value as before.
+- `kite-x402-axum`: `VerificationCacheStore` was an unbounded `HashMap` keyed by a
+  caller-supplied signature hash, and an expired entry was only removed when that same
+  key was read again, so a stream of distinct, never-repeated hashes grew memory without
+  limit. It now holds at most `DEFAULT_MAX_ENTRIES` (10 000; `with_max_entries` sets
+  another bound), sweeps expired entries once per `SWEEP_EVERY_INSERTS` inserts, and
+  evicts the oldest insertion when full. Re-inserting a key makes it the newest entry.
+  It also no longer panics on every call after another thread panicked while holding its
+  lock. New: `purge_expired`, `len`, `is_empty`. `new`, `get`, `insert` and `clear` keep
+  their signatures; behaviour changes only once the bound is reached.
 - `kite-x402-axum`: `SlidingWindowLimiter` expired every retained timestamp for
   the first window of uptime. It derived its cutoff as `now - window`, which is
   not representable on a host that booted less than one window ago, and the

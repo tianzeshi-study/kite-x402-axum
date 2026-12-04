@@ -129,9 +129,12 @@ impl SlidingWindowLimiter {
 
         if timestamps.len() >= self.config.max_requests {
             let earliest = *timestamps.front().unwrap();
-            // 重试结果是 Duration；直接按年龄扣减，避免超大窗口加到 Instant 时溢出并毒化锁。
-            let retry_after = window.saturating_sub(now.saturating_duration_since(earliest));
-            return Err(retry_after);
+            // `window - age`, not `earliest + window - now`: adding a huge
+            // window to an `Instant` overflows and panics, while this form
+            // cannot. `trim` guarantees `age <= window`; the saturation is
+            // belt and braces.
+            let age = now.saturating_duration_since(earliest);
+            return Err(window.saturating_sub(age));
         }
 
         timestamps.push_back(now);
@@ -275,5 +278,103 @@ mod tests {
         limiter.reset("client");
         assert_eq!(limiter.check_and_record("client"), Ok(0));
         assert_eq!(limiter.tracked_keys(), 1);
+    }
+
+    // ---- randomized tests ---------------------------------------------------
+
+    use crate::test_util::Rng;
+    use std::collections::{HashMap as Map, HashSet};
+
+    /// With a window so long nothing expires, the limiter must behave exactly
+    /// like a per-key counter that `reset` clears.
+    #[test]
+    fn behaves_like_a_per_key_counter_under_random_operations() {
+        const MAX: usize = 5;
+        let limiter = limiter(MAX, Duration::from_secs(3600));
+        let mut model: Map<String, usize> = Map::new();
+        let mut ever_seen: HashSet<String> = HashSet::new();
+        let mut rng = Rng::new(0xC0FFEE);
+        let mut keys: Vec<String> = (0..10).map(|i| format!("client-{i}")).collect();
+        keys.extend((0..6).map(|_| rng.hostile_string(24)));
+
+        for step in 0..30_000 {
+            let key = keys[rng.index(keys.len())].clone();
+            if rng.chance(12) {
+                limiter.reset(&key);
+                model.remove(&key);
+                continue;
+            }
+            ever_seen.insert(key.clone());
+            let used = model.entry(key.clone()).or_default();
+            let outcome = limiter.check_and_record(&key);
+            if *used < MAX {
+                *used += 1;
+                assert_eq!(outcome, Ok(MAX - *used), "step {step}, key {key:?}");
+            } else {
+                let retry = outcome.expect_err("must be limited once the quota is spent");
+                assert!(
+                    retry > Duration::ZERO && retry <= Duration::from_secs(3600),
+                    "step {step}: retry hint {retry:?} out of range"
+                );
+            }
+            assert!(limiter.tracked_keys() <= ever_seen.len(), "step {step}");
+        }
+    }
+
+    /// Keys are opaque bytes: similar-looking keys must not share quota.
+    #[test]
+    fn lookalike_keys_have_independent_quotas() {
+        let limiter = limiter(1, Duration::from_secs(3600));
+        let keys = [
+            "1.2.3.4",
+            "1.2.3.4 ",
+            " 1.2.3.4",
+            "1.2.3.4\0",
+            "1.2.3.04",
+            "::ffff:1.2.3.4",
+            "İ",
+            "i",
+            "I",
+            "ǅ",
+            "ǆ",
+            "",
+        ];
+        for key in keys {
+            assert!(
+                limiter.check_and_record(key).is_ok(),
+                "first hit for {key:?}"
+            );
+        }
+        for key in keys {
+            assert!(
+                limiter.check_and_record(key).is_err(),
+                "second hit for {key:?}"
+            );
+        }
+        assert_eq!(limiter.tracked_keys(), keys.len());
+    }
+
+    /// Extreme configurations must degrade gracefully, never panic.
+    #[test]
+    fn extreme_configurations_never_panic() {
+        let windows = [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_secs(1),
+            Duration::from_secs(u64::from(u32::MAX)),
+            Duration::from_secs(u64::MAX / 2),
+            Duration::MAX,
+        ];
+        let mut rng = Rng::new(99);
+        for window in windows {
+            for max in [0usize, 1, 2, 3, usize::MAX] {
+                let limiter = limiter(max, window);
+                for _ in 0..8 {
+                    let key = rng.hostile_string(6);
+                    let _ = limiter.check_and_record(&key);
+                }
+                limiter.reset("x");
+            }
+        }
     }
 }
