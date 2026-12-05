@@ -396,7 +396,7 @@ async fn streams_large_response_bodies_intact() {
 #[tokio::test]
 async fn unreachable_upstream_is_a_502_with_a_json_error() {
     let dead = dead_url().await;
-    let app = build_proxy_only(upstream_cfg(&dead));
+    let app = build_proxy_only(upstream_cfg(dead.as_ref()));
     let resp = send(&app, get_req("/v1/x")).await;
 
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);

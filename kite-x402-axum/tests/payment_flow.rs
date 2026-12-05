@@ -519,7 +519,7 @@ async fn verify_http_error_keeps_status_without_echoing_body() {
 async fn verify_unreachable_facilitator_is_402() {
     let mocks = Mocks::start().await;
     let dead = dead_url().await;
-    let app = build_app(&dead, &mocks.upstream_url, &AppOptions::default());
+    let app = build_app(dead.as_ref(), &mocks.upstream_url, &AppOptions::default());
     let resp = pay_get(&app, "/v1/forecast").await;
 
     // The probe itself does not need the facilitator, so `pay_get` gets as far
@@ -663,7 +663,11 @@ async fn settle_never_happens_for_status_400_and_above() {
 async fn settle_is_skipped_when_upstream_is_unreachable() {
     let mocks = Mocks::start().await;
     let dead = dead_url().await;
-    let app = build_app(&mocks.facilitator_url, &dead, &AppOptions::default());
+    let app = build_app(
+        &mocks.facilitator_url,
+        dead.as_ref(),
+        &AppOptions::default(),
+    );
     let resp = pay_get(&app, "/v1/forecast").await;
 
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);

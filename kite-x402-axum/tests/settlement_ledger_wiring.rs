@@ -134,7 +134,7 @@ async fn unreachable_facilitator_during_settle_is_recorded_as_an_uncertain_attem
         settlement_ledger: Some(Arc::clone(&ledger)),
         ..AppOptions::default()
     };
-    let app = build_app(&dead, &mocks.upstream_url, &opts);
+    let app = build_app(dead.as_ref(), &mocks.upstream_url, &opts);
 
     // Verify also goes to the dead facilitator, so no settle is attempted and
     // nothing is recorded: an unverified payment was never a settlement.
@@ -166,7 +166,11 @@ async fn upstream_failure_that_skips_settlement_is_not_recorded() {
     let mocks = Mocks::start().await;
     let dead = dead_url().await;
     let ledger = Arc::new(SettlementLedger::new(1000));
-    let app = build_app(&mocks.facilitator_url, &dead, &options_with(&ledger));
+    let app = build_app(
+        &mocks.facilitator_url,
+        dead.as_ref(),
+        &options_with(&ledger),
+    );
 
     let resp = pay_get(&app, "/v1/forecast").await;
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);

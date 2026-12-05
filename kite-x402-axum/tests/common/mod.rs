@@ -33,7 +33,7 @@ use kite_x402_axum::{
     types::{PaymentPayload, PaymentRequirements},
 };
 use serde_json::{json, Value};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tower::ServiceExt;
 
 pub(crate) const PAY_TO: &str = "0xC0FFEE0000000000000000000000000000C0FFEE";
@@ -289,12 +289,29 @@ pub(crate) async fn serve(app: Router) -> String {
     format!("http://{addr}")
 }
 
-/// A URL nothing is listening on (bind, remember the port, drop the socket).
-pub(crate) async fn dead_url() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
-    format!("http://{addr}")
+/// 在夹具存活期间占用端口但不监听，避免并行服务器改变“不可达”的含义。
+#[derive(Debug)]
+pub(crate) struct DeadUrl {
+    url: String,
+    // 测试完成后随夹具释放；不能只保留地址字符串并提前归还端口。
+    _reservation: TcpSocket,
+}
+
+impl AsRef<str> for DeadUrl {
+    fn as_ref(&self) -> &str {
+        &self.url
+    }
+}
+
+/// 调用方须保留返回的夹具，直到依赖该地址的请求或服务进程结束。
+pub(crate) async fn dead_url() -> DeadUrl {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
+    DeadUrl {
+        url: format!("http://{addr}"),
+        _reservation: socket,
+    }
 }
 
 /// Both mock servers plus their shared timeline.
