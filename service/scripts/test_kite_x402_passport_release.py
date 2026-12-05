@@ -1,8 +1,11 @@
 import base64
 import json
 import unittest
+from io import BytesIO
+from json import dumps
 from types import SimpleNamespace
 from unittest.mock import patch
+from requests import Response
 
 import kite_x402_passport_release as release
 from kite_x402_reconcile import AUTHORIZATION_USED, TRANSFER, padded_address
@@ -42,13 +45,18 @@ class PassportReleaseTests(unittest.TestCase):
             "eth_getTransactionReceipt": receipt,
         }
 
-        def post(url, *, json, timeout, allow_redirects):
+        def post(url, *, json, timeout, allow_redirects, stream):
             self.assertEqual(url, release.RPC_URL)
             self.assertFalse(allow_redirects)
+            self.assertTrue(stream)
             method = json["method"]
             if method == "eth_getTransactionReceipt":
                 self.assertEqual(json["params"], (TX,))
-            return SimpleNamespace(status_code=200, json=lambda: {"jsonrpc": "2.0", "id": 1, "result": responses[method]})
+            # 用纯内存Requests响应保留流读取及context manager契约，不访问RPC。
+            reply = Response()
+            reply.status_code = 200
+            reply.raw = BytesIO(dumps({"jsonrpc": "2.0", "id": 1, "result": responses[method]}).encode())
+            return reply
 
         return SimpleNamespace(post=post)
 
