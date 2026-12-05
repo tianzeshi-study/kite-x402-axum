@@ -317,8 +317,8 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 | `FACILITATOR_URL` | `https://facilitator.pieverse.io/v2` | Kite facilitator URL (retaining `/v2`). |
 | `UPSTREAM_TIMEOUT_MS` | `10000` | Upstream request timeout in milliseconds (100..=300000). |
 | `FACILITATOR_TIMEOUT_MS` | `30000` | Facilitator verification/settlement timeout in milliseconds (100..=300000). |
-| `UPSTREAM_AUTH_HEADER` | `Authorization` | Credential header injected into upstream calls. |
-| `UPSTREAM_AUTH_VALUE` | Empty | Upstream secret credential (redacted from logs). |
+| `UPSTREAM_AUTH_HEADER` | `Authorization` | Credential header injected into upstream calls; must be a valid header name when a credential is enabled. |
+| `UPSTREAM_AUTH_VALUE` | Empty | Upstream secret credential (redacted from logs); invalid header values and non-Unicode credential settings fail startup. Blank disables injection. |
 | `SERVICE_DESCRIPTION` | `Paid API access via Kite x402` | Resource description shown in the 402 challenge. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `30` | Bounded graceful-shutdown window in seconds (1..=86400). |
 | `CORS_ORIGIN` | Empty (disabled) | `*` for any origin, or a comma-separated allowlist; see [Browser CORS support](#browser-cors-support). |
