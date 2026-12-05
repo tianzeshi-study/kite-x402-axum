@@ -479,7 +479,7 @@ async fn run_service() {
             axum::routing::get(well_known_x402).with_state(discovery),
         )
         .route(
-            "/.well-known/x402/quote",
+            QUOTE_ENDPOINT,
             axum::routing::get(route_prices::route_quote).with_state(route_prices),
         )
         .merge(metrics_router)
@@ -1098,6 +1098,11 @@ fn display_price(price_usd: &str) -> String {
     }
 }
 
+/// The route quote endpoint. Published in the discovery document and
+/// registered on the router from the same constant so an agent can never be
+/// told about an address the service does not serve.
+const QUOTE_ENDPOINT: &str = "/.well-known/x402/quote";
+
 /// What `/.well-known/x402` publishes: the payment surface an agent needs
 /// before it requests a paid route — the protocol, every network and asset
 /// the service accepts, the payee and the prices. It is built once from the
@@ -1137,6 +1142,13 @@ impl DiscoveryInfo {
             "payTo": &self.pay_to,
             "price": display_price(&self.price_usd),
             "description": &self.description,
+            // `price` is the answer only for routes without an override, so the
+            // document names the endpoint that answers it per route instead of
+            // leaving the agent to provoke a 402 on a paid route to learn it.
+            "quote": {
+                "endpoint": QUOTE_ENDPOINT,
+                "parameters": ["method", "path"],
+            },
         });
         if !self.extra_payment_options.is_empty() {
             let extras: Vec<serde_json::Value> = self
@@ -1673,8 +1685,26 @@ mod tests {
                 "payTo": "0xE2E0000000000000000000000000000000000E2E",
                 "price": "$0.01",
                 "description": "Test wrapper",
+                "quote": {
+                    "endpoint": QUOTE_ENDPOINT,
+                    "parameters": ["method", "path"],
+                },
             })
         );
+    }
+
+    #[test]
+    fn well_known_x402_names_the_quote_endpoint_the_router_serves() {
+        // The document is the only place an agent learns that per-route pricing
+        // is queryable at all; an endpoint it cannot resolve is worse than none.
+        let document = discovery_info(Vec::new()).document();
+        assert_eq!(document["quote"]["endpoint"], QUOTE_ENDPOINT);
+        assert_eq!(
+            document["quote"]["parameters"],
+            json!(["method", "path"]),
+            "the quote takes exactly the two query parameters it documents"
+        );
+        assert!(QUOTE_ENDPOINT.starts_with("/.well-known/x402"));
     }
 
     #[test]

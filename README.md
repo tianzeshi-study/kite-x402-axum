@@ -456,12 +456,17 @@ The service exposes lightweight Kubernetes-compatible health endpoints outside t
     "payTo": "0x…",
     "price": "$0.01",
     "description": "Paid API access via Kite x402",
+    "quote": {
+      "endpoint": "/.well-known/x402/quote",
+      "parameters": ["method", "path"]
+    },
     "extraPaymentOptions": [{ "network": "eip155:2366", "price": "$0.002" }]
   }
   ```
 
   - `networks` and `assets` list the primary `KITE_NETWORK` first and then every network named in `EXTRA_PAYMENT_OPTIONS`, each once. An `assets` entry carries the token contract, its symbol and decimals, and the EIP-712 domain name and version the facilitator checks.
   - `price` is `PRICE_USD` and `extraPaymentOptions` mirrors `EXTRA_PAYMENT_OPTIONS`; the latter is absent when none is configured. Where the document and the 402 challenge both have a field, the key is the same.
+  - `quote` names the endpoint described below and the two query parameters it takes, so an agent can resolve the price of a concrete operation without provoking a `402` on a paid route first. The endpoint is registered from the same constant the document publishes.
   - This document shows default prices. For a specific operation, query the route quote below.
 
 - **`GET /.well-known/x402/quote`** returns the configured payment options for a supplied HTTP method and path. For example, request a quote for the `POST /v1/report` operation in [Pricing by route](#pricing-by-route):
