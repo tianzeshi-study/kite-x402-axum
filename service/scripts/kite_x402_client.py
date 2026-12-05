@@ -303,6 +303,26 @@ def print_quote(version, requirements: dict) -> int:
     return 0
 
 
+def _settlement_details_match(settlement: dict, authorization: dict) -> bool:
+    """可选回报字段不补造证据；非空时必须匹配本次原授权。"""
+    payer = settlement.get("payer")
+    if payer is not None and (
+        not isinstance(payer, str) or payer.lower() != authorization["from"].lower()
+    ):
+        return False
+    amount = settlement.get("amount")
+    if amount is None:
+        return True
+    if not isinstance(amount, str):
+        return False
+    # 与服务端一致，金额允许空白/前导零，但必须是可编码的正uint256，不能隐式接受JSON数值或布尔值。
+    digits = amount.strip().lstrip("0")
+    if re.fullmatch(r"[0-9]{1,78}", digits) is None:
+        return False
+    value = int(digits)
+    return value < (1 << 256) and value == int(authorization["value"])
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", required=True, help="Final URL of the paid endpoint, e.g. http://localhost:8402/v1/forecast?...")
@@ -556,6 +576,7 @@ def main() -> int:
         settlement is None
         or settlement.get("success") is not True
         or settlement.get("network") != requirements["network"]
+        or not _settlement_details_match(settlement, authorization)
         or not isinstance(transaction, str)
         # 标识形状只用于拒绝畸形服务回报，不能替代链上交易核验。
         or re.fullmatch(r"0x[0-9a-fA-F]{64}", transaction) is None
