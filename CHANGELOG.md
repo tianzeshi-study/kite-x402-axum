@@ -8,6 +8,12 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `/.well-known/x402` now names the route quote endpoint (`quote.endpoint`,
+  `quote.parameters`). The document only publishes default prices, so without
+  this pointer an agent had to provoke a `402` on a paid route to learn what a
+  concrete method and path costs. The endpoint is registered from the same
+  constant the document publishes, so the two cannot drift.
+
 - `GET /.well-known/x402/quote` reports the configured x402 payment options for a
   method and path before the client sends the business request.
 

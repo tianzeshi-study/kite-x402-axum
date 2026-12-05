@@ -852,9 +852,18 @@ async fn well_known_x402_publishes_the_payment_surface_without_contacting_the_ba
             "payTo": PAY_TO,
             "price": "$0.01",
             "description": "Paid API access via Kite x402",
+            "quote": {
+                "endpoint": "/.well-known/x402/quote",
+                "parameters": ["method", "path"],
+            },
             "extraPaymentOptions": [{"network": "eip155:2366", "price": "$0.002"}],
         })
     );
+    // The advertised endpoint must resolve on this very router.
+    let quote = svc
+        .get("/.well-known/x402/quote?method=POST&path=/v1/x")
+        .await;
+    assert_eq!(quote.status(), 200);
     // Unmetered and off the critical path: neither backend heard anything.
     assert!(mocks.timeline().is_empty());
 }
