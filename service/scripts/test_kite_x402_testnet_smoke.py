@@ -25,6 +25,7 @@ def response(status, obj=None, **headers):
     result.status_code = status
     result.headers.update(headers)
     result._content = json.dumps(obj).encode()
+    result._content_consumed = True
     return result
 
 
@@ -66,7 +67,8 @@ class TestnetSmokeTests(unittest.TestCase):
             raise requests.Timeout()
         return response(self.paid_status, self.upstream, **{"PAYMENT-RESPONSE": b64_encode_json(self.receipt)})
 
-    def rpc(self, url, *, json, timeout, allow_redirects):
+    def rpc(self, url, *, json, timeout, allow_redirects, stream):
+        self.assertTrue(stream)
         method, params = json["method"], json["params"]
         if method == "eth_chainId":
             result = hex(self.chain_network)

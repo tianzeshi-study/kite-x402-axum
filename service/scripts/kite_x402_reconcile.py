@@ -15,6 +15,7 @@ NETWORKS = {
     "eip155:2368": ("0x38129cf4ce5e183eff248f42a7d345bb1b47621a", "https://rpc-testnet.gokite.ai"),
 }
 DEFAULT_RPC_TIMEOUT = 10
+MAX_RPC_BODY = 1024 * 1024
 AUTHORIZATION_STATE = "0xe94a0102"
 AUTHORIZATION_USED = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5"
 AUTHORIZATION_CANCELED = "0x1cdd46ff242716cdaa72d159d339a485b3438398348d68f09d7c8c0a59353d81"
@@ -43,15 +44,23 @@ def quantity(value, method):
 
 def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
     try:
-        reply = http.post(
+        with http.post(
             url,
             json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
             timeout=timeout,
             allow_redirects=False,
-        )
-        if not 200 <= reply.status_code < 300:
-            raise QueryError(f"{method} returned HTTP {reply.status_code}")
-        message = reply.json()
+            stream=True,
+        ) as reply:
+            if not 200 <= reply.status_code < 300:
+                raise QueryError(f"{method} returned HTTP {reply.status_code}")
+            # 与服务端相同，限制解压后的实际响应字节；长度头可能缺失或只描述压缩体。
+            body = bytearray()
+            for chunk in reply.iter_content(chunk_size=64 * 1024):
+                if len(chunk) > MAX_RPC_BODY - len(body):
+                    raise QueryError(f"{method} response exceeded its size limit")
+                body.extend(chunk)
+            # 完整读取后才解释RPC结果；截断、超时或超限都不能成为付款确认依据。
+            message = json.loads(body)
     except (requests.RequestException, ValueError, RecursionError) as error:
         raise QueryError(f"{method} request failed ({type(error).__name__})") from None
     if (
