@@ -776,6 +776,12 @@ endpoint with historical log access if the default endpoints do not cover
 an outage. Missing or inconsistent proof leaves the attempt pending. The
 worker never resubmits payment.
 
+Supplied receipt-log indices must be valid JSON-RPC quantities. When the
+matching transfer provides an index, it must immediately follow the
+authorization's block-global index; array adjacency alone cannot override a
+contradiction. Omitted optional indices retain compatibility with older RPC
+responses, without implying stronger evidence for the missing fields.
+
 The durable query adds an `id` and these statuses:
 
 | Status | Meaning |
