@@ -1,9 +1,11 @@
 import base64
+from contextlib import nullcontext
 from copy import deepcopy
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from jsonschema import Draft202012Validator
 import yaml
@@ -61,6 +63,33 @@ class ServiceManifestTests(unittest.TestCase):
             catalog.load_pricing(SAMPLE.with_name(".env.example"), {("GET", "/v1/forecast")})
         with self.assertRaisesRegex(catalog.ManifestError, r"missing in config .*?/v1/reports"):
             catalog.load_pricing(SAMPLE.with_name(".env.example"), routes | {("GET", "/v1/reports")})
+
+    def test_binary_probe_rejects_a_quote_for_an_undeclared_path(self):
+        target = "/v1/reports/sample"
+        routes = {("GET", "/v1/{section}/{id}")}
+        expected = catalog.expected_options(self.manifest, self.endpoint)
+        requests = []
+
+        def respond(port, method, path):
+            requests.append((method, path))
+            self.assertEqual(port, 8402)
+            if method == "OPTIONS":
+                return 404, None
+            return 402, encode_challenge(expected)
+
+        with (
+            patch.object(catalog, "load_manifest", return_value=(routes, [("GET", target, expected)])),
+            patch.object(catalog, "load_pricing", return_value={}),
+            patch.object(catalog, "running_service", return_value=nullcontext(8402)),
+            patch.object(catalog, "request", side_effect=respond),
+            self.assertRaisesRegex(catalog.ManifestError, r"undeclared path .*HTTP 404, got 402"),
+        ):
+            catalog.validate_service(SAMPLE, VALIDATOR, Path("unused"))
+        self.assertEqual(requests[:-1], [("GET", target), ("OPTIONS", target)])
+        method, path = requests[-1]
+        self.assertEqual(method, "GET")
+        self.assertTrue(path.startswith("/v1/"))
+        self.assertGreater(path.count("/"), max(route.count("/") for _, route in routes))
 
     def test_pricing_rejects_duplicate_method_and_path(self):
         for route in ("/v1/forecast", "/v1/reports/{id}"):
