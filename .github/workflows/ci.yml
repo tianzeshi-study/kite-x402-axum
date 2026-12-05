@@ -134,6 +134,7 @@ jobs:
           service/scripts/kite_x402_client.py
           service/scripts/kite_x402_reconcile.py
           service/scripts/kite_x402_testnet_smoke.py
+          service/scripts/kite_x402_passport_release.py
       - run: python -m unittest discover -s service/scripts -p 'test_kite_x402_*.py'
 
 

@@ -28,18 +28,12 @@ reqwest's HTTP/3 support) now require Rust 1.81+ or the unstable
 cannot build. (`Cargo.lock` was `.gitignore`d for exactly this reason; see
 the update above.)
 
-## 2. Real testnet settlement against a live Kite Passport agent — not yet run
+## 2. First Passport testnet release acceptance run
 
-Everything up to the facilitator boundary is covered by the automated
-unit, integration and end-to-end tests (mock facilitator + mock upstream +
-the real service binary spawned as a subprocess — see the root README's
-"Running the tests" section). Nobody has yet run this template
-against the **real** Kite testnet facilitator with a real `kpass` sandbox
-agent end to end (the `## Test with a Kite Passport agent` section in the
-root README). That requires a live wallet and network access this
-development environment doesn't have, so it's left for whoever deploys
-this template to confirm before merging/going live — same as any new
-service onboarding per `CONTRIBUTING.md`.
+The [release runbook](service/PASSPORT_RELEASE.md) describes the fixture and
+approved `kpass` session. The release workflow verifies the matching Kite
+testnet chain receipt and preserves the proof as a release asset. The first
+live run still needs a public staging endpoint and an approved sandbox session.
 
 ## 3. ~~TypeScript and Go SDKs disagree on facilitator-unreachable status codes~~ — decision kept
 

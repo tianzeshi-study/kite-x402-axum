@@ -1,12 +1,17 @@
 name: Release
 
-# Push a tag like v0.1.2 to cut a release. The tag must match the
-# kite-x402-axum crate version, so a release can never be published from a
-# forgotten version bump.
+# Tag pushes verify the release candidate. Dispatch on that tag with a
+# verified Kite Passport testnet payment to publish the GitHub Release.
 on:
   push:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+*"
+  workflow_dispatch:
+    inputs:
+      passport_evidence:
+        description: JSON from kite_x402_passport_release.py record
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -22,16 +27,41 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Tag must match the crate version
         run: |
+          [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v[0-9]* ]] || {
+            echo "Select a version tag for the Release workflow" >&2
+            exit 1
+          }
           tag="${GITHUB_REF_NAME#v}"
           crate=$(cargo metadata --no-deps --format-version 1 --locked \
             | python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["version"] for p in m["packages"] if p["name"]=="kite-x402-axum"))')
           echo "tag=$tag crate=$crate"
           test "$tag" = "$crate" || { echo "tag v$tag does not match kite-x402-axum $crate" >&2; exit 1; }
+      - uses: actions/setup-python@v5
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          python-version: "3.12"
+      - name: Verify Passport testnet payment for the tag commit
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          PASSPORT_EVIDENCE: ${{ inputs.passport_evidence }}
+        run: |
+          python -m pip install requests
+          printf '%s\n' "$PASSPORT_EVIDENCE" > "$RUNNER_TEMP/passport-input.json"
+          python service/scripts/kite_x402_passport_release.py verify \
+            --evidence "$RUNNER_TEMP/passport-input.json" --commit "$(git rev-parse HEAD)" \
+            > passport-testnet-acceptance.json
       - run: cargo test --workspace --locked
       - run: cargo package -p kite-x402-axum --locked
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: passport-testnet-acceptance
+          path: passport-testnet-acceptance.json
+          if-no-files-found: error
 
   github-release:
     name: create GitHub release
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'tag'
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -39,6 +69,9 @@ jobs:
       contents: write # create the release
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: passport-testnet-acceptance
       - name: Create release with the CHANGELOG section as notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -52,9 +85,9 @@ jobs:
           ' CHANGELOG.md > notes.md
           if [ ! -s notes.md ]; then
             echo "No CHANGELOG entry for $version; using auto-generated notes."
-            gh release create "$GITHUB_REF_NAME" --generate-notes --title "$GITHUB_REF_NAME"
+            gh release create "$GITHUB_REF_NAME" passport-testnet-acceptance.json --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
           else
             prerelease=""
             case "$version" in *-*) prerelease="--prerelease";; esac
-            gh release create "$GITHUB_REF_NAME" --notes-file notes.md --title "$GITHUB_REF_NAME" $prerelease
+            gh release create "$GITHUB_REF_NAME" passport-testnet-acceptance.json --verify-tag --notes-file notes.md --title "$GITHUB_REF_NAME" $prerelease
           fi

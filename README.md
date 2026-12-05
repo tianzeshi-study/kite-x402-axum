@@ -847,8 +847,8 @@ promtool test rules monitoring/alerts.test.yml
 
 ### Paying the service end to end, no Passport agent needed
 
-TODO item 2 tracks a run against a live Kite Passport agent, which needs a
-funded wallet. For everything short of on-chain settlement you can pay the
+The [Passport release check](#passport-testnet-release-acceptance) uses an
+approved testnet spending session. For everything short of on-chain settlement you can pay the
 real service binary locally with any x402 client. The
 [kx402](https://github.com/wilsonqc223/kite-x402-client) toolkit ships a
 one-command harness that starts a mock facilitator and upstream, launches
@@ -893,7 +893,17 @@ needs no payer key and skips the `--max-usd` payment cap. Redirects, missing
 challenges, and invalid quotes return a nonzero status. Use a target and method
 you are prepared to invoke, since the request still reaches the target.
 
-### Verify a payment on Kite testnet
+### Passport testnet release acceptance
+
+The `Release` workflow checks a pushed version tag. To publish it, manually
+run that workflow on the same tag with Passport testnet payment evidence.
+The workflow checks the fixture body against the tag commit and verifies the
+`PAYMENT-RESPONSE` transaction against Kite testnet RPC. It attaches the
+verified `passport-testnet-acceptance.json` to the GitHub Release.
+See the [release runbook](service/PASSPORT_RELEASE.md) for the fixture and
+operator commands.
+
+### Verify a payment on Kite testnet with a local key
 
 The manual smoke test sends one paid GET through the live Kite facilitator.
 Use a dedicated testnet payer with at least `0.001` pieUSD and a different
