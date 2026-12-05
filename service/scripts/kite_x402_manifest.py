@@ -235,6 +235,14 @@ def validate_service(path, validator, binary):
         if status != 404:
             raise ManifestError(f"undeclared method OPTIONS must return HTTP 404, got {status}")
 
+        # A template can match any single segment, but never a different depth.
+        depth = max(path.count("/") for _, path in routes)
+        unlisted = "/v1" + "/x" * depth
+        method = probes[0][0]
+        status, _ = request(port, method, unlisted)
+        if status != 404:
+            raise ManifestError(f"undeclared path {method} {unlisted} must return HTTP 404, got {status}")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
