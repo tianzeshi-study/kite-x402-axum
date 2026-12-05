@@ -129,6 +129,17 @@ async fn wait_for_webhook_count(receiver: &WebhookReceiver, count: usize) {
 // process harness
 // ---------------------------------------------------------------------------
 
+fn isolated_service_command() -> Command {
+    let mut command = Command::new(BIN);
+    command.env_clear();
+    // Windows 的套接字提供程序需要 SystemRoot；只恢复系统目录，不继承调用方付款配置。
+    #[cfg(windows)]
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", system_root);
+    }
+    command
+}
+
 fn free_port() -> u16 {
     StdListener::bind("127.0.0.1:0")
         .unwrap()
@@ -176,8 +187,7 @@ impl Service {
             .find(|(k, _)| k == "PORT")
             .map(|(_, v)| v.parse().unwrap())
             .unwrap();
-        let mut child = Command::new(BIN)
-            .env_clear()
+        let mut child = isolated_service_command()
             .envs(env)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -320,8 +330,7 @@ fn header_json(resp: &reqwest::Response, name: &str) -> Value {
 
 /// Runs the binary expecting it to fail at startup; returns (status, stderr).
 fn run_expecting_failure(env: Vec<(&str, &str)>) -> (ExitStatus, String) {
-    let out = Command::new(BIN)
-        .env_clear()
+    let out = isolated_service_command()
         .envs(env)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -336,6 +345,47 @@ fn run_expecting_failure(env: Vec<(&str, &str)>) -> (ExitStatus, String) {
 // ===========================================================================
 // Payment webhooks
 // ===========================================================================
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_service_harness_keeps_host_configuration_isolated() {
+    const PROBE: &str = "KITE_WINDOWS_ENV_ISOLATION_PROBE";
+    if std::env::var_os(PROBE).is_none() {
+        // 在独立测试进程里注入错误配置，避免改写并行测试共用的父进程环境。
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "windows_service_harness_keeps_host_configuration_isolated",
+                "--nocapture",
+            ])
+            .env(PROBE, "1")
+            .env("PAYMENT_REPLAY_CACHE_SIZE", "invalid-host-value")
+            .env("SETTLEMENT_DATABASE_URL", "invalid-host-database")
+            .output()
+            .expect("run isolated Windows environment probe");
+        assert!(
+            output.status.success(),
+            "isolated environment probe failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    assert_eq!(
+        std::env::var("PAYMENT_REPLAY_CACHE_SIZE").unwrap(),
+        "invalid-host-value"
+    );
+    assert_eq!(
+        std::env::var("SETTLEMENT_DATABASE_URL").unwrap(),
+        "invalid-host-database"
+    );
+    let mocks = Mocks::start().await;
+    let service = Service::start_with(&mocks).await;
+    assert_eq!(service.get("/healthz").await.status(), 200);
+    assert_eq!(service.pay_get("/v1/items").await.status(), 200);
+    assert_eq!(mocks.facilitator.verify_count(), 1);
+    assert_eq!(mocks.facilitator.settle_count(), 1);
+}
 
 fn webhook_env(mocks: &Mocks, url: String) -> Vec<(String, String)> {
     let mut env = Service::base_env(mocks, free_port());
@@ -3075,9 +3125,8 @@ fn route_prices_reject_invalid_configuration_at_startup() {
 // ===========================================================================
 
 fn check_payment_config(env: &[(&str, &str)]) -> std::process::Output {
-    Command::new(BIN)
+    isolated_service_command()
         .arg("--check-config")
-        .env_clear()
         .env("PORT", "invalid")
         .env("SETTLEMENT_DATABASE_URL", "invalid")
         .envs(env.iter().copied())
@@ -4162,8 +4211,7 @@ async fn blank_replay_configuration_keeps_protection_disabled() {
 fn refuses_non_unicode_replay_cache_configuration() {
     use std::os::unix::ffi::OsStringExt;
 
-    let output = Command::new(BIN)
-        .env_clear()
+    let output = isolated_service_command()
         .env("PAY_TO", PAY_TO)
         .env("UPSTREAM_URL", "http://localhost:1")
         .env("RUST_LOG", "off")

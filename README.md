@@ -679,6 +679,12 @@ The suite grows with every feature PR, so this README does not repeat test count
   graceful shutdown on `SIGTERM` (an in-flight paid request is allowed to
   finish, and settle, before the process exits).
 
+The service process harness clears the inherited environment before applying
+each test's settings. On Windows it restores only `SystemRoot`, which the
+socket provider needs; host payment, database and credential settings remain
+excluded. A Windows subprocess regression supplies invalid host payment and
+database settings, then checks a real health request and mocked paid flow.
+
 For a faster inner loop, run just the library's unit + integration tests
 (skips compiling and spawning the service binary that `service/tests/e2e.rs`
 needs):
