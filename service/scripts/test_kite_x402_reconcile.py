@@ -52,7 +52,8 @@ class ReconciliationTests(unittest.TestCase):
         self.timeouts = []
 
     def run_query(self, *extra):
-        def post(url, *, json, timeout, allow_redirects):
+        def post(url, *, json, timeout, allow_redirects, stream):
+            self.assertTrue(stream)
             method = json["method"]
             self.timeouts.append(timeout)
             self.calls[method] = json["params"]
@@ -61,6 +62,7 @@ class ReconciliationTests(unittest.TestCase):
             reply._content = encode_response(
                 self.responses[method], response_id=self.response_ids.get(method, 1)
             )
+            reply._content_consumed = True
             return reply
 
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -76,7 +78,14 @@ class ReconciliationTests(unittest.TestCase):
         return status, json.loads(stdout.getvalue() or "null"), stderr.getvalue()
 
     def test_rpc_json_decoder_recursion_error_is_reported_without_a_traceback(self):
-        with patch.object(requests.Response, "json", side_effect=RecursionError("decoder detail")):
+        original_loads = json.loads
+
+        def decode(value, *args, **kwargs):
+            if isinstance(value, (bytes, bytearray)):
+                raise RecursionError("decoder detail")
+            return original_loads(value, *args, **kwargs)
+
+        with patch.object(reconcile.json, "loads", side_effect=decode):
             status, result, errors = self.run_query()
         self.assertEqual((status, result), (1, None))
         self.assertEqual(errors, "error: eth_chainId request failed (RecursionError)\n")
