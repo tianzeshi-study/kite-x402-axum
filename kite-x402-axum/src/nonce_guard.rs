@@ -597,4 +597,288 @@ mod tests {
         drop(reservation);
         assert_eq!(guard.store.lock().unwrap().entries.len(), 66);
     }
+
+    // ---- randomized tests ---------------------------------------------------
+
+    use crate::test_util::Rng;
+    use std::collections::HashMap as Map;
+
+    const HEX: &[char] = &[
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ];
+
+    fn hex(rng: &mut Rng, digits: usize) -> String {
+        format!("0x{}", rng.string_from(HEX, digits))
+    }
+
+    /// Flips the case of every ASCII letter, so the value is equal ignoring case.
+    fn flip_case(value: &str) -> String {
+        value
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect()
+    }
+
+    /// Changes the value in a way that survives lower-casing.
+    fn different(value: &str) -> String {
+        let mut chars: Vec<char> = value.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == '0' { '1' } else { '0' };
+        chars.into_iter().collect()
+    }
+
+    struct Authorization {
+        version: u32,
+        scheme: String,
+        network: String,
+        asset: String,
+        from: String,
+        nonce: String,
+    }
+
+    impl Authorization {
+        fn random(rng: &mut Rng) -> Self {
+            Self {
+                version: 2,
+                scheme: "exact".to_owned(),
+                network: ["eip155:2368", "eip155:2366"][rng.index(2)].to_owned(),
+                asset: hex(rng, 40),
+                from: hex(rng, 40),
+                nonce: hex(rng, 64),
+            }
+        }
+
+        fn payload(&self, rng: &mut Rng) -> PaymentPayload {
+            // Everything that does NOT identify the authorization is randomized.
+            let mut requirements = sample_requirements();
+            requirements.scheme = self.scheme.clone();
+            requirements.network = self.network.clone();
+            requirements.asset = self.asset.clone();
+            requirements.amount = rng.below(1_000_000).to_string();
+            requirements.pay_to = hex(rng, 40);
+            requirements.max_timeout_seconds = rng.below(3600);
+            PaymentPayload {
+                x402_version: self.version,
+                resource: None,
+                accepted: requirements,
+                payload: json!({
+                    "signature": hex(rng, 130),
+                    "authorization": {
+                        "from": self.from,
+                        "nonce": self.nonce,
+                        "to": hex(rng, 40),
+                        "value": rng.below(1_000_000).to_string(),
+                        "validBefore": rng.below(u64::MAX).to_string(),
+                    }
+                }),
+                extensions: rng
+                    .chance(2)
+                    .then(|| json!({"note": rng.hostile_string(8)})),
+            }
+        }
+    }
+
+    #[test]
+    fn authorization_identity_ignores_case_and_metadata_but_nothing_else() {
+        let mut rng = Rng::new(0xA17E);
+        for round in 0..1500 {
+            let guard = PaymentNonceReplayGuard::new(100, 3600);
+            let base = Authorization::random(&mut rng);
+            let mut first = guard.reserve(&base.payload(&mut rng)).expect("fresh");
+            first.retain_on_drop();
+
+            // Same authorization, however it is dressed up: replay.
+            let mut dressed = Authorization::random(&mut rng);
+            dressed.version = base.version;
+            dressed.network = base.network.clone();
+            dressed.asset = flip_case(&base.asset);
+            dressed.from = flip_case(&base.from);
+            dressed.nonce = if rng.chance(2) {
+                flip_case(&base.nonce)
+            } else {
+                base.nonce.clone()
+            };
+            match guard.reserve(&dressed.payload(&mut rng)) {
+                Err(NonceReplayError::ReplayDetected { nonce }) => {
+                    assert_eq!(nonce, "[redacted]", "round {round}: key must not leak");
+                }
+                other => panic!("round {round}: replay not detected: {other:?}"),
+            }
+
+            // Anything that changes the authorization's identity: not a replay.
+            let mut variants = Vec::new();
+            let mut v = Authorization {
+                ..Authorization::random(&mut rng)
+            };
+            v.network = base.network.clone();
+            v.asset = base.asset.clone();
+            v.from = base.from.clone();
+            v.nonce = different(&base.nonce);
+            variants.push(("nonce", v));
+            let mut v = Authorization::random(&mut rng);
+            v.network = base.network.clone();
+            v.asset = base.asset.clone();
+            v.nonce = base.nonce.clone();
+            v.from = different(&base.from);
+            variants.push(("from", v));
+            let mut v = Authorization::random(&mut rng);
+            v.network = base.network.clone();
+            v.from = base.from.clone();
+            v.nonce = base.nonce.clone();
+            v.asset = different(&base.asset);
+            variants.push(("asset", v));
+            let mut v = Authorization::random(&mut rng);
+            v.asset = base.asset.clone();
+            v.from = base.from.clone();
+            v.nonce = base.nonce.clone();
+            v.network = if base.network == "eip155:2368" {
+                "eip155:2366".to_owned()
+            } else {
+                "eip155:2368".to_owned()
+            };
+            variants.push(("network", v));
+            let mut v = Authorization::random(&mut rng);
+            v.network = base.network.clone();
+            v.asset = base.asset.clone();
+            v.from = base.from.clone();
+            v.nonce = base.nonce.clone();
+            v.version = 1;
+            variants.push(("version", v));
+
+            for (what, variant) in variants {
+                let mut reservation =
+                    guard
+                        .reserve(&variant.payload(&mut rng))
+                        .unwrap_or_else(|e| {
+                            panic!("round {round}: changing {what} must not collide: {e:?}")
+                        });
+                reservation.retain_on_drop();
+            }
+        }
+    }
+
+    /// Reservations behave like a small state machine; compare against a model.
+    #[test]
+    fn reservation_lifecycle_matches_a_model_under_random_operations() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum State {
+            Pending,
+            Retained,
+        }
+        const CAPACITY: usize = 5;
+        const KEYS: usize = 9;
+
+        let guard = PaymentNonceReplayGuard::new(CAPACITY, 3600);
+        let mut rng = Rng::new(0xBEEF);
+        let identities: Vec<Authorization> =
+            (0..KEYS).map(|_| Authorization::random(&mut rng)).collect();
+
+        let mut model: Map<usize, State> = Map::new();
+        // Live handles by key, and handles that predate a `clear()`.
+        let mut handles: Map<usize, PaymentNonceReservation<'_>> = Map::new();
+        let mut stale: Vec<PaymentNonceReservation<'_>> = Vec::new();
+
+        for step in 0..20_000 {
+            match rng.below(10) {
+                // Reserve a random key.
+                0..=4 => {
+                    let key = rng.index(KEYS);
+                    let result = guard.reserve(&identities[key].payload(&mut rng));
+                    match (model.get(&key), result) {
+                        (Some(_), Err(NonceReplayError::ReplayDetected { .. })) => {}
+                        (None, Err(NonceReplayError::CapacityExceeded)) => {
+                            assert!(
+                                model.len() >= CAPACITY,
+                                "step {step}: capacity error while not full"
+                            );
+                        }
+                        (None, Ok(handle)) => {
+                            assert!(
+                                model.len() < CAPACITY,
+                                "step {step}: admitted past capacity"
+                            );
+                            model.insert(key, State::Pending);
+                            handles.insert(key, handle);
+                        }
+                        (state, other) => {
+                            panic!("step {step}: key {key} model {state:?} got {other:?}")
+                        }
+                    }
+                }
+                // Finish a pending operation in one of three ways.
+                5..=8 => {
+                    let pending: Vec<usize> = handles.keys().copied().collect();
+                    if pending.is_empty() {
+                        continue;
+                    }
+                    let key = pending[rng.index(pending.len())];
+                    let mut handle = handles.remove(&key).unwrap();
+                    match rng.below(3) {
+                        0 => {
+                            drop(handle); // dropped: released
+                            model.remove(&key);
+                        }
+                        1 => {
+                            handle.release(); // explicitly released
+                            model.remove(&key);
+                        }
+                        _ => {
+                            handle.retain_on_drop(); // outcome uncertain: retained
+                            drop(handle);
+                            model.insert(key, State::Retained);
+                        }
+                    }
+                }
+                // Administrative reset: outstanding handles become inert.
+                _ => {
+                    if rng.chance(15) {
+                        guard.clear();
+                        model.clear();
+                        stale.extend(handles.drain().map(|(_, h)| h));
+                    }
+                }
+            }
+            assert_eq!(guard.len(), model.len(), "step {step}");
+            // Releasing a pre-clear handle must never disturb newer state.
+            if rng.chance(25) {
+                if let Some(old) = stale.pop() {
+                    drop(old);
+                    assert_eq!(
+                        guard.len(),
+                        model.len(),
+                        "step {step}: stale handle changed state"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The key must never appear in the formatted guard, error or handle.
+    #[test]
+    fn debug_and_error_output_never_contain_authorization_material() {
+        let mut rng = Rng::new(5);
+        let guard = PaymentNonceReplayGuard::new(1_000, 3600);
+        for _ in 0..200 {
+            let auth = Authorization::random(&mut rng);
+            let payload = auth.payload(&mut rng);
+            let mut reservation = guard.reserve(&payload).unwrap();
+            reservation.retain_on_drop();
+            let error = guard.reserve(&payload).unwrap_err();
+            let shown = format!("{guard:?} {reservation:?} {error:?} {error}");
+            for secret in [&auth.from, &auth.nonce, &auth.asset] {
+                assert!(
+                    !shown
+                        .to_ascii_lowercase()
+                        .contains(&secret.to_ascii_lowercase()),
+                    "leaked {secret} in {shown}"
+                );
+            }
+        }
+    }
 }
