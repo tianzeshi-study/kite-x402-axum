@@ -119,6 +119,26 @@ def b64_decode_json(value: str) -> dict:
     return decoded
 
 
+def _settlement_details_match(settlement: dict, authorization: dict) -> bool:
+    """可选回报字段不补造证据；非空时必须匹配本次原授权。"""
+    payer = settlement.get("payer")
+    if payer is not None and (
+        not isinstance(payer, str) or payer.lower() != authorization["from"].lower()
+    ):
+        return False
+    amount = settlement.get("amount")
+    if amount is None:
+        return True
+    if not isinstance(amount, str):
+        return False
+    # 与服务端一致，金额允许空白/前导零，但必须是可编码的正uint256，不能隐式接受JSON数值或布尔值。
+    digits = amount.strip().lstrip("0")
+    if re.fullmatch(r"[0-9]{1,78}", digits) is None:
+        return False
+    value = int(digits)
+    return value < (1 << 256) and value == int(authorization["value"])
+
+
 def evm_chain_id(network: str) -> int:
     """"eip155:2368" -> 2368, matching the SDK's `getEvmChainId`."""
     prefix, _, chain_id = network.partition(":")
@@ -301,26 +321,6 @@ def print_quote(version, requirements: dict) -> int:
     print("\npayment quote (amount in atomic units):")
     print(pretty({field: requirements[field] for field in ("network", "asset", "amount", "payTo")}))
     return 0
-
-
-def _settlement_details_match(settlement: dict, authorization: dict) -> bool:
-    """可选回报字段不补造证据；非空时必须匹配本次原授权。"""
-    payer = settlement.get("payer")
-    if payer is not None and (
-        not isinstance(payer, str) or payer.lower() != authorization["from"].lower()
-    ):
-        return False
-    amount = settlement.get("amount")
-    if amount is None:
-        return True
-    if not isinstance(amount, str):
-        return False
-    # 与服务端一致，金额允许空白/前导零，但必须是可编码的正uint256，不能隐式接受JSON数值或布尔值。
-    digits = amount.strip().lstrip("0")
-    if re.fullmatch(r"[0-9]{1,78}", digits) is None:
-        return False
-    value = int(digits)
-    return value < (1 << 256) and value == int(authorization["value"])
 
 
 def main() -> int:
