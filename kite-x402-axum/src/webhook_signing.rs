@@ -205,4 +205,118 @@ mod tests {
     fn matches_an_independently_computed_vector() {
         assert_eq!(sign_payload(SECRET, 1_700_000_000, BODY), KNOWN_TAG);
     }
+
+    // ---- randomized tests ---------------------------------------------------
+
+    use crate::test_util::Rng;
+
+    /// Straightforward reference decoder to differentially test `from_hex`.
+    fn reference_from_hex(text: &str) -> Option<Vec<u8>> {
+        if !text.is_ascii() || text.len() & 1 == 1 {
+            return None;
+        }
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+            .collect()
+    }
+
+    #[test]
+    fn hex_decoding_agrees_with_a_reference_on_random_text() {
+        let mut rng = Rng::new(0x5EED);
+        let alphabet: Vec<char> = "0123456789abcdefABCDEFgG+- é".chars().collect();
+        for _ in 0..20_000 {
+            let len = rng.index(20);
+            let text = rng.string_from(&alphabet, len);
+            // `u8::from_str_radix` accepts a leading '+', which is not hex.
+            let expected = reference_from_hex(&text).filter(|_| !text.contains('+'));
+            assert_eq!(from_hex(&text), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn signatures_round_trip_and_any_single_change_breaks_them() {
+        let mut rng = Rng::new(0xACE);
+        for round in 0..1500 {
+            let secret = rng.hostile_string(40);
+            let timestamp = rng.next_u64();
+            let body: Vec<u8> = (0..rng.index(200)).map(|_| rng.next_u64() as u8).collect();
+            let header = sign_payload(&secret, timestamp, &body);
+            assert!(
+                verify_signature(&secret, timestamp, &body, &header),
+                "round {round}"
+            );
+
+            // Flip one bit of the body.
+            if !body.is_empty() {
+                let mut tampered = body.clone();
+                let at = rng.index(tampered.len());
+                tampered[at] ^= 1 << rng.below(8);
+                assert!(
+                    !verify_signature(&secret, timestamp, &tampered, &header),
+                    "round {round}"
+                );
+            }
+            // Different timestamp, different secret.
+            assert!(!verify_signature(
+                &secret,
+                timestamp.wrapping_add(1),
+                &body,
+                &header
+            ));
+            assert!(!verify_signature(
+                &format!("{secret}x"),
+                timestamp,
+                &body,
+                &header
+            ));
+            // Moving a byte between the timestamp digits and the body must not
+            // be able to produce the same MAC input: the separator is fixed.
+            if !body.is_empty() {
+                let shifted_ts = format!("{timestamp}{}", body[0] as char);
+                if let Ok(ts) = shifted_ts.parse::<u64>() {
+                    assert!(
+                        !verify_signature(&secret, ts, &body[1..], &header),
+                        "round {round}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn verification_never_panics_on_hostile_headers_and_never_accepts_junk() {
+        let mut rng = Rng::new(0xFA11);
+        let valid = sign_payload("secret", 1, b"{}");
+        for _ in 0..20_000 {
+            let junk = rng.hostile_string(80);
+            assert!(!verify_signature("secret", 1, b"{}", &junk), "{junk:?}");
+            let prefixed = format!("v1={junk}");
+            assert!(
+                !verify_signature("secret", 1, b"{}", &prefixed),
+                "{prefixed:?}"
+            );
+        }
+        // Every proper prefix and every one-character edit of a valid header.
+        for end in 0..valid.len() {
+            assert!(!verify_signature("secret", 1, b"{}", &valid[..end]));
+        }
+        let chars: Vec<char> = valid.chars().collect();
+        for i in 0..chars.len() {
+            for replacement in ['0', 'f', 'g', ' ', '=', 'é', '\0'] {
+                if chars[i] == replacement {
+                    continue;
+                }
+                let mut edited = chars.clone();
+                edited[i] = replacement;
+                let edited: String = edited.into_iter().collect();
+                let still_valid = verify_signature("secret", 1, b"{}", &edited);
+                // The only edits that may verify are ones equal ignoring hex case.
+                assert!(
+                    !still_valid || edited.eq_ignore_ascii_case(&valid),
+                    "{edited:?} verified"
+                );
+            }
+        }
+    }
 }
