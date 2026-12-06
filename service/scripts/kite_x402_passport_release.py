@@ -130,6 +130,25 @@ def verify(http, evidence, commit):
         time.sleep(2)
 
 
+def submission(evidence, proof):
+    """The document the Release workflow re-verifies.
+
+    `payer`, `pay_to`, `nonce` and `payment_response` are re-emitted from the
+    verified proof so the workflow sees the normalised values it checked. The
+    two response bodies are the point of the pair, though: `service_response` is
+    what the merchant fixture itself observed, passed through untouched, because
+    `verify` re-checks that it agrees with what Passport reported. Copying
+    Passport's body into this field would leave that check comparing one value
+    with itself.
+    """
+    document = {
+        key: proof[key]
+        for key in ("probe", "payer", "pay_to", "nonce", "payment_response", "passport_response")
+    }
+    document["service_response"] = evidence["service_response"]
+    return document
+
+
 class FixtureHandler(BaseHTTPRequestHandler):
     def reply(self, status, body=b"", headers=None):
         self.send_response(status)
@@ -296,11 +315,7 @@ def main(argv=None):
             with requests.Session() as http:
                 proof = verify(http, evidence, args.commit)
             if args.command == "record":
-                submission = {
-                    key: proof[key] for key in ("probe", "payer", "pay_to", "nonce", "payment_response", "passport_response")
-                }
-                submission["service_response"] = proof["passport_response"]
-                print(json.dumps(submission, separators=(",", ":")))
+                print(json.dumps(submission(evidence, proof), separators=(",", ":")))
             else:
                 print(json.dumps(proof, indent=2))
     except (QueryError, ValueError, OSError) as error:

@@ -60,6 +60,17 @@ class PassportReleaseTests(unittest.TestCase):
         self.assertEqual(proof["chain_proof"]["status"], "confirmed")
         self.assertEqual(proof["payment_response"], self.receipt)
 
+    def test_submission_keeps_the_merchant_response_instead_of_copying_passports(self):
+        # The workflow's "both responses must match" check only means something if
+        # the two bodies came from different observers.
+        proof = release.verify(self.rpc(), self.evidence, COMMIT)
+        document = release.submission(self.evidence, proof)
+        self.assertEqual(document["service_response"], self.body)
+        self.assertEqual(document["passport_response"], self.body)
+        disagreement = self.body | {"status": "pending"}
+        with self.assertRaisesRegex(release.AcceptanceError, "both responses"):
+            release.verify(self.rpc(), self.evidence | {"service_response": disagreement}, COMMIT)
+
     def test_rejects_missing_or_mismatched_release_evidence_before_rpc(self):
         cases = (
             ({"passport_response": {}}, COMMIT, "both responses"),
