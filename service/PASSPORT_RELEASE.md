@@ -66,3 +66,18 @@ If the paid request times out or loses its response after the fixture prints
 an authorization nonce, reconcile the original attempt before starting a new
 fixture. The `record` and `verify` commands query the chain read-only and can be
 rerun against the same captures. Shut down the temporary fixture when finished.
+
+## Invalid JSON and uncertain attempts
+
+Malformed or overly nested payment JSON is rejected with HTTP 400 before an
+attempt is reserved, or HTTP 502 after a paid attempt has started. Parsing and
+serializing the merchant capture finish before the capture file is created,
+so a JSON error does not leave an empty file that looks like recorded evidence.
+The paid-attempt lock remains set after a response error: repeating the request
+returns 409 and does not send another payment. Reconcile that original attempt
+before starting a new fixture. This is error containment, not proof that an
+uncertain payment failed.
+
+The `record` and `verify` commands reject evidence beyond the JSON decoder's
+nesting limit with a concise error and exit status 1. Header and evidence contents
+are not included in those diagnostics. No global decoder limit is raised.
