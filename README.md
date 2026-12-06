@@ -33,6 +33,21 @@ converts unfollowed upstream redirects into HTTP `502` before settlement. See
 this template's behavior is a deliberate choice rather than a direct port:
 what happens when the facilitator itself can't be reached.
 
+## Upstream base URL
+
+`UPSTREAM_URL` accepts an origin and optional path prefix, for example
+`https://api.example.com/public`. It must not contain a query (`?`, even
+empty) or fragment (`#`, even empty): appending a request path there would
+change query data or discard the requested path. The proxy returns `502`
+before contacting that upstream, so the payment gate does not settle the
+request. Configure upstream authentication with `UPSTREAM_AUTH_HEADER` and
+`UPSTREAM_AUTH_VALUE`.
+
+Query parameters on the incoming request are still forwarded unchanged.
+Percent-encoded `%3F` and `%23` in a configured path remain path data.
+This guard also applies to library callers that construct `UpstreamConfig`
+directly; it does not add startup validation or verify a real chain payment.
+
 ## Service manifests and quote checks
 
 The [service catalog](services/README.md) documents published routes, sample
@@ -269,6 +284,12 @@ contracts configured for this service.
 
 Each RPC request uses a 10-second connect and read timeout by default.
 For slower providers, use `--rpc-timeout 30` (allowed range: 1–300 seconds).
+The Python RPC helper streams each response and accepts at most 1 MiB of decoded
+JSON, matching the service's RPC body limit. The actual decoded bytes are checked
+even when `Content-Length` is missing, inaccurate, or describes a gzip body.
+Oversized, incomplete, and invalid responses close the response and cannot
+confirm a payment. This limit also covers the testnet smoke script's RPC
+preflight and reconciliation; it does not bound paid HTTP endpoint responses.
 RPC errors exit with code 1 and print a diagnostic to stderr. Results depend
 on the RPC's chain view and can change after a reorganization. A missing match
 does not establish that it is safe to pay again. A confirmed transfer proves the
@@ -550,6 +571,19 @@ The queue lives in memory, and a full queue drops its oldest entries. During
 [graceful shutdown](#bounded-graceful-shutdown), the service finishes active and
 due webhook deliveries within the shutdown window. Pending deliveries are lost
 when the process exits.
+If an active worker is stopped, its shutdown sender is dropped, or its task is
+aborted, interrupted HTTP attempts release their target claims. Each interruption
+counts as a failed attempt under the configured retry budget; exhausted deliveries
+are recorded as abandoned. A replacement worker using the same dispatcher can retry
+queued work with its original delivery/event IDs. Cancellation cannot undo a request
+already received, so receivers must still deduplicate. This does not persist the queue
+across process exits or change the graceful worker's shutdown deadline.
+
+Run `cargo test -p kite-x402-axum --locked --test webhook_interruption` for the
+localhost HTTP regression scenarios, alongside the normal workspace checks. They
+exercise worker stop/abort, retry exhaustion, replacement-worker ID stability and
+successful/unclaimed controls without any wallet, public RPC or payment.
+
 Use a `https` URL: the payload contains the payer address and amount, and
 startup warns about plain `http` to non-loopback hosts. The library exposes the
 same pieces (`WebhookDispatcher`, `run_delivery_worker`, `sign_payload`,

@@ -1,8 +1,11 @@
 import base64
 import json
 import unittest
+from io import BytesIO
+from json import dumps
 from types import SimpleNamespace
 from unittest.mock import patch
+from requests import Response
 
 import kite_x402_passport_release as release
 from kite_x402_reconcile import AUTHORIZATION_USED, TRANSFER, padded_address
@@ -42,13 +45,18 @@ class PassportReleaseTests(unittest.TestCase):
             "eth_getTransactionReceipt": receipt,
         }
 
-        def post(url, *, json, timeout, allow_redirects):
+        def post(url, *, json, timeout, allow_redirects, stream):
             self.assertEqual(url, release.RPC_URL)
             self.assertFalse(allow_redirects)
+            self.assertTrue(stream)
             method = json["method"]
             if method == "eth_getTransactionReceipt":
                 self.assertEqual(json["params"], (TX,))
-            return SimpleNamespace(status_code=200, json=lambda: {"jsonrpc": "2.0", "id": 1, "result": responses[method]})
+            # 用纯内存Requests响应保留流读取及context manager契约，不访问RPC。
+            reply = Response()
+            reply.status_code = 200
+            reply.raw = BytesIO(dumps({"jsonrpc": "2.0", "id": 1, "result": responses[method]}).encode())
+            return reply
 
         return SimpleNamespace(post=post)
 
@@ -59,6 +67,17 @@ class PassportReleaseTests(unittest.TestCase):
         self.assertEqual(proof["chain_proof"]["transaction"], TX)
         self.assertEqual(proof["chain_proof"]["status"], "confirmed")
         self.assertEqual(proof["payment_response"], self.receipt)
+
+    def test_submission_keeps_the_merchant_response_instead_of_copying_passports(self):
+        # The workflow's "both responses must match" check only means something if
+        # the two bodies came from different observers.
+        proof = release.verify(self.rpc(), self.evidence, COMMIT)
+        document = release.submission(self.evidence, proof)
+        self.assertEqual(document["service_response"], self.body)
+        self.assertEqual(document["passport_response"], self.body)
+        disagreement = self.body | {"status": "pending"}
+        with self.assertRaisesRegex(release.AcceptanceError, "both responses"):
+            release.verify(self.rpc(), self.evidence | {"service_response": disagreement}, COMMIT)
 
     def test_rejects_missing_or_mismatched_release_evidence_before_rpc(self):
         cases = (

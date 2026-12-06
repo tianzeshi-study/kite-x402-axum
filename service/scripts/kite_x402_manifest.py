@@ -15,7 +15,7 @@ import tempfile
 import time
 from urllib.parse import quote, urlencode
 
-from dotenv import dotenv_values
+from dotenv.parser import parse_stream
 from jsonschema import Draft202012Validator
 import yaml
 
@@ -125,8 +125,19 @@ def load_manifest(path, validator):
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
-    values = dotenv_values(path, interpolate=False, encoding="utf-8")
-    env = {key: value for key, value in values.items() if key in PRICING_ENV and value is not None}
+    env = {}
+    # Reject duplicate assignments before the parser can collapse them. The
+    # validator must not use a different value than the service's dotenv loader.
+    with path.open(encoding="utf-8") as stream:
+        for binding in parse_stream(stream):
+            if binding.key not in PRICING_ENV or binding.value is None:
+                continue
+            if binding.key in env:
+                original = binding.original
+                leading = len(original.string) - len(original.string.lstrip())
+                line = original.line + original.string.count("\n", 0, leading)
+                raise ManifestError(f"duplicate {binding.key} assignment at line {line} in {path.name}")
+            env[binding.key] = binding.value
     if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
         raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
     rules = json.loads(env.get("ROUTE_PRICES_USD", "[]"))
