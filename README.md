@@ -914,10 +914,13 @@ before attempting another payment.
 
 ### Inspect a route's payment quote
 
-With `eth-account` and `requests` installed, run the Python client against a
-running wrapper to read the price advertised for the target method and URL:
+With `requests` installed, run the Python client against a running wrapper
+to read the price advertised for the target method and URL. Quote-only mode
+does not import `eth-account`; install that additional dependency for signed
+payments. A missing signing dependency stops paid mode before any HTTP request:
 
 ```bash
+python -m pip install requests
 python service/scripts/kite_x402_client.py --quote-only \
   --url 'http://localhost:8402/v1/forecast?latitude=52.52&longitude=13.41' \
   --network eip155:2368

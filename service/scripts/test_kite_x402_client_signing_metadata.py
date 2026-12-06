@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import requests
+from eth_account import Account
 
 import kite_x402_client as client
 
@@ -45,8 +46,8 @@ class SigningMetadataTests(unittest.TestCase):
         with (
             patch.object(sys,"argv",args),
             patch.dict(os.environ,{"X402_PRIVATE_KEY":"fixture"}),
-            patch.object(client.Account,"from_key",return_value=SimpleNamespace(address="0x"+"11"*20)) as account,
-            patch.object(client.Account,"sign_typed_data",return_value=SimpleNamespace(signature=b"s"*65)) as sign,
+            patch.object(Account,"from_key",return_value=SimpleNamespace(address="0x"+"11"*20)) as account,
+            patch.object(Account,"sign_typed_data",return_value=SimpleNamespace(signature=b"s"*65)) as sign,
             patch.object(client.time,"time",return_value=NOW),
             patch.object(client.secrets,"token_bytes",return_value=b"n"*32),
             patch.object(requests,"request",side_effect=[challenge,settled]) as send,
