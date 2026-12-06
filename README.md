@@ -543,6 +543,19 @@ The queue lives in memory, and a full queue drops its oldest entries. During
 [graceful shutdown](#bounded-graceful-shutdown), the service finishes active and
 due webhook deliveries within the shutdown window. Pending deliveries are lost
 when the process exits.
+If an active worker is stopped, its shutdown sender is dropped, or its task is
+aborted, interrupted HTTP attempts release their target claims. Each interruption
+counts as a failed attempt under the configured retry budget; exhausted deliveries
+are recorded as abandoned. A replacement worker using the same dispatcher can retry
+queued work with its original delivery/event IDs. Cancellation cannot undo a request
+already received, so receivers must still deduplicate. This does not persist the queue
+across process exits or change the graceful worker's shutdown deadline.
+
+Run `cargo test -p kite-x402-axum --locked --test webhook_interruption` for the
+localhost HTTP regression scenarios, alongside the normal workspace checks. They
+exercise worker stop/abort, retry exhaustion, replacement-worker ID stability and
+successful/unclaimed controls without any wallet, public RPC or payment.
+
 Use a `https` URL: the payload contains the payer address and amount, and
 startup warns about plain `http` to non-loopback hosts. The library exposes the
 same pieces (`WebhookDispatcher`, `run_delivery_worker`, `sign_payload`,
