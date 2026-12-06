@@ -71,8 +71,8 @@ class PassportReleaseJsonErrorsTests(unittest.TestCase):
             "payload": {"authorization": {"from": PAYER, "to": PAY_TO,
                                          "value": str(release.AMOUNT), "nonce": NONCE}},
         })
-        # 使用真实、平衡且低于HTTP头长度上限的JSON，不改变解析器的递归限制。
-        depth = 8192
+        # Linux允许比Windows更深的C栈；保持真实JSON和64KiB头长约束，不修改解析限制。
+        depth = 16384
         self.deep = '{"private-fixture-marker":' + '[' * depth + '0' + ']' * depth + '}'
         with self.assertRaises(RecursionError):
             json.loads(self.deep)
