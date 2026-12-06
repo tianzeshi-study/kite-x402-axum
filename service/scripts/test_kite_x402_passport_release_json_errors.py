@@ -3,6 +3,9 @@
 import base64
 import http.client
 import io
+import os
+import subprocess
+from functools import wraps
 import json
 import sys
 import tempfile
@@ -38,8 +41,27 @@ class ObservedServer(ThreadingHTTPServer):
         self.handler_errors.append(type(sys.exc_info()[1]).__name__)
 
 
+def standalone_release_process(test):
+    @wraps(test)
+    def isolated(self):
+        if os.environ.get("KITE_PASSPORT_JSON_ISOLATED_TEST") == "1":
+            return test(self)
+        # 其他支付客户端依赖会提高全局递归上限；独立进程还原release脚本实际入口。
+        # 不调整解码器限制，不mock解析器，也不放宽任何HTTP、文件或重复付款断言。
+        reply = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", "-m", "unittest", self.id(), "-v"],
+            cwd=Path(__file__).resolve().parent,
+            env={**os.environ, "KITE_PASSPORT_JSON_ISOLATED_TEST": "1"},
+            capture_output=True, timeout=15,
+        )
+        self.assertEqual(reply.returncode, 0, (reply.stdout + reply.stderr).decode("utf-8", "replace"))
+    return isolated
+
+
 class PassportReleaseJsonErrorsTests(unittest.TestCase):
     def setUp(self):
+        if os.environ.get("KITE_PASSPORT_JSON_ISOLATED_TEST") != "1":
+            return
         self.body = release.fixture(COMMIT, PROBE)
         self.receipt = {"success": True, "network": release.NETWORK, "transaction": TX}
         self.payment = encoded({
@@ -103,6 +125,7 @@ class PassportReleaseJsonErrorsTests(unittest.TestCase):
         finally:
             connection.close()
 
+    @standalone_release_process
     def test_deep_authorization_is_rejected_before_reserving_or_forwarding(self):
         with self.capture() as (server, forward, _errors):
             outcome = self.request(server, self.deep_header)
@@ -112,6 +135,7 @@ class PassportReleaseJsonErrorsTests(unittest.TestCase):
             forward.assert_not_called()
             self.assertEqual(server.handler_errors, [])
 
+    @standalone_release_process
     def test_invalid_settlement_json_keeps_the_attempt_locked_without_a_capture(self):
         for header in [self.deep_header, "not-base64!", encoded([])]:
             with self.subTest(header_kind="deep" if header == self.deep_header else "invalid"):
@@ -124,6 +148,7 @@ class PassportReleaseJsonErrorsTests(unittest.TestCase):
                     forward.assert_called_once()
                     self.assertEqual(server.handler_errors, [])
 
+    @standalone_release_process
     def test_invalid_merchant_json_does_not_leave_an_empty_capture(self):
         for body in [self.deep.encode(), b"not-json"]:
             with self.subTest(deep=body == self.deep.encode()):
@@ -136,6 +161,7 @@ class PassportReleaseJsonErrorsTests(unittest.TestCase):
                     forward.assert_called_once()
                     self.assertEqual(server.handler_errors, [])
 
+    @standalone_release_process
     def test_deep_record_and_verify_files_fail_before_rpc_with_a_short_error(self):
         with tempfile.TemporaryDirectory() as folder:
             capture, passport, evidence = [Path(folder) / name for name in ["capture.json", "passport.json", "proof.json"]]
@@ -159,6 +185,7 @@ class PassportReleaseJsonErrorsTests(unittest.TestCase):
                     self.assertNotIn("Traceback", err.getvalue())
                     http.assert_not_called()
 
+    @standalone_release_process
     def test_deep_passport_body_is_an_acceptance_error_and_valid_modes_still_work(self):
         details = {"status_code": 200, "chain_id": 2368, "response_body": self.deep}
         try:
@@ -171,6 +198,7 @@ class PassportReleaseJsonErrorsTests(unittest.TestCase):
         for body in [{"response_body": json.dumps(self.body)}, {"parsed_response_body": self.body}]:
             self.assertEqual(release.passport_body({"status": "success", "x402": details | body}), self.body)
 
+    @standalone_release_process
     def test_valid_capture_keeps_the_merchant_body_and_never_resends(self):
         with self.capture() as (server, forward, _errors):
             self.assertEqual(self.request(server, self.payment), (200, json.dumps(self.body).encode()))
