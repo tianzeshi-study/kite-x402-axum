@@ -12,6 +12,9 @@ from unittest.mock import patch
 
 import requests
 
+# 直接替换SDK类的方法，客户端延迟导入后仍能阻止真实密钥加载或签名。
+from eth_account import Account
+
 import kite_x402_client as client
 
 
@@ -48,7 +51,7 @@ class ClientHttpStatusTests(unittest.TestCase):
         with (
             patch.object(sys, "argv", ["kite_x402_client.py", "--url", url]),
             patch.dict(os.environ, {"X402_PRIVATE_KEY": "synthetic-not-a-key"}, clear=True),
-            patch.object(client.Account, "from_key", return_value=SimpleNamespace(address=PAYER)),
+            patch.object(Account, "from_key", return_value=SimpleNamespace(address=PAYER)),
             patch.object(client, "build_payment_header", return_value=PAYMENT) as construct,
             redirect_stdout(output), redirect_stderr(errors),
         ):
