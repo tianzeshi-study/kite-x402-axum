@@ -91,6 +91,27 @@ class ServiceManifestTests(unittest.TestCase):
         self.assertTrue(path.startswith("/v1/"))
         self.assertGreater(path.count("/"), max(route.count("/") for _, route in routes))
 
+    def test_pricing_rejects_duplicate_pricing_assignments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            routes = {("GET", "/v1/forecast")}
+            rules = [{"method": "GET", "path": "/v1/forecast", "price": "0.001"}]
+            config = (
+                "ROUTE_PRICES_REQUIRE_MATCH=true\n"
+                f"ROUTE_PRICES_USD='{json.dumps(rules)}'\n"
+                "OTHER=first\nOTHER=second\n"
+            )
+            path.write_text(config, encoding="utf-8")
+            self.assertNotIn("OTHER", catalog.load_pricing(path, routes))
+            for assignment, key, line in (
+                ("\n  export ROUTE_PRICES_REQUIRE_MATCH=true", "ROUTE_PRICES_REQUIRE_MATCH", 6),
+                ("PRICE_USD='0.002'\nPRICE_USD=0.003", "PRICE_USD", 6),
+            ):
+                with self.subTest(key=key):
+                    path.write_text(config + assignment + "\n", encoding="utf-8")
+                    with self.assertRaisesRegex(catalog.ManifestError, f"duplicate {key} assignment at line {line}"):
+                        catalog.load_pricing(path, routes)
+
     def test_pricing_rejects_duplicate_method_and_path(self):
         for route in ("/v1/forecast", "/v1/reports/{id}"):
             with self.subTest(route=route), tempfile.TemporaryDirectory() as directory:
