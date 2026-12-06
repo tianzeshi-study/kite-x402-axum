@@ -33,6 +33,21 @@ converts unfollowed upstream redirects into HTTP `502` before settlement. See
 this template's behavior is a deliberate choice rather than a direct port:
 what happens when the facilitator itself can't be reached.
 
+## Upstream base URL
+
+`UPSTREAM_URL` accepts an origin and optional path prefix, for example
+`https://api.example.com/public`. It must not contain a query (`?`, even
+empty) or fragment (`#`, even empty): appending a request path there would
+change query data or discard the requested path. The proxy returns `502`
+before contacting that upstream, so the payment gate does not settle the
+request. Configure upstream authentication with `UPSTREAM_AUTH_HEADER` and
+`UPSTREAM_AUTH_VALUE`.
+
+Query parameters on the incoming request are still forwarded unchanged.
+Percent-encoded `%3F` and `%23` in a configured path remain path data.
+This guard also applies to library callers that construct `UpstreamConfig`
+directly; it does not add startup validation or verify a real chain payment.
+
 ## Service manifests and quote checks
 
 The [service catalog](services/README.md) documents published routes, sample
