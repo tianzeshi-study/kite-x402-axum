@@ -107,7 +107,7 @@ fn facilitator_privacy_client_debug_keeps_endpoint_without_url_values() {
 async fn facilitator_privacy_transport_error_keeps_classification_without_url() {
     let _trace_guard = TRACE_LOCK.lock().await;
     let base = common::dead_url().await;
-    let url = format!("{base}/v2?credential={MARKER}");
+    let url = format!("{}/v2?credential={MARKER}", base.as_ref());
     let client = FacilitatorClient::new(&url);
     let error = client
         .verify(&payload_for(&requirements()), &requirements())

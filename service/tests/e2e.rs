@@ -1914,10 +1914,11 @@ async fn a_failing_upstream_is_passed_through_and_never_charged() {
 #[tokio::test]
 async fn an_unreachable_upstream_is_a_502_and_never_charged() {
     let mocks = Mocks::start().await;
+    let dead = common::dead_url().await;
     let mut env = Service::base_env(&mocks, free_port());
     for (k, v) in env.iter_mut() {
         if k == "UPSTREAM_URL" {
-            *v = common::dead_url().await;
+            *v = dead.as_ref().to_owned();
         }
     }
     let svc = Service::start(env).await;
@@ -2088,10 +2089,11 @@ async fn settlement_receipt_must_match_the_selected_amount_and_verified_payer() 
 #[tokio::test]
 async fn an_unreachable_facilitator_is_a_402_and_the_upstream_is_never_called() {
     let mocks = Mocks::start().await;
+    let dead = common::dead_url().await;
     let mut env = Service::base_env(&mocks, free_port());
     for (k, v) in env.iter_mut() {
         if k == "FACILITATOR_URL" {
-            *v = common::dead_url().await;
+            *v = dead.as_ref().to_owned();
         }
     }
     let svc = Service::start(env).await;
