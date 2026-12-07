@@ -1,11 +1,14 @@
 import base64
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
+from io import StringIO
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 from jsonschema import Draft202012Validator
 import yaml
@@ -57,7 +60,7 @@ class ServiceManifestTests(unittest.TestCase):
                 catalog.expected_options(self.manifest, self.endpoint)
 
     def test_route_coverage_rejects_unlisted_routes(self):
-        routes, _ = catalog.load_manifest(SAMPLE, VALIDATOR)
+        _, routes, _ = catalog.load_manifest(SAMPLE, VALIDATOR)
         catalog.load_pricing(SAMPLE.with_name(".env.example"), routes)
         with self.assertRaisesRegex(catalog.ManifestError, r"extra in config .*?/v1/elevation"):
             catalog.load_pricing(SAMPLE.with_name(".env.example"), {("GET", "/v1/forecast")})
@@ -78,7 +81,7 @@ class ServiceManifestTests(unittest.TestCase):
             return 402, encode_challenge(expected)
 
         with (
-            patch.object(catalog, "load_manifest", return_value=(routes, [("GET", target, expected)])),
+            patch.object(catalog, "load_manifest", return_value=({}, routes, [("GET", target, expected)])),
             patch.object(catalog, "load_pricing", return_value={}),
             patch.object(catalog, "running_service", return_value=nullcontext(8402)),
             patch.object(catalog, "request", side_effect=respond),
@@ -90,6 +93,65 @@ class ServiceManifestTests(unittest.TestCase):
         self.assertEqual(method, "GET")
         self.assertTrue(path.startswith("/v1/"))
         self.assertGreater(path.count("/"), max(route.count("/") for _, route in routes))
+
+    def test_deployed_cli_compares_the_public_quote_without_invoking_the_route(self):
+        self.manifest.update(status="testnet", base_url="https://catalog.example:8443")
+        self.endpoint.update(path="/v1/reports/{id}", method="POST", example_request={
+            "path_params": {"id": "some report"}, "query": {"fields": "summary"},
+        })
+        self.manifest["endpoints"] = [self.endpoint]
+        expected = catalog.expected_options(self.manifest, self.endpoint)
+        quote = {
+            "x402Version": 2, "method": "POST", "path": "/v1/reports/some%20report",
+            "accepts": expected,
+        }
+        for status, payload, message in [
+            (200, quote, ""),
+            (200, {**quote, "accepts": [{**expected[0], "amount": "1"}]}, "payment option 1 amount"),
+            (200, {**quote, "method": "GET"}, "does not identify the requested method and path"),
+            (302, quote, "quote endpoint returned HTTP 302"),
+        ]:
+            with self.subTest(status=status, message=message), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                sample = root / "services" / self.manifest["name"]
+                sample.mkdir(parents=True)
+                (sample / "service.yaml").write_text(yaml.safe_dump(self.manifest), encoding="utf-8")
+                schema = root / "schema"
+                schema.mkdir()
+                (schema / "service.schema.json").write_text(json.dumps(VALIDATOR.schema), encoding="utf-8")
+                errors, output = StringIO(), StringIO()
+                with (
+                    patch.object(catalog, "ROOT", root),
+                    patch.object(sys, "argv", ["catalog", "--deployed", self.manifest["name"]]),
+                    patch.object(catalog, "HTTPSConnection") as connect,
+                    redirect_stderr(errors),
+                    redirect_stdout(output),
+                ):
+                    connection = connect.return_value
+                    response = connection.getresponse.return_value
+                    response.status = status
+                    response.read.return_value = json.dumps(payload).encode()
+                    self.assertEqual(catalog.main(), 1 if message else 0)
+                connect.assert_called_once_with("catalog.example", 8443, timeout=5)
+                connection.request.assert_called_once()
+                connection.close.assert_called_once()
+                method, target = connection.request.call_args.args
+                self.assertEqual(method, "GET")
+                self.assertEqual(urlsplit(target).path, "/.well-known/x402/quote")
+                self.assertEqual(parse_qs(urlsplit(target).query), {"method": ["POST"], "path": [quote["path"]]})
+                if message:
+                    self.assertIn("POST /v1/reports/some%20report", errors.getvalue())
+                    self.assertIn(message, errors.getvalue())
+                else:
+                    self.assertIn("deployed quote matches", output.getvalue())
+
+    def test_deployed_check_does_not_probe_draft_services(self):
+        with (
+            patch.object(catalog, "HTTPSConnection") as connect,
+            self.assertRaisesRegex(catalog.ManifestError, "require a testnet or live manifest"),
+        ):
+            catalog.validate_deployed_service(SAMPLE, VALIDATOR)
+        connect.assert_not_called()
 
     def test_pricing_rejects_duplicate_pricing_assignments(self):
         with tempfile.TemporaryDirectory() as directory:
