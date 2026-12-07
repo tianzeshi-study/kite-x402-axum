@@ -102,6 +102,8 @@ ASSET_DECIMALS = {
 DEFAULT_MAX_USD = "1"
 
 DEFAULT_PAYMENT_READ_TIMEOUT = 75
+QUOTE_FIELDS = ("network", "asset", "amount", "payTo")
+MAX_QUOTE_FILE_BYTES = 4096
 
 # USD amounts are compared as integer micro-dollars, so the price check is
 # exact: no float ever touches a price.
@@ -294,16 +296,48 @@ def _validate_payment_option(version, requirements: dict, *, allow_integer_amoun
             raise ValueError(f"quoted `{field}` must be an EVM address")
 
 
-def print_quote(version, requirements: dict) -> int:
+def print_quote(version, requirements: dict, *, json_only=False) -> int:
     try:
         _validate_payment_option(version, requirements)
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
 
-    print("\npayment quote (amount in atomic units):")
-    print(pretty({field: requirements[field] for field in ("network", "asset", "amount", "payTo")}))
+    if not json_only:
+        print("\npayment quote (amount in atomic units):")
+    print(pretty({field: requirements[field] for field in QUOTE_FIELDS}))
     return 0
+
+
+def load_expected_quote(path: Path) -> dict:
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate keys")
+        return fields
+
+    with path.open("rb") as file:
+        data = file.read(MAX_QUOTE_FILE_BYTES + 1)
+    if len(data) > MAX_QUOTE_FILE_BYTES:
+        raise ValueError(f"file exceeds {MAX_QUOTE_FILE_BYTES} bytes")
+    try:
+        quote = json.loads(data, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise ValueError("expected a valid JSON object with unique keys") from None
+    if not isinstance(quote, dict) or quote.keys() != set(QUOTE_FIELDS):
+        raise ValueError("expected exactly network, asset, amount and payTo")
+    _validate_payment_option(2, {**quote, "scheme": "exact"})
+    return quote
+
+
+def quote_differences(expected: dict, actual: dict) -> list[str]:
+    comparisons = (
+        ("network", expected["network"], actual["network"]),
+        ("asset", expected["asset"].lower(), actual["asset"].lower()),
+        ("amount", int(expected["amount"]), int(actual["amount"])),
+        ("payTo", expected["payTo"].lower(), actual["payTo"].lower()),
+    )
+    return [field for field, agreed, offered in comparisons if agreed != offered]
 
 
 def main() -> int:
@@ -311,10 +345,22 @@ def main() -> int:
     parser.add_argument("--url", required=True, help="Final URL of the paid endpoint, e.g. http://localhost:8402/v1/forecast?...")
     parser.add_argument("--method", default="GET", help="HTTP method (default: GET)")
     parser.add_argument("--body", default=None, help="JSON string request body, for POST/PUT")
-    parser.add_argument(
+    quote_mode = parser.add_mutually_exclusive_group()
+    quote_mode.add_argument(
         "--quote-only",
         action="store_true",
         help="show the target's 402 quote without loading a payer key or signing a payment",
+    )
+    quote_mode.add_argument(
+        "--quote-json",
+        action="store_true",
+        help="write only the unsigned quote JSON to stdout",
+    )
+    quote_mode.add_argument(
+        "--expect-quote",
+        type=Path,
+        metavar="FILE",
+        help="sign only if the selected quote matches this JSON file",
     )
     parser.add_argument(
         "--private-key",
@@ -347,6 +393,19 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.payment_timeout <= 3600:
         parser.error("--payment-timeout must be between 1 and 3600 seconds")
+
+    if args.quote_json:
+        args.quote_only = True
+    expected_quote = None
+    if args.expect_quote is not None:
+        try:
+            expected_quote = load_expected_quote(args.expect_quote)
+        except OSError:
+            print("error: could not read --expect-quote file", file=sys.stderr)
+            return 2
+        except ValueError as error:
+            print(f"error: invalid --expect-quote file ({error})", file=sys.stderr)
+            return 2
 
     if not args.quote_only and not args.private_key:
         print("error: missing --private-key (or set X402_PRIVATE_KEY)", file=sys.stderr)
@@ -388,7 +447,8 @@ def main() -> int:
 
     headers = {}
 
-    print(f"\n--- 1) unauthenticated {args.method} {args.url}")
+    if not args.quote_json:
+        print(f"\n--- 1) unauthenticated {args.method} {args.url}")
     try:
         first = requests.request(
             args.method, args.url, json=body, headers=headers, timeout=30, allow_redirects=False,
@@ -399,7 +459,8 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"HTTP {first.status_code}")
+    if not args.quote_json:
+        print(f"HTTP {first.status_code}")
 
     if 300 <= first.status_code < 400:
         print(
@@ -410,8 +471,11 @@ def main() -> int:
         return 1
 
     if first.status_code != 402:
-        print("Expected 402 Payment Required. Response body:")
-        print(first.text)
+        if args.quote_json:
+            print(f"error: expected HTTP 402, received {first.status_code}", file=sys.stderr)
+        else:
+            print("Expected 402 Payment Required. Response body:")
+            print(first.text)
         return 1
 
     challenge_header = first.headers.get("PAYMENT-REQUIRED")
@@ -446,17 +510,23 @@ def main() -> int:
         return 1
 
     if args.quote_only:
-        return print_quote(challenge.get("x402Version"), requirements)
+        return print_quote(challenge.get("x402Version"), requirements, json_only=args.quote_json)
 
     try:
+        if expected_quote is not None:
+            _validate_payment_option(challenge.get("x402Version"), requirements, allow_integer_amount=True)
+            differences = quote_differences(expected_quote, requirements)
+            if differences:
+                raise ValueError(f"quote differs from --expect-quote in {', '.join(differences)}")
         over_cap = price_exceeds_cap(
             requirements.get("amount"),
             requirements.get("network"),
             requirements.get("asset"),
             cap_micro_usd,
         )
-        # 关闭价格上限只停止额度比较，不能跳过签名前的协议、金额与地址校验。
-        _validate_payment_option(challenge.get("x402Version"), requirements, allow_integer_amount=True)
+        if expected_quote is None:
+            # 关闭价格上限只停止额度比较，不能跳过签名前的协议、金额与地址校验。
+            _validate_payment_option(challenge.get("x402Version"), requirements, allow_integer_amount=True)
     except ValueError as error:
         print(f"error: {error}; no payment was signed", file=sys.stderr)
         return 1
