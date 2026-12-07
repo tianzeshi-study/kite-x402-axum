@@ -26,15 +26,31 @@ The fixture prints a unique URL and serves one paid GET at a fixed price of
 `0.001` pieUSD. It records the payer, nonce, and settlement response from the
 proxied Axum call. Keep the fixture running until you have both captures.
 
+## Check the fixture before paying
+
+Set `PASSPORT_TEST_URL` to the printed fixture URL. Run this command on the
+staging host with the fixture still running:
+
+```sh
+python service/scripts/kite_x402_passport_release.py preflight \
+  --url "$PASSPORT_TEST_URL" --pay-to "$PASSPORT_PAY_TO"
+```
+
+If `serve` uses a custom `--axum-port`, pass the same port to `preflight`.
+The command sends an unsigned GET over HTTPS and checks that the response is
+HTTP 402 with a single x402 v2 `exact` quote for `eip155:2368`,
+`1000000000000000` atomic pieUSD, and `PASSPORT_PAY_TO`. It then checks the
+local Axum `/readyz` endpoint, which probes the facilitator's support for the
+configured network. If either check fails, fix the reported step and rerun
+`preflight` before paying.
+
 ## Pay through Passport and submit the proof
 
 Use a Passport sandbox that supports Kite testnet (`eip155:2368`) and pieUSD.
 Use a funded, approved session with at least `0.001` pieUSD available. The
 fixture only accepts that amount.
-Set `PASSPORT_TEST_URL` to the printed fixture URL and `PASSPORT_SESSION_ID`
-to the approved session ID. An environment that only supports Arc testnet
-cannot pay this fixture. Before spending, check that the public URL quotes
-`eip155:2368`, `1000000000000000` atomic pieUSD and your `PASSPORT_PAY_TO`.
+Set `PASSPORT_SESSION_ID` to the approved session ID. An environment that only
+supports Arc testnet cannot pay this fixture.
 
 ```sh
 kpass sandbox status --no-interactive
