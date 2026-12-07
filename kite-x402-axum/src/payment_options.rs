@@ -282,4 +282,124 @@ mod tests {
         dropped.extra = None;
         assert_eq!(find_matching_requirements(&dropped, &all), Some(&all[0]));
     }
+
+    // ---- randomized tests ---------------------------------------------------
+
+    use crate::test_util::Rng;
+
+    fn random_option(rng: &mut Rng) -> PaymentRequirements {
+        let hex = |rng: &mut Rng| {
+            format!(
+                "0x{}",
+                rng.string_from(&"0123456789abcdefABCDEF".chars().collect::<Vec<_>>(), 40)
+            )
+        };
+        PaymentRequirements {
+            scheme: ["exact", "upto"][rng.index(2)].to_owned(),
+            network: ["eip155:2368", "eip155:2366", "eip155:1"][rng.index(3)].to_owned(),
+            amount: ["1", "1000", "10000000000000000"][rng.index(3)].to_owned(),
+            asset: hex(rng),
+            pay_to: hex(rng),
+            max_timeout_seconds: rng.below(600),
+            extra: rng
+                .chance(2)
+                .then(|| json!({"name": rng.hostile_string(6)})),
+        }
+    }
+
+    /// Byte-wise reference for ASCII case-insensitive equality.
+    fn same_ignoring_case(a: &str, b: &str) -> bool {
+        a.len() == b.len()
+            && a.bytes()
+                .zip(b.bytes())
+                .all(|(x, y)| x.eq_ignore_ascii_case(&y))
+    }
+
+    fn swap_case(value: &str) -> String {
+        value
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect()
+    }
+
+    /// The matcher compared with an obviously-correct reference: first option
+    /// whose scheme/network/amount are equal and whose addresses are equal
+    /// ignoring case. Timeout and `extra` never matter.
+    #[test]
+    fn matching_agrees_with_a_reference_on_random_option_sets() {
+        let mut rng = Rng::new(0x0971);
+        for round in 0..5_000 {
+            let options: Vec<PaymentRequirements> = (0..1 + rng.index(5))
+                .map(|_| random_option(&mut rng))
+                .collect();
+
+            let mut accepted = if rng.chance(5) {
+                random_option(&mut rng)
+            } else {
+                options[rng.index(options.len())].clone()
+            };
+            // Perturb in ways that must / must not matter.
+            if rng.chance(2) {
+                accepted.asset = swap_case(&accepted.asset);
+            }
+            if rng.chance(2) {
+                accepted.pay_to = swap_case(&accepted.pay_to);
+            }
+            if rng.chance(2) {
+                accepted.max_timeout_seconds = rng.below(10_000);
+            }
+            if rng.chance(2) {
+                accepted.extra = Some(json!({"anything": rng.hostile_string(5)}));
+            }
+            if rng.chance(6) {
+                accepted.amount.push('0'); // changes the price: never a match
+            }
+            if rng.chance(6) {
+                accepted.network = "eip155:2367".to_owned();
+            }
+
+            let expected = options.iter().position(|o| {
+                o.scheme == accepted.scheme
+                    && o.network == accepted.network
+                    && o.amount == accepted.amount
+                    && same_ignoring_case(&o.asset, &accepted.asset)
+                    && same_ignoring_case(&o.pay_to, &accepted.pay_to)
+            });
+            let got = find_matching_requirements(&accepted, &options)
+                .map(|found| options.iter().position(|o| std::ptr::eq(o, found)).unwrap());
+            assert_eq!(got, expected, "round {round}");
+        }
+    }
+
+    #[test]
+    fn the_first_of_several_equivalent_options_wins_and_an_empty_set_matches_nothing() {
+        let mut rng = Rng::new(3);
+        let first = random_option(&mut rng);
+        let mut second = first.clone();
+        second.asset = swap_case(&first.asset);
+        let options = vec![first.clone(), second];
+        let found = find_matching_requirements(&first, &options).unwrap();
+        assert!(std::ptr::eq(found, &options[0]));
+        assert!(find_matching_requirements(&first, &[]).is_none());
+    }
+
+    #[test]
+    fn rendering_never_panics_on_hostile_prices_and_all_or_nothing_holds() {
+        let mut rng = Rng::new(11);
+        for _ in 0..3_000 {
+            let good = PaymentOption::new(KITE_TESTNET, "0.001");
+            let bad = PaymentOption::new(KITE_MAINNET, rng.hostile_string(16));
+            let outcome = requirements_all(&[good, bad.clone()], PAY_TO);
+            match bad.to_requirements(PAY_TO) {
+                Ok(_) => assert_eq!(outcome.unwrap().len(), 2),
+                Err(_) => assert!(outcome.is_err(), "a bad option must fail the whole set"),
+            }
+        }
+    }
 }
