@@ -332,15 +332,18 @@ async fn run_service() {
         settlement_ledger: settlement_ledger.clone(),
         webhooks: webhook_dispatcher.clone(),
     });
+    let route_prices = load_route_prices(Arc::clone(&payment_cfg), extra_payment_options.clone())
+        .unwrap_or_else(|error| panic!("{error}"));
     let discovery = DiscoveryInfo {
         primary: chain,
         price_usd: payment_cfg.price_usd.clone(),
-        extra_payment_options: extra_payment_options.clone(),
+        extra_payment_options,
         pay_to: payment_cfg.pay_to.clone(),
         description: payment_cfg.description.clone(),
+        routes: load_discovery_routes(&route_prices)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .into(),
     };
-    let route_prices = load_route_prices(Arc::clone(&payment_cfg), extra_payment_options)
-        .unwrap_or_else(|error| panic!("{error}"));
 
     let route_prices = Arc::new(route_prices);
 
@@ -1105,13 +1108,8 @@ const QUOTE_ENDPOINT: &str = "/.well-known/x402/quote";
 
 /// What `/.well-known/x402` publishes: the payment surface an agent needs
 /// before it requests a paid route — the protocol, every network and asset
-/// the service accepts, the payee and the prices. It is built once from the
-/// configuration and holds nothing the service does not already put in its
-/// 402 challenges.
-///
-/// Two things are left out on purpose. Per-route prices (`ROUTE_PRICES_USD`)
-/// would list the metered routes at an unmetered URL, and the facilitator URL
-/// is server-side infrastructure that a buyer never contacts.
+/// the service accepts by default, the payee, the default price and any
+/// routes the operator has explicitly published.
 #[derive(Clone)]
 struct DiscoveryInfo {
     primary: KiteChain,
@@ -1119,6 +1117,7 @@ struct DiscoveryInfo {
     extra_payment_options: Vec<PaymentOption>,
     pay_to: String,
     description: String,
+    routes: Arc<[route_prices::QuoteTarget]>,
 }
 
 impl DiscoveryInfo {
@@ -1162,6 +1161,9 @@ impl DiscoveryInfo {
                 })
                 .collect();
             document["extraPaymentOptions"] = json!(extras);
+        }
+        if !self.routes.is_empty() {
+            document["routes"] = json!(self.routes.as_ref());
         }
         document
     }
@@ -1239,7 +1241,8 @@ impl PaymentSettings {
             "",
             FacilitatorClient::new(FACILITATOR_URL),
         );
-        load_route_prices(Arc::new(payment), self.extra_payment_options)?;
+        let route_prices = load_route_prices(Arc::new(payment), self.extra_payment_options)?;
+        load_discovery_routes(&route_prices)?;
         Ok(())
     }
 }
@@ -1273,6 +1276,19 @@ fn load_route_prices(
     };
     RoutePrices::parse(&rules, require_match, default, extras)
         .map_err(|error| format!("invalid ROUTE_PRICES_USD: {error}"))
+}
+
+fn load_discovery_routes(prices: &RoutePrices) -> Result<Vec<route_prices::QuoteTarget>, String> {
+    let value = match env::var("X402_DISCOVERY_ROUTES") {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => return Ok(Vec::new()),
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("X402_DISCOVERY_ROUTES must be valid UTF-8".into())
+        }
+    };
+    prices
+        .discovery_routes(&value)
+        .map_err(|error| format!("invalid X402_DISCOVERY_ROUTES: {error}"))
 }
 
 /// `PAY_TO` must be present and be the 20-byte address the facilitator will
@@ -1660,6 +1676,7 @@ mod tests {
             extra_payment_options: extras,
             pay_to: "0xE2E0000000000000000000000000000000000E2E".into(),
             description: "Test wrapper".into(),
+            routes: Arc::from([]),
         }
     }
 

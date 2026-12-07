@@ -333,6 +333,7 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 | `PRICE_USD` | `0.001` | Default price per call in USD, e.g. `0.001` or `$0.001`. It may use at most the asset's decimals and must be an amount a uint256 can hold. |
 | `ROUTE_PRICES_USD` | Empty | Optional JSON array of [route price overrides](#pricing-by-route). |
 | `ROUTE_PRICES_REQUIRE_MATCH` | `false` | Accept only methods and paths in `ROUTE_PRICES_USD`; unmatched requests return `404` before payment processing. Requires at least one rule. Accepts `true` or `false`. |
+| `X402_DISCOVERY_ROUTES` | Empty | Optional JSON array of concrete method/path pairs to list publicly in `/.well-known/x402`. Each pair must match a pricing rule. |
 | `EXTRA_PAYMENT_OPTIONS` | *(unset)* | Comma-separated default alternatives, e.g. `testnet:0.002,mainnet:$0.05`. A route rule can replace or disable them. |
 | `PORT` | `8402` | Port for the reverse proxy service (1..=65535; `0` is rejected at startup). |
 | `FACILITATOR_URL` | `https://facilitator.pieverse.io/v2` | Kite facilitator URL (retaining `/v2`). |
@@ -384,9 +385,10 @@ cargo run --locked -p kite-x402-service -- --check-config
 ```
 
 The command checks the receiving address, Kite network, default and alternate
-prices, and route pricing rules. It applies the same strict matching and option
-inheritance rules as the service. Global prices must be valid even if every
-route overrides them, because `/.well-known/x402` publishes the default pricing.
+prices, route pricing rules, and public discovery routes. It applies the same
+strict matching and option inheritance rules as the service. Global prices
+must be valid even if every route overrides them, because `/.well-known/x402`
+publishes the default pricing.
 
 Exit code `0` confirms valid payment settings. Exit code `1` reports an invalid
 setting or route rule on stderr. This check runs offline without binding a port
@@ -493,7 +495,23 @@ The service exposes lightweight Kubernetes-compatible health endpoints outside t
   - `networks` and `assets` list the primary `KITE_NETWORK` first and then every network named in `EXTRA_PAYMENT_OPTIONS`, each once. An `assets` entry carries the token contract, its symbol and decimals, and the EIP-712 domain name and version the facilitator checks.
   - `price` is `PRICE_USD` and `extraPaymentOptions` mirrors `EXTRA_PAYMENT_OPTIONS`; the latter is absent when none is configured. Where the document and the 402 challenge both have a field, the key is the same.
   - `quote` names the endpoint described below and the two query parameters it takes, so an agent can resolve the price of a concrete operation without provoking a `402` on a paid route first. The endpoint is registered from the same constant the document publishes.
+  - `routes` lists the method and path pairs explicitly configured in `X402_DISCOVERY_ROUTES`. The field is omitted when the list is empty.
   - This document shows default prices. For a specific operation, query the route quote below.
+
+  To publish selected operations from the [pricing rules](#pricing-by-route),
+  set a list like this in the service environment:
+
+  ```dotenv
+  X402_DISCOVERY_ROUTES='[{"method":"GET","path":"/v1/forecast"},{"method":"GET","path":"/v1/reports/42"}]'
+  ```
+
+  Each pair must use an uppercase method and a concrete, URL-encoded path with
+  no query string. For a template such as `/v1/reports/{id}`, supply a public
+  example such as `/v1/reports/42`. Startup and `--check-config` reject invalid
+  pairs, duplicates, and pairs that do not match an explicit pricing rule.
+  Agents can pass either pair directly to the quote endpoint. This list
+  controls what discovery displays. Request admission still follows the
+  service's route and upstream authorization settings.
 
 - **`GET /.well-known/x402/quote`** returns the configured payment options for a supplied HTTP method and path. For example, request a quote for the `POST /v1/report` operation in [Pricing by route](#pricing-by-route):
 

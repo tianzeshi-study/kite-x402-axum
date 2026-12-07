@@ -15,7 +15,7 @@ use kite_x402_axum::{
     middleware::{x402_payment, x402_payment_multi, MultiPaymentConfig, PaymentConfig},
     payment_options::{requirements_all, PaymentOption},
 };
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 
 #[derive(Deserialize)]
@@ -220,6 +220,32 @@ impl RoutePrices {
         !self.overrides.is_empty() || !self.patterns.is_empty()
     }
 
+    pub(super) fn discovery_routes(&self, value: &str) -> Result<Vec<QuoteTarget>, String> {
+        if value.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let targets: Vec<QuoteTarget> = serde_json::from_str(value)
+            .map_err(|_| "expected a JSON array of method/path pairs")?;
+        let mut seen = HashSet::new();
+        for (index, target) in targets.iter().enumerate() {
+            let entry = index + 1;
+            let Some(method) = target.validated_method() else {
+                return Err(format!(
+                    "entry {entry} must specify an uppercase HTTP method and a concrete URL-encoded path under /v1/"
+                ));
+            };
+            if self.price_for(&method, &target.path).is_none() {
+                return Err(format!("entry {entry} must match a ROUTE_PRICES_USD rule"));
+            }
+            if !seen.insert((&target.method, &target.path)) {
+                return Err(format!(
+                    "entry {entry} duplicates an earlier method/path pair"
+                ));
+            }
+        }
+        Ok(targets)
+    }
+
     fn resolve(
         &self,
         method: &Method,
@@ -354,11 +380,21 @@ fn is_encoded_path(path: &str) -> bool {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct QuoteTarget {
     method: String,
     path: String,
+}
+
+impl QuoteTarget {
+    fn validated_method(&self) -> Option<Method> {
+        let method = Method::from_bytes(self.method.as_bytes()).ok()?;
+        (method != "*"
+            && !self.method.bytes().any(|byte| byte.is_ascii_lowercase())
+            && is_paid_path(&self.path))
+        .then_some(method)
+    }
 }
 
 pub(super) async fn route_quote(
@@ -366,16 +402,9 @@ pub(super) async fn route_quote(
     Query(target): Query<QuoteTarget>,
 ) -> Response {
     let no_store = [(header::CACHE_CONTROL, "no-store")];
-    let method = Method::from_bytes(target.method.as_bytes());
-    let Ok(method) = method else {
+    let Some(method) = target.validated_method() else {
         return invalid_quote_target();
     };
-    if method == "*"
-        || target.method.bytes().any(|byte| byte.is_ascii_lowercase())
-        || !is_paid_path(&target.path)
-    {
-        return invalid_quote_target();
-    }
     let Some((config, extras)) = prices.resolve(&method, &target.path) else {
         return (no_store, super::not_found().await).into_response();
     };
