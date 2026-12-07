@@ -22,7 +22,8 @@ What it does, step by step:
      succeeds and `PAYMENT-RESPONSE` confirms settlement on the requested network.
 
 Install:
-    pip install eth-account requests
+    pip install requests              # quote-only mode
+    pip install eth-account requests  # signed payments
 
 Usage:
     python kite_x402_client.py \\
@@ -69,7 +70,6 @@ from pathlib import Path
 from typing import Optional
 
 import requests
-from eth_account import Account
 
 from kite_x402_reconcile import NETWORKS, hex_field
 
@@ -156,6 +156,9 @@ def sign_authorization(private_key: str, requirements: dict, authorization: dict
         "validBefore": int(authorization["validBefore"]),
         "nonce": authorization["nonce"],
     }
+
+    # 签名库仅在实际签名时加载；读取报价不需要付款依赖或付款密钥。
+    from eth_account import Account
 
     signed = Account.sign_typed_data(
         private_key,
@@ -367,6 +370,13 @@ def main() -> int:
                 "use a nonnegative decimal with up to six fractional digits",
                 file=sys.stderr,
             )
+            return 2
+
+        # 付款模式在第一次 HTTP 调用前确认签名依赖，缺库时不发出请求。
+        try:
+            from eth_account import Account
+        except ImportError:
+            print("error: payments require eth-account; install with: python -m pip install eth-account", file=sys.stderr)
             return 2
 
         try:
