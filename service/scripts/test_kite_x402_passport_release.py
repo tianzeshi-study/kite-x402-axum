@@ -4,7 +4,7 @@ import unittest
 from io import BytesIO
 from json import dumps
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from requests import Response
 
 import kite_x402_passport_release as release
@@ -18,6 +18,79 @@ PAY_TO = "0x" + "22" * 20
 NONCE = "0x" + "33" * 32
 TX = "0x" + "44" * 32
 BLOCK_HASH = "0x" + "55" * 32
+FIXTURE_PATH = f"/v1/passport-release-{PROBE}"
+FIXTURE_URL = f"https://fixture.example:8443{FIXTURE_PATH}"
+
+
+class PassportPreflightTests(unittest.TestCase):
+    def setUp(self):
+        self.https = self.enterContext(patch.object(release, "HTTPSConnection"))
+        self.http = self.enterContext(patch.object(release, "HTTPConnection"))
+        self.cli_args = ["preflight", "--url", FIXTURE_URL, "--pay-to", PAY_TO]
+        self.option = {
+            "scheme": "exact", "network": release.NETWORK, "asset": release.ASSET,
+            "amount": str(release.AMOUNT), "payTo": PAY_TO,
+        }
+        self.quote = {"x402Version": 2, "accepts": [self.option]}
+        self.set_public_quote(self.quote)
+        self.http.return_value.getresponse.return_value.__enter__.return_value = Mock(status=200)
+
+    def set_public_quote(self, quote, status=402):
+        response = Mock(status=status)
+        response.getheader.return_value = base64.b64encode(dumps(quote).encode()).decode() if quote else None
+        self.https.return_value.getresponse.return_value.__enter__.return_value = response
+        return response
+
+    def test_cli_checks_the_quote_and_custom_readiness_port_with_unsigned_gets(self):
+        with patch("sys.stdout") as stdout:
+            self.assertEqual(release.main(self.cli_args + ["--axum-port", "8403"]), 0)
+        stdout.write.assert_any_call("Preflight passed: public eip155:2368 quote and local Axum /readyz are ready.")
+        self.assertEqual(self.https.call_args.args, ("fixture.example", 8443))
+        self.assertEqual(self.http.call_args.args, ("127.0.0.1", 8403))
+        self.assertEqual(self.https.return_value.request.call_args_list, [call("GET", FIXTURE_PATH)])
+        self.assertEqual(self.http.return_value.request.call_args_list, [call("GET", "/readyz")])
+
+    def test_rejects_invalid_public_quotes_without_probing_readiness(self):
+        cases = [
+            (302, None, "public fixture returned HTTP 302"),
+            (402, None, "missing public fixture PAYMENT-REQUIRED"),
+            (402, self.quote | {"x402Version": 1}, "one x402 v2 payment option"),
+            (402, self.quote | {"accepts": [self.option, self.option]}, "one x402 v2 payment option"),
+        ]
+        for field, wrong_value in {
+            "scheme": "other", "network": "eip155:2366", "asset": PAYER, "amount": "1", "payTo": PAYER,
+        }.items():
+            cases.append((402, self.quote | {"accepts": [self.option | {field: wrong_value}]}, field))
+        for status, quote, message in cases:
+            with self.subTest(status=status, message=message):
+                response = self.set_public_quote(quote, status=status)
+                with self.assertRaisesRegex(release.AcceptanceError, message):
+                    release.preflight(FIXTURE_URL, PAY_TO, 8402)
+                response.read.assert_not_called()
+        self.http.assert_not_called()
+
+    def test_cli_fails_when_the_quote_is_correct_but_axum_is_not_ready(self):
+        self.http.return_value.getresponse.return_value.__enter__.return_value.status = 503
+        with patch("sys.stderr") as stderr, patch("sys.stdout") as stdout:
+            self.assertEqual(release.main(self.cli_args), 1)
+        stderr.write.assert_any_call("error: local Axum /readyz returned HTTP 503, expected 200")
+        stdout.write.assert_not_called()
+
+    def test_rejects_excessive_quote_nesting_without_probing_readiness(self):
+        response = self.set_public_quote(self.quote)
+        depth = 10000
+        nested = b'{"nested":' + b"[" * depth + b"0" + b"]" * depth + b"}"
+        response.getheader.return_value = base64.b64encode(nested).decode()
+        with self.assertRaisesRegex(release.AcceptanceError, "public fixture PAYMENT-REQUIRED"):
+            release.preflight(FIXTURE_URL, PAY_TO, 8402)
+        self.http.assert_not_called()
+
+    def test_rejects_non_fixture_urls_before_network_io(self):
+        for url in (f"http://fixture.example{FIXTURE_PATH}", FIXTURE_URL + "?query", "https://fixture.example/"):
+            with self.subTest(url=url), self.assertRaisesRegex(release.AcceptanceError, "public HTTPS fixture URL"):
+                release.preflight(url, PAY_TO, 8402)
+        self.https.assert_not_called()
+        self.http.assert_not_called()
 
 
 class PassportReleaseTests(unittest.TestCase):
