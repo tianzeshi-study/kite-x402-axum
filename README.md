@@ -604,6 +604,13 @@ receiver idempotent on `X-Kite-Delivery-Id`. Store and compare the full header
 as an opaque string. Before upgrading the sender, update receivers that parse
 it as an integer to accept both earlier numeric IDs and the new string IDs.
 
+The worker and SDK `deliver_next` start the retry delay after the HTTP attempt
+finishes, so a slow receiver does not consume its own backoff while the request
+is in flight. Delivery records' `last_attempt_ms` is the completion time; the
+request's signing timestamp is still captured before sending. The explicit-clock
+`deliver_next_at` API keeps the supplied time for scheduling, signing and result
+records to support deterministic tests.
+
 The queue lives in memory, and a full queue drops its oldest entries. During
 [graceful shutdown](#bounded-graceful-shutdown), the service finishes active and
 due webhook deliveries within the shutdown window. Pending deliveries are lost
