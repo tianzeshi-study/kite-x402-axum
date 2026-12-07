@@ -201,27 +201,6 @@ async fn run_service() {
         Duration::from_millis(facilitator_timeout_ms),
     )
     .with_retry_config(retry_cfg);
-    tracing::info!(
-        port = port,
-        network = %network_name,
-        chain_id = %chain.network,
-        asset = %chain.asset_symbol,
-        price_usd = %price_usd,
-        pay_to = %pay_to,
-        upstream_url = %upstream_url,
-        facilitator = ?facilitator,
-        rate_limit_rps = rate_limit_rps,
-        rate_limit_burst = rate_limit_burst,
-        upstream_timeout_ms = upstream_timeout_ms,
-        facilitator_timeout_ms = facilitator_timeout_ms,
-        max_concurrent_requests = max_concurrent,
-        cors_origin = %cors_origin,
-        cors_enabled = cors_cfg.is_enabled(),
-        auth_injected = !upstream_auth_value.is_empty(),
-        shutdown_timeout_secs,
-        "Configured kite-x402 wrapper"
-    );
-
     let clock_drift_secs =
         parse_clock_drift_secs(env::var("PAYMENT_CLOCK_DRIFT_SECS").ok().as_deref())
             .unwrap_or_else(|message| panic!("{message}"));
@@ -365,6 +344,29 @@ async fn run_service() {
         auth_header: upstream_auth_header,
         auth_value: upstream_auth_value,
     });
+
+    // 复用实际配置的安全Debug；原始UPSTREAM_URL可能含用户信息、查询凭据和片段。
+    // 只调整诊断输出，代理仍使用完整原地址及已配置的认证和重定向策略。
+    tracing::info!(
+        port = port,
+        network = %network_name,
+        chain_id = %chain.network,
+        asset = %chain.asset_symbol,
+        price_usd = %payment_cfg.price_usd,
+        pay_to = %payment_cfg.pay_to,
+        upstream = ?upstream_cfg,
+        facilitator = ?payment_cfg.facilitator,
+        rate_limit_rps = rate_limit_rps,
+        rate_limit_burst = rate_limit_burst,
+        upstream_timeout_ms = upstream_timeout_ms,
+        facilitator_timeout_ms = facilitator_timeout_ms,
+        max_concurrent_requests = max_concurrent,
+        cors_origin = %cors_origin,
+        cors_enabled = cors_cfg.is_enabled(),
+        auth_injected = !upstream_cfg.auth_value.is_empty(),
+        shutdown_timeout_secs,
+        "Configured kite-x402 wrapper"
+    );
 
     let advertised_networks = route_prices.advertised_networks();
 

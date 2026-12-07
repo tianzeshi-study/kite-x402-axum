@@ -5529,3 +5529,133 @@ async fn debug_query_transport_failures_do_not_reintroduce_urls_through_errors()
     );
     assert!(logs.contains("Upstream API request failed") && logs.contains("status=502"));
 }
+
+#[tokio::test]
+async fn upstream_startup_privacy_omits_userinfo_at_info_level() {
+    let mocks = Mocks::start().await;
+    let mut target = reqwest::Url::parse(&mocks.upstream_url).unwrap();
+    target.set_username("synthetic-upstream-user").unwrap();
+    target
+        .set_password(Some("synthetic-upstream-password"))
+        .unwrap();
+    target.set_path("/api");
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        ("UPSTREAM_URL".into(), target.to_string()),
+        ("RUST_LOG".into(), "kite_x402_service=info".into()),
+        ("NO_COLOR".into(), "1".into()),
+    ]);
+    let service = Service::start(env).await;
+    assert_eq!(service.get("/healthz").await.status(), 200);
+    assert!(mocks.timeline().is_empty());
+    let logs = service.stop_and_read_logs();
+    assert!(
+        !logs.contains("synthetic-upstream-user") && !logs.contains("synthetic-upstream-password"),
+        "configured upstream secret appeared in startup logs"
+    );
+    assert!(
+        logs.contains("Configured kite-x402 wrapper")
+            && logs.contains("127.0.0.1")
+            && logs.contains("/api")
+    );
+}
+
+#[tokio::test]
+async fn upstream_startup_privacy_omits_query_and_fragment_at_info_level() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        (
+            "UPSTREAM_URL".into(),
+            format!(
+                "{}/api?token=synthetic-upstream-query#synthetic-upstream-fragment",
+                mocks.upstream_url
+            ),
+        ),
+        ("RUST_LOG".into(), "kite_x402_service=info".into()),
+        ("NO_COLOR".into(), "1".into()),
+    ]);
+    let service = Service::start(env).await;
+    assert_eq!(service.get("/healthz").await.status(), 200);
+    assert!(mocks.timeline().is_empty());
+    let logs = service.stop_and_read_logs();
+    assert!(
+        !logs.contains("synthetic-upstream-query") && !logs.contains("synthetic-upstream-fragment"),
+        "configured upstream secret appeared in startup logs"
+    );
+    assert!(logs.contains("Configured kite-x402 wrapper") && logs.contains("/api"));
+}
+
+#[tokio::test]
+async fn upstream_startup_privacy_keeps_url_credentials_on_paid_forwarding() {
+    let mocks = Mocks::start().await;
+    let mut target = reqwest::Url::parse(&mocks.upstream_url).unwrap();
+    target.set_username("synthetic-paid-user").unwrap();
+    target
+        .set_password(Some("synthetic-paid-password"))
+        .unwrap();
+    target.set_path("/base");
+    let mut env = Service::debug_env(&mocks, free_port());
+    env.push(("UPSTREAM_URL".into(), target.to_string()));
+    let service = Service::start(env).await;
+    let response = service.pay_get("/v1/forecast?region=north").await;
+    assert_eq!(response.status(), 200);
+    let expected = format!(
+        "Basic {}",
+        STANDARD.encode("synthetic-paid-user:synthetic-paid-password")
+    );
+    assert_eq!(
+        mocks.upstream.last().header("authorization"),
+        Some(expected.as_str())
+    );
+    assert_eq!(
+        mocks.upstream.last().path_and_query,
+        "/base/forecast?region=north"
+    );
+    assert_eq!(mocks.timeline(), ["verify", "upstream", "settle"]);
+    let logs = service.stop_and_read_logs();
+    assert!(
+        !logs.contains("synthetic-paid-user")
+            && !logs.contains("synthetic-paid-password")
+            && !logs.contains(&expected),
+        "configured upstream secret appeared in startup logs"
+    );
+    assert!(logs.contains("Configured kite-x402 wrapper") && logs.contains("/base"));
+}
+
+#[tokio::test]
+async fn upstream_startup_privacy_preserves_plain_targets_and_safe_metadata() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::debug_env(&mocks, free_port());
+    env.extend([
+        (
+            "UPSTREAM_URL".into(),
+            format!("{}/base", mocks.upstream_url),
+        ),
+        ("UPSTREAM_AUTH_HEADER".into(), "X-Api-Key".into()),
+        (
+            "UPSTREAM_AUTH_VALUE".into(),
+            "synthetic-configured-value".into(),
+        ),
+    ]);
+    let service = Service::start(env).await;
+    let response = service.pay_get("/v1/forecast?region=north").await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        mocks.upstream.last().header("x-api-key"),
+        Some("synthetic-configured-value")
+    );
+    assert_eq!(
+        mocks.upstream.last().path_and_query,
+        "/base/forecast?region=north"
+    );
+    assert_eq!(mocks.timeline(), ["verify", "upstream", "settle"]);
+    let logs = service.stop_and_read_logs();
+    assert!(!logs.contains("synthetic-configured-value"));
+    assert!(
+        logs.contains("Configured kite-x402 wrapper")
+            && logs.contains("auth_injected=true")
+            && logs.contains("price_usd=")
+            && logs.contains("network=testnet")
+    );
+}
