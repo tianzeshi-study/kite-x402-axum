@@ -29,6 +29,8 @@ pub enum NonceReplayError {
 
 struct NonceEntry {
     generation: Arc<()>,
+    // 仅完成且截止时间可表示的记录可过期；在途或无法表示的保留截止时间均为None。
+    retained_until: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -38,9 +40,22 @@ struct NonceStore {
 }
 
 impl NonceStore {
-    fn expire(&mut self, now: Instant) {
+    fn expire(&mut self, now: Instant, requested_key: &str) {
+        let mut budget = 64;
+        let requested_deadline = self
+            .entries
+            .get(requested_key)
+            .and_then(|entry| entry.retained_until)
+            .filter(|deadline| *deadline <= now);
+        if let Some(deadline) = requested_deadline {
+            // 优先处理当前键，但计入同一个64条总预算；旧索引不能移除下一代预约。
+            self.entries.remove(requested_key);
+            self.expirations
+                .remove(&(deadline, requested_key.to_owned()));
+            budget -= 1;
+        }
         // Bound admission work even when many retained authorizations expire together.
-        for _ in 0..64 {
+        for _ in 0..budget {
             match self.expirations.first().cloned() {
                 Some((deadline, key)) if deadline <= now => {
                     self.expirations.pop_first();
@@ -125,7 +140,14 @@ impl Drop for PaymentNonceReservation<'_> {
         }
         if self.retain {
             // An unrepresentable deadline stays protected and remains capacity-bounded.
-            if let Some(deadline) = Instant::now().checked_add(self.guard.ttl) {
+            let deadline = Instant::now().checked_add(self.guard.ttl);
+            // 同一把锁内已确认代际与记录存在，保存截止时间用于按键检查过期状态。
+            store
+                .entries
+                .get_mut(&self.key)
+                .expect("current reservation exists")
+                .retained_until = deadline;
+            if let Some(deadline) = deadline {
                 store.expirations.insert((deadline, self.key.clone()));
             }
         } else {
@@ -210,7 +232,7 @@ impl PaymentNonceReplayGuard {
         now: Instant,
     ) -> Result<PaymentNonceReservation<'_>, NonceReplayError> {
         let mut store = self.store.lock().unwrap();
-        store.expire(now);
+        store.expire(now, &key);
         if store.entries.contains_key(&key) {
             return Err(NonceReplayError::ReplayDetected { nonce: key });
         }
@@ -222,6 +244,7 @@ impl PaymentNonceReplayGuard {
             key.clone(),
             NonceEntry {
                 generation: generation.clone(),
+                retained_until: None,
             },
         );
         Ok(PaymentNonceReservation {
@@ -580,6 +603,103 @@ mod tests {
         });
         assert_eq!(admitted, 1);
         assert!(guard.is_empty());
+    }
+
+    // 使用实际完成记录的最晚截止时间推进测试时钟，不睡眠、不改全局时钟。
+    fn expiry_backlog_fixture() -> (PaymentNonceReplayGuard, String, Instant) {
+        let guard = PaymentNonceReplayGuard::new(200, 60);
+        for index in 0..130 {
+            guard
+                .check_and_record(&format!("expiry-record-{index:03}"))
+                .unwrap();
+        }
+        let (deadline, key) = guard
+            .store
+            .lock()
+            .unwrap()
+            .expirations
+            .last()
+            .unwrap()
+            .clone();
+        (guard, key, deadline)
+    }
+
+    #[test]
+    fn expiry_on_access_admits_the_requested_expired_nonce_beyond_cleanup_budget() {
+        let (guard, key, deadline) = expiry_backlog_fixture();
+        let replacement = guard.reserve_key(key.clone(), deadline).unwrap();
+        assert!(guard.store.lock().unwrap().entries.contains_key(&key));
+        drop(replacement);
+    }
+
+    #[test]
+    fn expiry_on_access_keeps_unrelated_backlog_cleanup_bounded() {
+        let (guard, key, deadline) = expiry_backlog_fixture();
+        let replacement = guard.reserve_key(key, deadline).unwrap();
+        let store = guard.store.lock().unwrap();
+        // 当前键优先，占用64条总预算的一条，其余只回收63条。
+        assert_eq!(store.expirations.len(), 66);
+        assert_eq!(store.entries.len(), 67);
+        drop(store);
+        drop(replacement);
+    }
+
+    #[test]
+    fn expiry_on_access_removes_the_old_index_before_a_pending_replacement() {
+        let (guard, key, deadline) = expiry_backlog_fixture();
+        let replacement = guard.reserve_key(key.clone(), deadline).unwrap();
+        for index in 0..3 {
+            let cleanup = guard
+                .reserve_key(format!("after-expiry-{index}"), deadline)
+                .unwrap();
+            drop(cleanup);
+        }
+        // 旧截止时间不能在后续批次里移除尚未完成的新一代预约。
+        assert!(matches!(
+            guard.reserve_key(key, deadline + Duration::from_secs(3600)),
+            Err(NonceReplayError::ReplayDetected { .. })
+        ));
+        assert!(guard.store.lock().unwrap().expirations.is_empty());
+        drop(replacement);
+    }
+
+    #[test]
+    fn expiry_on_access_still_rejects_a_nonce_before_its_exact_deadline() {
+        let (guard, key, deadline) = expiry_backlog_fixture();
+        assert!(matches!(
+            guard.reserve_key(key, deadline - Duration::from_nanos(1)),
+            Err(NonceReplayError::ReplayDetected { .. })
+        ));
+    }
+
+    #[test]
+    fn expiry_on_access_never_expires_an_inflight_reservation() {
+        let (guard, _, deadline) = expiry_backlog_fixture();
+        let pending = guard
+            .reserve_key("inflight-authorization".into(), Instant::now())
+            .unwrap();
+        assert!(matches!(
+            guard.reserve_key(
+                "inflight-authorization".into(),
+                deadline + Duration::from_secs(3600)
+            ),
+            Err(NonceReplayError::ReplayDetected { .. })
+        ));
+        drop(pending);
+    }
+
+    #[test]
+    fn expiry_on_access_preserves_unrepresentable_retention_deadlines() {
+        let guard = PaymentNonceReplayGuard::new(1, u64::MAX);
+        guard.check_and_record("indefinitely-protected").unwrap();
+        assert!(guard.store.lock().unwrap().expirations.is_empty());
+        assert!(matches!(
+            guard.reserve_key(
+                "indefinitely-protected".into(),
+                Instant::now() + Duration::from_secs(3600)
+            ),
+            Err(NonceReplayError::ReplayDetected { .. })
+        ));
     }
 
     #[test]

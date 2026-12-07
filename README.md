@@ -213,6 +213,10 @@ duplicates still receive `402`. Unpaid challenges and free health/diagnostic rou
 remain available. The retry header is a hint, not a guarantee that a slot becomes
 available after one second. Expired retained entries are reclaimed on admissions,
 at most 64 per admission; both storage and the expiry index are capacity-bounded.
+The requested key is checked first so an expired retained authorization is not
+misreported as a replay merely because it is behind the cleanup batch. Reclaiming
+that key uses one of the same 64 slots. Pending reservations and unrepresentable
+retention deadlines remain protected.
 
 This protection is local to one process, resets on restart, and ends after the
 retention TTL. It does not replace on-chain authorization checks, provide a shared
