@@ -50,6 +50,16 @@ directly; it does not add startup validation or verify a real chain payment.
 
 ## Service manifests and quote checks
 
+### Optional verification cache
+
+The exported `VerificationCacheStore` is an opt-in in-memory helper; the default
+service does not use it to bypass facilitator verification. Each write reclaims
+expired records through an ordered index, rather than scanning all live records.
+Writes cost O(log n), plus O(k log n) for k expired records. Overwrite, zero TTL,
+snapshot ownership and clear semantics are unchanged. The index holds at most one
+deadline per live key; live records remain uncapped as before. This cache stores
+verification results, not proof of on-chain settlement or replay prevention.
+
 The [service catalog](services/README.md) documents published routes, sample
 requests, and USD prices. Its CI check starts the real Axum binary with each
 service's checked-in pricing configuration and compares every unpaid
