@@ -653,7 +653,13 @@ def main() -> int:
     except (ValueError, RecursionError):
         print(second.text)
 
-    if second.status_code >= 400:
+    # 结算回报不能证明 HTTP 操作成功；Requests 也可能直接返回 103 等信息响应。
+    if not 200 <= second.status_code < 300:
+        print(
+            "error: signed request did not return HTTP success. "
+            "Reconcile the original payment before retrying",
+            file=sys.stderr,
+        )
         return 1
 
     transaction = settlement.get("transaction") if settlement is not None else None
