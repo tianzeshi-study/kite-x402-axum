@@ -932,6 +932,30 @@ needs no payer key and skips the `--max-usd` payment cap. Redirects, missing
 challenges, and invalid quotes return a nonzero status. Use a target and method
 you are prepared to invoke, since the request still reaches the target.
 
+### Pay only if the quote matches
+
+Save the selected quote to a new file with `--quote-json`. Review its network,
+token contract (`asset`), atomic amount, and recipient (`payTo`) before using
+the file to approve payment. Run both commands with the same URL, method, body,
+and network selection.
+
+```bash
+TARGET='http://localhost:8402/v1/forecast?latitude=52.52&longitude=13.41'
+python service/scripts/kite_x402_client.py --quote-json \
+  --url "$TARGET" --network eip155:2368 > quote.json
+cat quote.json
+
+# After reviewing the quote, use your testnet payer via X402_PRIVATE_KEY.
+python service/scripts/kite_x402_client.py --expect-quote quote.json \
+  --url "$TARGET" --network eip155:2368 --max-usd 0.01
+```
+
+`--quote-json` writes one JSON object to stdout on success. With
+`--expect-quote`, the client requests a fresh quote and stops before signing
+if any of the four fields differ. The USD cap still applies. The file contains
+only the payment terms, so supply the intended request separately and use a
+quote file you have reviewed.
+
 ### Passport testnet release acceptance
 
 The `Release` workflow checks a pushed version tag. To publish it, manually
