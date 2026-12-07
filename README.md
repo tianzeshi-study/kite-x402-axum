@@ -252,7 +252,12 @@ reconciliation command before retrying.
 
 The [Python test client](service/scripts/kite_x402_client.py) exits with `0`
 only after receiving a payment challenge and a successful HTTP response with a
-settlement receipt for the requested network and a nonempty transaction ID.
+settlement receipt for the requested network and a 32-byte transaction hash.
+Non-null optional `payer` and `amount` fields must match the original signed
+authorization. Payer comparison is case-insensitive; amounts accept surrounding
+whitespace and leading zeros as the server does. Missing or null fields retain
+legacy compatibility and do not provide additional evidence. These checks reject
+conflicting service reports; they do not verify the transaction on-chain.
 When the client reports an unconfirmed settlement, reconcile the original
 payment before signing another authorization.
 
