@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `X402_DISCOVERY_ROUTES` lets operators list selected paid operations in
+  `/.well-known/x402`. Agents can send those method and path pairs to the route
+  quote endpoint.
+
 - `/.well-known/x402` now names the route quote endpoint (`quote.endpoint`,
   `quote.parameters`). The document only publishes default prices, so without
   this pointer an agent had to provoke a `402` on a paid route to learn what a

@@ -919,6 +919,72 @@ async fn well_known_x402_publishes_the_payment_surface_without_contacting_the_ba
 }
 
 #[tokio::test]
+async fn public_discovery_routes_link_to_the_effective_quotes() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        ("ROUTE_PRICES_REQUIRE_MATCH".into(), "true".into()),
+        (
+            "ROUTE_PRICES_USD".into(),
+            json!([
+                {"method": "GET", "path": "/v1/forecast", "price": "0.002"},
+                {"method": "POST", "path": "/v1/reports/{id}", "price": "0.03"},
+                {"method": "POST", "path": "/v1/internal", "price": "0.10"},
+            ])
+            .to_string(),
+        ),
+        (
+            "X402_DISCOVERY_ROUTES".into(),
+            r#"[{"method":"GET","path":"/v1/forecast"},{"method":"POST","path":"/v1/reports/a%20b"}]"#.into(),
+        ),
+    ]);
+    let svc = Service::start(env).await;
+    let discovery = svc.get("/.well-known/x402").await;
+    assert_eq!(discovery.status(), 200);
+    assert_eq!(discovery.headers()["cache-control"], "no-store");
+    let document: Value = discovery.json().await.unwrap();
+    assert_eq!(
+        document["routes"],
+        json!([
+            {"method": "GET", "path": "/v1/forecast"},
+            {"method": "POST", "path": "/v1/reports/a%20b"},
+        ])
+    );
+    let endpoint = document["quote"]["endpoint"].as_str().unwrap();
+    for (target, amount) in document["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["2000000000000000", "30000000000000000"])
+    {
+        let method = target["method"].as_str().unwrap();
+        let path = target["path"].as_str().unwrap();
+        let quote = svc
+            .http
+            .get(svc.url(endpoint))
+            .query(&[("method", method), ("path", path)])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(quote.status(), 200);
+        let quote: Value = quote.json().await.unwrap();
+        assert_eq!(quote["accepts"][0]["amount"], amount);
+        let challenge = svc
+            .http
+            .request(method.parse().unwrap(), svc.url(path))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(challenge.status(), 402);
+        assert_eq!(
+            quote["accepts"],
+            header_json(&challenge, "payment-required")["accepts"]
+        );
+    }
+    assert!(mocks.timeline().is_empty());
+}
+
+#[tokio::test]
 async fn livez_is_free_and_reports_uptime() {
     let mocks = Mocks::start().await;
     let svc = Service::start_with(&mocks).await;
@@ -3159,6 +3225,54 @@ fn check_config_accepts_defaults_and_strict_route_overrides() {
             String::from_utf8_lossy(&output.stdout).trim(),
             "Payment configuration is valid"
         );
+    }
+}
+
+#[test]
+fn check_config_validates_public_discovery_routes() {
+    let config = [
+        ("PAY_TO", PAY_TO),
+        (
+            "ROUTE_PRICES_USD",
+            r#"[{"method":"GET","path":"/v1/reports/{id}","price":"0.02"}]"#,
+        ),
+    ];
+    for (routes, expected_error) in [
+        (r#"[{"method":"GET","path":"/v1/reports/42"}]"#, ""),
+        ("[]", ""),
+        ("{}", "expected a JSON array"),
+        (
+            r#"[{"method":"GET","path":"/v1/reports/{id}"}]"#,
+            "concrete URL-encoded path",
+        ),
+        (
+            r#"[{"method":"get","path":"/v1/reports/42"}]"#,
+            "uppercase HTTP method",
+        ),
+        (
+            r#"[{"method":"GET","path":"/v1/reports/42?limit=1"}]"#,
+            "concrete URL-encoded path",
+        ),
+        (
+            r#"[{"method":"POST","path":"/v1/reports/42"}]"#,
+            "must match a ROUTE_PRICES_USD rule",
+        ),
+        (
+            r#"[{"method":"GET","path":"/v1/reports/42"},{"method":"GET","path":"/v1/reports/42"}]"#,
+            "duplicates an earlier method/path pair",
+        ),
+    ] {
+        let mut env = config.to_vec();
+        env.push(("X402_DISCOVERY_ROUTES", routes));
+        let output = check_payment_config(&env);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if expected_error.is_empty() {
+            assert!(output.status.success(), "{routes}: {stderr}");
+        } else {
+            assert_eq!(output.status.code(), Some(1), "{routes}: {stderr}");
+            assert!(stderr.contains("invalid X402_DISCOVERY_ROUTES"), "{stderr}");
+            assert!(stderr.contains(expected_error), "{stderr}");
+        }
     }
 }
 
