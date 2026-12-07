@@ -34,7 +34,7 @@ class AcceptanceError(ValueError):
 def decode_header(value, name):
     try:
         decoded = json.loads(base64.b64decode(value or "", validate=True))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         decoded = None
     if not isinstance(decoded, dict):
         raise AcceptanceError(f"invalid or missing {name}")
@@ -97,7 +97,7 @@ def passport_body(output):
         return details["parsed_response_body"]
     try:
         return json.loads(details.get("response_body", ""))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         raise AcceptanceError("Passport did not return the expected JSON fixture") from None
 
 
@@ -198,13 +198,15 @@ class CaptureHandler(FixtureHandler):
             if nonce and response.status_code == 200:
                 settlement = decode_header(response_headers["PAYMENT-RESPONSE"], "PAYMENT-RESPONSE")
                 receipt = checked_receipt(settlement, self.server.payer)
+                # 先完成JSON解析和序列化；失败时保留首次尝试锁，不创建空的付款证据文件。
+                capture = json.dumps({
+                    "probe": self.server.probe, "payer": self.server.payer, "pay_to": self.server.pay_to,
+                    "nonce": nonce, "payment_response": receipt, "service_response": response.json(),
+                })
                 with self.server.capture.open("x", encoding="utf-8") as output:
-                    json.dump({
-                        "probe": self.server.probe, "payer": self.server.payer, "pay_to": self.server.pay_to,
-                        "nonce": nonce, "payment_response": receipt, "service_response": response.json(),
-                    }, output)
+                    output.write(capture)
             self.reply(response.status_code, response.content, response_headers)
-        except (ValueError, OSError, requests.RequestException) as error:
+        except (ValueError, OSError, requests.RequestException, RecursionError) as error:
             # Do not print the incoming signature, request headers, or Passport session data.
             print(f"Fixture request failed ({type(error).__name__})", file=sys.stderr, flush=True)
             self.reply(502 if nonce else 400)
@@ -278,7 +280,11 @@ def serve(args):
 
 
 def read_object(path):
-    obj = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except RecursionError:
+        # 本地捕获同样可能来自不可信输入，错误信息只给文件名而不回显内容。
+        raise AcceptanceError(f"JSON nesting exceeds the decoder limit in {path.name}") from None
     if not isinstance(obj, dict):
         raise AcceptanceError(f"expected a JSON object in {path.name}")
     return obj
