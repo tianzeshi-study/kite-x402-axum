@@ -466,12 +466,17 @@ def main() -> int:
         print(f"payer address: {account.address}")
 
     headers = {}
+    request_body = {"json": body}
+    if args.body is not None and body is None:
+        # Requests 将 json=None 当作无请求体；显式 JSON null 在两次请求中都必须保留。
+        request_body = {"data": b"null"}
+        headers["Content-Type"] = "application/json"
 
     if not args.quote_json:
         print(f"\n--- 1) unauthenticated {args.method} {args.url}")
     try:
         first = requests.request(
-            args.method, args.url, json=body, headers=headers, timeout=30, allow_redirects=False,
+            args.method, args.url, **request_body, headers=headers, timeout=30, allow_redirects=False,
         )
     except requests.RequestException as error:
         print(
@@ -597,7 +602,7 @@ def main() -> int:
         second = requests.request(
             args.method,
             args.url,
-            json=body,
+            **request_body,
             headers={**headers, "PAYMENT-SIGNATURE": payment_header},
             timeout=(30, args.payment_timeout),
             allow_redirects=False,
