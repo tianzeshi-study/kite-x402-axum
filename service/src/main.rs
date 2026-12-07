@@ -99,8 +99,8 @@ async fn run_service() {
     } = PaymentSettings::from_env().unwrap_or_else(|error| panic!("{error}"));
     let facilitator_url = env_or("FACILITATOR_URL", FACILITATOR_URL);
     let description = env_or("SERVICE_DESCRIPTION", "Paid API access via Kite x402");
-    let upstream_auth_header = env_or("UPSTREAM_AUTH_HEADER", "Authorization");
-    let upstream_auth_value = env_or("UPSTREAM_AUTH_VALUE", "");
+    let (upstream_auth_header, upstream_auth_value) =
+        upstream_auth_config().unwrap_or_else(|message| panic!("{message}"));
     let shutdown_timeout_secs: u64 = env_or("SHUTDOWN_TIMEOUT_SECONDS", "30")
         .parse()
         .expect("SHUTDOWN_TIMEOUT_SECONDS must be an integer between 1 and 86400");
@@ -201,27 +201,6 @@ async fn run_service() {
         Duration::from_millis(facilitator_timeout_ms),
     )
     .with_retry_config(retry_cfg);
-    tracing::info!(
-        port = port,
-        network = %network_name,
-        chain_id = %chain.network,
-        asset = %chain.asset_symbol,
-        price_usd = %price_usd,
-        pay_to = %pay_to,
-        upstream_url = %upstream_url,
-        facilitator = ?facilitator,
-        rate_limit_rps = rate_limit_rps,
-        rate_limit_burst = rate_limit_burst,
-        upstream_timeout_ms = upstream_timeout_ms,
-        facilitator_timeout_ms = facilitator_timeout_ms,
-        max_concurrent_requests = max_concurrent,
-        cors_origin = %cors_origin,
-        cors_enabled = cors_cfg.is_enabled(),
-        auth_injected = !upstream_auth_value.is_empty(),
-        shutdown_timeout_secs,
-        "Configured kite-x402 wrapper"
-    );
-
     let clock_drift_secs =
         parse_clock_drift_secs(env::var("PAYMENT_CLOCK_DRIFT_SECS").ok().as_deref())
             .unwrap_or_else(|message| panic!("{message}"));
@@ -332,15 +311,18 @@ async fn run_service() {
         settlement_ledger: settlement_ledger.clone(),
         webhooks: webhook_dispatcher.clone(),
     });
+    let route_prices = load_route_prices(Arc::clone(&payment_cfg), extra_payment_options.clone())
+        .unwrap_or_else(|error| panic!("{error}"));
     let discovery = DiscoveryInfo {
         primary: chain,
         price_usd: payment_cfg.price_usd.clone(),
-        extra_payment_options: extra_payment_options.clone(),
+        extra_payment_options,
         pay_to: payment_cfg.pay_to.clone(),
         description: payment_cfg.description.clone(),
+        routes: load_discovery_routes(&route_prices)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .into(),
     };
-    let route_prices = load_route_prices(Arc::clone(&payment_cfg), extra_payment_options)
-        .unwrap_or_else(|error| panic!("{error}"));
 
     let route_prices = Arc::new(route_prices);
 
@@ -362,6 +344,29 @@ async fn run_service() {
         auth_header: upstream_auth_header,
         auth_value: upstream_auth_value,
     });
+
+    // 复用实际配置的安全Debug；原始UPSTREAM_URL可能含用户信息、查询凭据和片段。
+    // 只调整诊断输出，代理仍使用完整原地址及已配置的认证和重定向策略。
+    tracing::info!(
+        port = port,
+        network = %network_name,
+        chain_id = %chain.network,
+        asset = %chain.asset_symbol,
+        price_usd = %payment_cfg.price_usd,
+        pay_to = %payment_cfg.pay_to,
+        upstream = ?upstream_cfg,
+        facilitator = ?payment_cfg.facilitator,
+        rate_limit_rps = rate_limit_rps,
+        rate_limit_burst = rate_limit_burst,
+        upstream_timeout_ms = upstream_timeout_ms,
+        facilitator_timeout_ms = facilitator_timeout_ms,
+        max_concurrent_requests = max_concurrent,
+        cors_origin = %cors_origin,
+        cors_enabled = cors_cfg.is_enabled(),
+        auth_injected = !upstream_cfg.auth_value.is_empty(),
+        shutdown_timeout_secs,
+        "Configured kite-x402 wrapper"
+    );
 
     let advertised_networks = route_prices.advertised_networks();
 
@@ -479,7 +484,7 @@ async fn run_service() {
             axum::routing::get(well_known_x402).with_state(discovery),
         )
         .route(
-            "/.well-known/x402/quote",
+            QUOTE_ENDPOINT,
             axum::routing::get(route_prices::route_quote).with_state(route_prices),
         )
         .merge(metrics_router)
@@ -1098,15 +1103,15 @@ fn display_price(price_usd: &str) -> String {
     }
 }
 
+/// The route quote endpoint. Published in the discovery document and
+/// registered on the router from the same constant so an agent can never be
+/// told about an address the service does not serve.
+const QUOTE_ENDPOINT: &str = "/.well-known/x402/quote";
+
 /// What `/.well-known/x402` publishes: the payment surface an agent needs
 /// before it requests a paid route — the protocol, every network and asset
-/// the service accepts, the payee and the prices. It is built once from the
-/// configuration and holds nothing the service does not already put in its
-/// 402 challenges.
-///
-/// Two things are left out on purpose. Per-route prices (`ROUTE_PRICES_USD`)
-/// would list the metered routes at an unmetered URL, and the facilitator URL
-/// is server-side infrastructure that a buyer never contacts.
+/// the service accepts by default, the payee, the default price and any
+/// routes the operator has explicitly published.
 #[derive(Clone)]
 struct DiscoveryInfo {
     primary: KiteChain,
@@ -1114,6 +1119,7 @@ struct DiscoveryInfo {
     extra_payment_options: Vec<PaymentOption>,
     pay_to: String,
     description: String,
+    routes: Arc<[route_prices::QuoteTarget]>,
 }
 
 impl DiscoveryInfo {
@@ -1137,6 +1143,13 @@ impl DiscoveryInfo {
             "payTo": &self.pay_to,
             "price": display_price(&self.price_usd),
             "description": &self.description,
+            // `price` is the answer only for routes without an override, so the
+            // document names the endpoint that answers it per route instead of
+            // leaving the agent to provoke a 402 on a paid route to learn it.
+            "quote": {
+                "endpoint": QUOTE_ENDPOINT,
+                "parameters": ["method", "path"],
+            },
         });
         if !self.extra_payment_options.is_empty() {
             let extras: Vec<serde_json::Value> = self
@@ -1150,6 +1163,9 @@ impl DiscoveryInfo {
                 })
                 .collect();
             document["extraPaymentOptions"] = json!(extras);
+        }
+        if !self.routes.is_empty() {
+            document["routes"] = json!(self.routes.as_ref());
         }
         document
     }
@@ -1227,7 +1243,8 @@ impl PaymentSettings {
             "",
             FacilitatorClient::new(FACILITATOR_URL),
         );
-        load_route_prices(Arc::new(payment), self.extra_payment_options)?;
+        let route_prices = load_route_prices(Arc::new(payment), self.extra_payment_options)?;
+        load_discovery_routes(&route_prices)?;
         Ok(())
     }
 }
@@ -1261,6 +1278,19 @@ fn load_route_prices(
     };
     RoutePrices::parse(&rules, require_match, default, extras)
         .map_err(|error| format!("invalid ROUTE_PRICES_USD: {error}"))
+}
+
+fn load_discovery_routes(prices: &RoutePrices) -> Result<Vec<route_prices::QuoteTarget>, String> {
+    let value = match env::var("X402_DISCOVERY_ROUTES") {
+        Ok(value) => value,
+        Err(env::VarError::NotPresent) => return Ok(Vec::new()),
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("X402_DISCOVERY_ROUTES must be valid UTF-8".into())
+        }
+    };
+    prices
+        .discovery_routes(&value)
+        .map_err(|error| format!("invalid X402_DISCOVERY_ROUTES: {error}"))
 }
 
 /// `PAY_TO` must be present and be the 20-byte address the facilitator will
@@ -1375,6 +1405,27 @@ fn env_or(key: &str, fallback: &str) -> String {
         Ok(v) if !v.trim().is_empty() => v.trim().to_owned(),
         _ => fallback.to_owned(),
     }
+}
+
+fn upstream_auth_config() -> Result<(String, String), String> {
+    let read = |key: &str, fallback: &str| match env::var(key) {
+        Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_owned()),
+        Ok(_) | Err(env::VarError::NotPresent) => Ok(fallback.to_owned()),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{key} must be valid Unicode")),
+    };
+    let name = read("UPSTREAM_AUTH_HEADER", "Authorization")?;
+    let value = read("UPSTREAM_AUTH_VALUE", "")?;
+    if !value.is_empty() {
+        // 代理只会注入可编码的头；启动时拒绝错误配置，避免静默丢失运营方凭据。
+        // 使用代理同一套解析规则，错误只标识配置项，不能回显密钥内容。
+        reqwest::header::HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+            "UPSTREAM_AUTH_HEADER must be a valid HTTP header name when credentials are enabled"
+                .to_owned()
+        })?;
+        reqwest::header::HeaderValue::from_str(&value)
+            .map_err(|_| "UPSTREAM_AUTH_VALUE must be a valid HTTP header value".to_owned())?;
+    }
+    Ok((name, value))
 }
 
 /// Parses `PORT` — the gate's public listen port.
@@ -1648,6 +1699,7 @@ mod tests {
             extra_payment_options: extras,
             pay_to: "0xE2E0000000000000000000000000000000000E2E".into(),
             description: "Test wrapper".into(),
+            routes: Arc::from([]),
         }
     }
 
@@ -1673,8 +1725,26 @@ mod tests {
                 "payTo": "0xE2E0000000000000000000000000000000000E2E",
                 "price": "$0.01",
                 "description": "Test wrapper",
+                "quote": {
+                    "endpoint": QUOTE_ENDPOINT,
+                    "parameters": ["method", "path"],
+                },
             })
         );
+    }
+
+    #[test]
+    fn well_known_x402_names_the_quote_endpoint_the_router_serves() {
+        // The document is the only place an agent learns that per-route pricing
+        // is queryable at all; an endpoint it cannot resolve is worse than none.
+        let document = discovery_info(Vec::new()).document();
+        assert_eq!(document["quote"]["endpoint"], QUOTE_ENDPOINT);
+        assert_eq!(
+            document["quote"]["parameters"],
+            json!(["method", "path"]),
+            "the quote takes exactly the two query parameters it documents"
+        );
+        assert!(QUOTE_ENDPOINT.starts_with("/.well-known/x402"));
     }
 
     #[test]

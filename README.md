@@ -33,7 +33,32 @@ converts unfollowed upstream redirects into HTTP `502` before settlement. See
 this template's behavior is a deliberate choice rather than a direct port:
 what happens when the facilitator itself can't be reached.
 
+## Upstream base URL
+
+`UPSTREAM_URL` accepts an origin and optional path prefix, for example
+`https://api.example.com/public`. It must not contain a query (`?`, even
+empty) or fragment (`#`, even empty): appending a request path there would
+change query data or discard the requested path. The proxy returns `502`
+before contacting that upstream, so the payment gate does not settle the
+request. Configure upstream authentication with `UPSTREAM_AUTH_HEADER` and
+`UPSTREAM_AUTH_VALUE`.
+
+Query parameters on the incoming request are still forwarded unchanged.
+Percent-encoded `%3F` and `%23` in a configured path remain path data.
+This guard also applies to library callers that construct `UpstreamConfig`
+directly; it does not add startup validation or verify a real chain payment.
+
 ## Service manifests and quote checks
+
+### Optional verification cache
+
+The exported `VerificationCacheStore` is an opt-in in-memory helper; the default
+service does not use it to bypass facilitator verification. Each write reclaims
+expired records through an ordered index, rather than scanning all live records.
+Writes cost O(log n), plus O(k log n) for k expired records. Overwrite, zero TTL,
+snapshot ownership and clear semantics are unchanged. The index holds at most one
+deadline per live key; live records remain uncapped as before. This cache stores
+verification results, not proof of on-chain settlement or replay prevention.
 
 The [service catalog](services/README.md) documents published routes, sample
 requests, and USD prices. Its CI check starts the real Axum binary with each
@@ -106,6 +131,11 @@ it follows no redirects so each payment applies to the requested route. An
 unfollowed redirect returns HTTP `502` and skips settlement. Configure the final
 upstream URL to serve routes that would otherwise redirect. A `304 Not Modified`
 response can still complete a paid conditional request.
+
+The proxy buffers finite HTTP responses and does not tunnel upgraded connections.
+An upstream `101 Switching Protocols` returns HTTP `502` without settlement or a
+payment receipt; its upgrade headers are not passed to the buyer. This applies
+to flat and route-specific pricing and to the library proxy used on its own.
 
 ## Rate Limiting
 
@@ -193,6 +223,10 @@ duplicates still receive `402`. Unpaid challenges and free health/diagnostic rou
 remain available. The retry header is a hint, not a guarantee that a slot becomes
 available after one second. Expired retained entries are reclaimed on admissions,
 at most 64 per admission; both storage and the expiry index are capacity-bounded.
+The requested key is checked first so an expired retained authorization is not
+misreported as a replay merely because it is behind the cleanup batch. Reclaiming
+that key uses one of the same 64 slots. Pending reservations and unrepresentable
+retention deadlines remain protected.
 
 This protection is local to one process, resets on restart, and ends after the
 retention TTL. It does not replace on-chain authorization checks, provide a shared
@@ -218,7 +252,12 @@ reconciliation command before retrying.
 
 The [Python test client](service/scripts/kite_x402_client.py) exits with `0`
 only after receiving a payment challenge and a successful HTTP response with a
-settlement receipt for the requested network and a nonempty transaction ID.
+settlement receipt for the requested network and a 32-byte transaction hash.
+Non-null optional `payer` and `amount` fields must match the original signed
+authorization. Payer comparison is case-insensitive; amounts accept surrounding
+whitespace and leading zeros as the server does. Missing or null fields retain
+legacy compatibility and do not provide additional evidence. These checks reject
+conflicting service reports; they do not verify the transaction on-chain.
 When the client reports an unconfirmed settlement, reconcile the original
 payment before signing another authorization.
 
@@ -238,6 +277,11 @@ removes it. When the cap is enabled, the client checks the network and token
 contract before using the configured precision for USDC.e on Kite mainnet
 or pieUSD on Kite testnet. It refuses to sign for other assets or for prices
 above the cap. Use `--quote-only` to inspect the quoted asset and atomic amount.
+
+For JSON requests, pass `--method POST --body '<JSON>'`. An explicit
+`--body 'null'` sends the JSON literal `null` with `Content-Type: application/json`
+on the initial request and the signed retry; omitting `--body` sends no body.
+Quote-only mode preserves the same body without loading a payer key or signing.
 
 ### Reconcile an uncertain Kite payment
 
@@ -270,6 +314,12 @@ contracts configured for this service.
 
 Each RPC request uses a 10-second connect and read timeout by default.
 For slower providers, use `--rpc-timeout 30` (allowed range: 1–300 seconds).
+The Python RPC helper streams each response and accepts at most 1 MiB of decoded
+JSON, matching the service's RPC body limit. The actual decoded bytes are checked
+even when `Content-Length` is missing, inaccurate, or describes a gzip body.
+Oversized, incomplete, and invalid responses close the response and cannot
+confirm a payment. This limit also covers the testnet smoke script's RPC
+preflight and reconciliation; it does not bound paid HTTP endpoint responses.
 RPC errors exit with code 1 and print a diagnostic to stderr. Results depend
 on the RPC's chain view and can change after a reorganization. A missing match
 does not establish that it is safe to pay again. A confirmed transfer proves the
@@ -313,13 +363,14 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 | `PRICE_USD` | `0.001` | Default price per call in USD, e.g. `0.001` or `$0.001`. It may use at most the asset's decimals and must be an amount a uint256 can hold. |
 | `ROUTE_PRICES_USD` | Empty | Optional JSON array of [route price overrides](#pricing-by-route). |
 | `ROUTE_PRICES_REQUIRE_MATCH` | `false` | Accept only methods and paths in `ROUTE_PRICES_USD`; unmatched requests return `404` before payment processing. Requires at least one rule. Accepts `true` or `false`. |
+| `X402_DISCOVERY_ROUTES` | Empty | Optional JSON array of concrete method/path pairs to list publicly in `/.well-known/x402`. Each pair must match a pricing rule. |
 | `EXTRA_PAYMENT_OPTIONS` | *(unset)* | Comma-separated default alternatives, e.g. `testnet:0.002,mainnet:$0.05`. A route rule can replace or disable them. |
 | `PORT` | `8402` | Port for the reverse proxy service (1..=65535; `0` is rejected at startup). |
 | `FACILITATOR_URL` | `https://facilitator.pieverse.io/v2` | Kite facilitator URL (retaining `/v2`). |
 | `UPSTREAM_TIMEOUT_MS` | `10000` | Upstream request timeout in milliseconds (100..=300000). |
 | `FACILITATOR_TIMEOUT_MS` | `30000` | Facilitator verification/settlement timeout in milliseconds (100..=300000). |
-| `UPSTREAM_AUTH_HEADER` | `Authorization` | Credential header injected into upstream calls. |
-| `UPSTREAM_AUTH_VALUE` | Empty | Upstream secret credential (redacted from logs). |
+| `UPSTREAM_AUTH_HEADER` | `Authorization` | Credential header injected into upstream calls; must be a valid header name when a credential is enabled. |
+| `UPSTREAM_AUTH_VALUE` | Empty | Upstream secret credential (redacted from logs); invalid header values and non-Unicode credential settings fail startup. Blank disables injection. |
 | `SERVICE_DESCRIPTION` | `Paid API access via Kite x402` | Resource description shown in the 402 challenge. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `30` | Bounded graceful-shutdown window in seconds (1..=86400). |
 | `CORS_ORIGIN` | Empty (disabled) | `*` for any origin, or a comma-separated allowlist; see [Browser CORS support](#browser-cors-support). |
@@ -364,9 +415,10 @@ cargo run --locked -p kite-x402-service -- --check-config
 ```
 
 The command checks the receiving address, Kite network, default and alternate
-prices, and route pricing rules. It applies the same strict matching and option
-inheritance rules as the service. Global prices must be valid even if every
-route overrides them, because `/.well-known/x402` publishes the default pricing.
+prices, route pricing rules, and public discovery routes. It applies the same
+strict matching and option inheritance rules as the service. Global prices
+must be valid even if every route overrides them, because `/.well-known/x402`
+publishes the default pricing.
 
 Exit code `0` confirms valid payment settings. Exit code `1` reports an invalid
 setting or route rule on stderr. This check runs offline without binding a port
@@ -380,6 +432,8 @@ The service and library use [`tracing`](https://crates.io/crates/tracing) for st
 JSON decoder diagnostics log only the error category and line/column, because a JSON type-error message can include rejected header values. Both `PAYMENT-SIGNATURE` and legacy `X-PAYMENT` use this decoder and keep the same rejection behavior.
 
 Facilitator transport, non-success HTTP and malformed-response diagnostics omit URL credentials and remote body values. `FacilitatorClient` Debug and the example service's facilitator startup metadata use an endpoint copy without userinfo, query or fragment. Request errors retain their classification and source while omitting the request URL. `FacilitatorError` Display/Debug preserve the operation, HTTP status or transport category without including the remote body; the resulting unavailable-payment errors also avoid copying those values into buyer responses. Display retains the local readiness capability diagnostic when it contains only the fixed message and valid CAIP-2 network identifiers, so missing-network configuration remains actionable. Decoder logs retain category, line/column and byte count. The public `BadResponse.body` remains available for explicit inspection and may contain sensitive data: review it before logging or forwarding it. These changes preserve verification retries, single-attempt settlement and receipt checks. They do not sanitize valid protocol reason strings, path segments, arbitrary caller/source-chain logs or third-party logs.
+
+The service startup event uses `upstream` with the existing safe `UpstreamConfig` Debug representation instead of a raw `upstream_url` string. It omits URL userinfo, query and fragment and redacts the configured auth value while retaining endpoint/path and non-secret configuration metadata. The complete URL and credentials still reach the upstream client; path segments and third-party logs remain outside this protection.
 
 The log level is configured via the standard `RUST_LOG` environment variable (defaults to `info` if unset):
 
@@ -462,13 +516,34 @@ The service exposes lightweight Kubernetes-compatible health endpoints outside t
     "payTo": "0x…",
     "price": "$0.01",
     "description": "Paid API access via Kite x402",
+    "quote": {
+      "endpoint": "/.well-known/x402/quote",
+      "parameters": ["method", "path"]
+    },
     "extraPaymentOptions": [{ "network": "eip155:2366", "price": "$0.002" }]
   }
   ```
 
   - `networks` and `assets` list the primary `KITE_NETWORK` first and then every network named in `EXTRA_PAYMENT_OPTIONS`, each once. An `assets` entry carries the token contract, its symbol and decimals, and the EIP-712 domain name and version the facilitator checks.
   - `price` is `PRICE_USD` and `extraPaymentOptions` mirrors `EXTRA_PAYMENT_OPTIONS`; the latter is absent when none is configured. Where the document and the 402 challenge both have a field, the key is the same.
+  - `quote` names the endpoint described below and the two query parameters it takes, so an agent can resolve the price of a concrete operation without provoking a `402` on a paid route first. The endpoint is registered from the same constant the document publishes.
+  - `routes` lists the method and path pairs explicitly configured in `X402_DISCOVERY_ROUTES`. The field is omitted when the list is empty.
   - This document shows default prices. For a specific operation, query the route quote below.
+
+  To publish selected operations from the [pricing rules](#pricing-by-route),
+  set a list like this in the service environment:
+
+  ```dotenv
+  X402_DISCOVERY_ROUTES='[{"method":"GET","path":"/v1/forecast"},{"method":"GET","path":"/v1/reports/42"}]'
+  ```
+
+  Each pair must use an uppercase method and a concrete, URL-encoded path with
+  no query string. For a template such as `/v1/reports/{id}`, supply a public
+  example such as `/v1/reports/42`. Startup and `--check-config` reject invalid
+  pairs, duplicates, and pairs that do not match an explicit pricing rule.
+  Agents can pass either pair directly to the quote endpoint. This list
+  controls what discovery displays. Request admission still follows the
+  service's route and upstream authorization settings.
 
 - **`GET /.well-known/x402/quote`** returns the configured payment options for a supplied HTTP method and path. For example, request a quote for the `POST /v1/report` operation in [Pricing by route](#pricing-by-route):
 
@@ -535,10 +610,30 @@ receiver idempotent on `X-Kite-Delivery-Id`. Store and compare the full header
 as an opaque string. Before upgrading the sender, update receivers that parse
 it as an integer to accept both earlier numeric IDs and the new string IDs.
 
+The worker and SDK `deliver_next` start the retry delay after the HTTP attempt
+finishes, so a slow receiver does not consume its own backoff while the request
+is in flight. Delivery records' `last_attempt_ms` is the completion time; the
+request's signing timestamp is still captured before sending. The explicit-clock
+`deliver_next_at` API keeps the supplied time for scheduling, signing and result
+records to support deterministic tests.
+
 The queue lives in memory, and a full queue drops its oldest entries. During
 [graceful shutdown](#bounded-graceful-shutdown), the service finishes active and
 due webhook deliveries within the shutdown window. Pending deliveries are lost
 when the process exits.
+If an active worker is stopped, its shutdown sender is dropped, or its task is
+aborted, interrupted HTTP attempts release their target claims. Each interruption
+counts as a failed attempt under the configured retry budget; exhausted deliveries
+are recorded as abandoned. A replacement worker using the same dispatcher can retry
+queued work with its original delivery/event IDs. Cancellation cannot undo a request
+already received, so receivers must still deduplicate. This does not persist the queue
+across process exits or change the graceful worker's shutdown deadline.
+
+Run `cargo test -p kite-x402-axum --locked --test webhook_interruption` for the
+localhost HTTP regression scenarios, alongside the normal workspace checks. They
+exercise worker stop/abort, retry exhaustion, replacement-worker ID stability and
+successful/unclaimed controls without any wallet, public RPC or payment.
+
 Use a `https` URL: the payload contains the payer address and amount, and
 startup warns about plain `http` to non-loopback hosts. The library exposes the
 same pieces (`WebhookDispatcher`, `run_delivery_worker`, `sign_payload`,
@@ -640,6 +735,12 @@ The suite grows with every feature PR, so this README does not repeat test count
   `KITE_NETWORK`, unparseable or taken `PORT`) with their exit codes, and
   graceful shutdown on `SIGTERM` (an in-flight paid request is allowed to
   finish, and settle, before the process exits).
+
+The service process harness clears the inherited environment before applying
+each test's settings. On Windows it restores only `SystemRoot`, which the
+socket provider needs; host payment, database and credential settings remain
+excluded. A Windows subprocess regression supplies invalid host payment and
+database settings, then checks a real health request and mocked paid flow.
 
 For a faster inner loop, run just the library's unit + integration tests
 (skips compiling and spawning the service binary that `service/tests/e2e.rs`
@@ -782,6 +883,12 @@ endpoint with historical log access if the default endpoints do not cover
 an outage. Missing or inconsistent proof leaves the attempt pending. The
 worker never resubmits payment.
 
+Supplied receipt-log indices must be valid JSON-RPC quantities. When the
+matching transfer provides an index, it must immediately follow the
+authorization's block-global index; array adjacency alone cannot override a
+contradiction. Omitted optional indices retain compatibility with older RPC
+responses, without implying stronger evidence for the missing fields.
+
 The durable query adds an `id` and these statuses:
 
 | Status | Meaning |
@@ -842,8 +949,8 @@ promtool test rules monitoring/alerts.test.yml
 
 ### Paying the service end to end, no Passport agent needed
 
-TODO item 2 tracks a run against a live Kite Passport agent, which needs a
-funded wallet. For everything short of on-chain settlement you can pay the
+The [Passport release check](#passport-testnet-release-acceptance) uses an
+approved testnet spending session. For everything short of on-chain settlement you can pay the
 real service binary locally with any x402 client. The
 [kx402](https://github.com/wilsonqc223/kite-x402-client) toolkit ships a
 one-command harness that starts a mock facilitator and upstream, launches
@@ -868,12 +975,21 @@ challenge and connection timeouts are 30 seconds. If the signed request times
 out, use the printed reconciliation command to check the original authorization
 before attempting another payment.
 
+The client exits successfully only with an HTTP 2xx response and a matching
+successful settlement receipt. An informational response such as HTTP 103 does
+not confirm that the paid operation completed, even if it includes a settlement
+header. Reconcile the original authorization before retrying; the client does
+not send another payment automatically.
+
 ### Inspect a route's payment quote
 
-With `eth-account` and `requests` installed, run the Python client against a
-running wrapper to read the price advertised for the target method and URL:
+With `requests` installed, run the Python client against a running wrapper
+to read the price advertised for the target method and URL. Quote-only mode
+does not import `eth-account`; install that additional dependency for signed
+payments. A missing signing dependency stops paid mode before any HTTP request:
 
 ```bash
+python -m pip install requests
 python service/scripts/kite_x402_client.py --quote-only \
   --url 'http://localhost:8402/v1/forecast?latitude=52.52&longitude=13.41' \
   --network eip155:2368
@@ -888,7 +1004,41 @@ needs no payer key and skips the `--max-usd` payment cap. Redirects, missing
 challenges, and invalid quotes return a nonzero status. Use a target and method
 you are prepared to invoke, since the request still reaches the target.
 
-### Verify a payment on Kite testnet
+### Pay only if the quote matches
+
+Save the selected quote to a new file with `--quote-json`. Review its network,
+token contract (`asset`), atomic amount, and recipient (`payTo`) before using
+the file to approve payment. Run both commands with the same URL, method, body,
+and network selection.
+
+```bash
+TARGET='http://localhost:8402/v1/forecast?latitude=52.52&longitude=13.41'
+python service/scripts/kite_x402_client.py --quote-json \
+  --url "$TARGET" --network eip155:2368 > quote.json
+cat quote.json
+
+# After reviewing the quote, use your testnet payer via X402_PRIVATE_KEY.
+python service/scripts/kite_x402_client.py --expect-quote quote.json \
+  --url "$TARGET" --network eip155:2368 --max-usd 0.01
+```
+
+`--quote-json` writes one JSON object to stdout on success. With
+`--expect-quote`, the client requests a fresh quote and stops before signing
+if any of the four fields differ. The USD cap still applies. The file contains
+only the payment terms, so supply the intended request separately and use a
+quote file you have reviewed.
+
+### Passport testnet release acceptance
+
+The `Release` workflow checks a pushed version tag. To publish it, manually
+run that workflow on the same tag with Passport testnet payment evidence.
+The workflow checks the fixture body against the tag commit and verifies the
+`PAYMENT-RESPONSE` transaction against Kite testnet RPC. It attaches the
+verified `passport-testnet-acceptance.json` to the GitHub Release.
+See the [release runbook](service/PASSPORT_RELEASE.md) for the fixture and
+operator commands.
+
+### Verify a payment on Kite testnet with a local key
 
 The manual smoke test sends one paid GET through the live Kite facilitator.
 Use a dedicated testnet payer with at least `0.001` pieUSD and a different

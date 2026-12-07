@@ -90,7 +90,7 @@ pub struct WebhookDeliveryRecord {
     pub last_status_code: Option<u16>,
     /// Error message of the last attempt, if any.
     pub last_error: Option<String>,
-    /// Time of the last attempt in Unix milliseconds.
+    /// Completion time of the last attempt in Unix milliseconds; retry backoff starts here.
     pub last_attempt_ms: Option<u64>,
 }
 
@@ -225,6 +225,9 @@ impl WebhookConfig {
 /// `poll_interval`, or for shutdown. Run exactly one worker per dispatcher.
 /// Pending deliveries live in memory only: on shutdown anything still queued is
 /// not delivered and is lost when the process exits.
+/// Interrupted active attempts release their target claim and consume an attempt
+/// under the usual retry budget. A replacement worker can retry the same delivery
+/// ID; the receiver must deduplicate because cancellation cannot undo receipt.
 pub async fn run_delivery_worker(
     dispatcher: WebhookDispatcher,
     client: reqwest::Client,
@@ -246,6 +249,32 @@ pub async fn run_draining_delivery_worker(
     drain: tokio::sync::watch::Receiver<bool>,
 ) {
     delivery_loop(dispatcher, client, poll_interval, drain, true).await;
+}
+
+// guard在spawn之前创建；即使子任务从未被poll，也必须释放已占用的投递槽。
+struct DeliveryAttemptGuard {
+    dispatcher: WebhookDispatcher,
+    delivery_id: u64,
+    event_id: String,
+    attempts: u32,
+}
+
+impl DeliveryAttemptGuard {
+    fn new(dispatcher: &WebhookDispatcher, record: &WebhookDeliveryRecord) -> Self {
+        Self {
+            dispatcher: dispatcher.clone(),
+            delivery_id: record.delivery_id,
+            event_id: record.payload.event_id.clone(),
+            attempts: record.attempts,
+        }
+    }
+}
+
+impl Drop for DeliveryAttemptGuard {
+    fn drop(&mut self) {
+        self.dispatcher
+            .record_interrupted_attempt(self.delivery_id, &self.event_id, self.attempts);
+    }
 }
 
 async fn delivery_loop(
@@ -270,10 +299,15 @@ async fn delivery_loop(
             let Some(record) = dispatcher.claim_next_for_idle_target() else {
                 break;
             };
+            let attempt = DeliveryAttemptGuard::new(&dispatcher, &record);
             let dispatcher = dispatcher.clone();
             let client = client.clone();
             attempts.spawn(async move {
-                dispatcher.deliver_record(&client, record, now_ms()).await;
+                // 取消清理与完成时钟分别覆盖占用生命周期和重试期限，不能二选一。
+                let _attempt = attempt;
+                dispatcher
+                    .deliver_record(&client, record, now_ms(), now_ms)
+                    .await;
             });
         }
         let result = if stopping {
@@ -555,39 +589,72 @@ impl WebhookDispatcher {
         } else {
             state.in_flight.remove(&delivery_id)
         };
-        if let Some(mut record) = record {
-            state.attempts_total = state.attempts_total.saturating_add(1);
-            record.attempts += 1;
-            record.last_attempt_ms = Some(now);
-            record.last_status_code = status_code;
-            record.last_error = error_msg;
+        record.map(|record| {
+            self.finish_attempt(&mut state, record, success, status_code, error_msg, now)
+        })
+    }
 
-            if success {
-                state.delivered_total = state.delivered_total.saturating_add(1);
-                record.status = DeliveryStatus::Delivered;
-                if state.history.len() >= self.config.max_queue_size {
-                    state.history.pop_front();
-                }
-                state.history.push_back(record.clone());
-                Some(record)
-            } else if record.attempts > record.max_retries {
-                state.failed_attempts_total = state.failed_attempts_total.saturating_add(1);
-                state.abandoned_total = state.abandoned_total.saturating_add(1);
-                record.status = DeliveryStatus::Abandoned;
-                if state.history.len() >= self.config.max_queue_size {
-                    state.history.pop_front();
-                }
-                state.history.push_back(record.clone());
-                Some(record)
-            } else {
-                state.failed_attempts_total = state.failed_attempts_total.saturating_add(1);
-                record.status = DeliveryStatus::Failed;
-                state.queue.push_back(record.clone());
-                Some(record)
+    fn record_interrupted_attempt(&self, delivery_id: u64, event_id: &str, attempts: u32) {
+        // Drop可能在展开栈时执行；已中毒的锁不能再次触发panic。正常完成的记录已离开in_flight。
+        let Ok(mut state) = self.state.write() else {
+            return;
+        };
+        let current = state.in_flight.get(&delivery_id).is_some_and(|record| {
+            record.payload.event_id == event_id && record.attempts == attempts
+        });
+        if current {
+            if let Some(record) = state.in_flight.remove(&delivery_id) {
+                // 只结算本次占用；较早guard不能修改已经重新领取的后续尝试。
+                self.finish_attempt(
+                    &mut state,
+                    record,
+                    false,
+                    None,
+                    Some("delivery interrupted".to_owned()),
+                    now_ms(),
+                );
             }
-        } else {
-            None
         }
+    }
+
+    fn finish_attempt(
+        &self,
+        state: &mut WebhookState,
+        mut record: WebhookDeliveryRecord,
+        success: bool,
+        status_code: Option<u16>,
+        error_msg: Option<String>,
+        now: u64,
+    ) -> WebhookDeliveryRecord {
+        state.attempts_total = state.attempts_total.saturating_add(1);
+        // 清理也可能从Drop进入；计数到达表示上限时保守结束重试，不能溢出后再次panic。
+        let attempts_exhausted = record.attempts == u32::MAX;
+        record.attempts = record.attempts.saturating_add(1);
+        record.last_attempt_ms = Some(now);
+        record.last_status_code = status_code;
+        record.last_error = error_msg;
+
+        if success {
+            state.delivered_total = state.delivered_total.saturating_add(1);
+            record.status = DeliveryStatus::Delivered;
+            if state.history.len() >= self.config.max_queue_size {
+                state.history.pop_front();
+            }
+            state.history.push_back(record.clone());
+        } else if attempts_exhausted || record.attempts > record.max_retries {
+            state.failed_attempts_total = state.failed_attempts_total.saturating_add(1);
+            state.abandoned_total = state.abandoned_total.saturating_add(1);
+            record.status = DeliveryStatus::Abandoned;
+            if state.history.len() >= self.config.max_queue_size {
+                state.history.pop_front();
+            }
+            state.history.push_back(record.clone());
+        } else {
+            state.failed_attempts_total = state.failed_attempts_total.saturating_add(1);
+            record.status = DeliveryStatus::Failed;
+            state.queue.push_back(record.clone());
+        }
+        record
     }
 
     /// Returns a copy of the oldest queued delivery that is due at `now_ms`
@@ -625,18 +692,22 @@ impl WebhookDispatcher {
     /// time per dispatcher (a single background worker); concurrent
     /// callers could deliver the same record twice.
     pub async fn deliver_next(&self, client: &reqwest::Client) -> Option<WebhookDeliveryRecord> {
-        self.deliver_next_at(client, now_ms()).await
+        let started_at = now_ms();
+        let record = self.next_due(started_at)?;
+        self.deliver_record(client, record, started_at, now_ms)
+            .await
     }
 
-    /// Like [`Self::deliver_next`], with the current time supplied by the
-    /// caller so scheduling can be tested without sleeping.
+    /// Like [`Self::deliver_next`], using a fixed caller-supplied time for
+    /// scheduling, signing and result records so tests need not sleep.
+    /// Use `deliver_next` for runtime delivery with a live completion clock.
     pub async fn deliver_next_at(
         &self,
         client: &reqwest::Client,
         now_ms: u64,
     ) -> Option<WebhookDeliveryRecord> {
         let record = self.next_due(now_ms)?;
-        self.deliver_record(client, record, now_ms).await
+        self.deliver_record(client, record, now_ms, || now_ms).await
     }
 
     async fn deliver_record(
@@ -644,6 +715,7 @@ impl WebhookDispatcher {
         client: &reqwest::Client,
         record: WebhookDeliveryRecord,
         now_ms: u64,
+        completed_at: impl FnOnce() -> u64,
     ) -> Option<WebhookDeliveryRecord> {
         let timestamp_secs = now_ms / 1000;
 
@@ -681,16 +753,23 @@ impl WebhookDispatcher {
             }
         };
 
+        // 请求耗时不能抵扣失败后的退避期；签名仍使用请求发出前的时间。
+        // 显式时间接口注入固定时钟，保留原有可重复测试的调度与签名语义。
+        let finished_at = completed_at();
         match outcome {
-            Ok(status) => {
-                self.record_attempt_result_at(record.delivery_id, true, Some(status), None, now_ms)
-            }
+            Ok(status) => self.record_attempt_result_at(
+                record.delivery_id,
+                true,
+                Some(status),
+                None,
+                finished_at,
+            ),
             Err((status, message)) => self.record_attempt_result_at(
                 record.delivery_id,
                 false,
                 status,
                 Some(message),
-                now_ms,
+                finished_at,
             ),
         }
     }
@@ -762,6 +841,89 @@ fn retry_is_due(record: &WebhookDeliveryRecord, now_ms: u64, delay: Duration) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn interruption_dispatcher() -> WebhookDispatcher {
+        WebhookDispatcher::new(WebhookConfig {
+            target_urls: vec!["http://127.0.0.1:1/unused".into()],
+            initial_backoff: Duration::ZERO,
+            max_retries: 3,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn unpolled_delivery_claim_is_requeued_on_guard_drop() {
+        let dispatcher = interruption_dispatcher();
+        let _ids = dispatcher.enqueue_event(
+            WebhookEventType::PaymentSettled,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let record = dispatcher.claim_next_for_idle_target().unwrap();
+        let guard = DeliveryAttemptGuard::new(&dispatcher, &record);
+        // 不进入async任务，覆盖JoinSet取消一个尚未被poll的future。
+        drop(guard);
+        let metrics = dispatcher.metrics_snapshot();
+        assert_eq!(metrics.in_flight, 0);
+        assert_eq!(metrics.queued, 1);
+        assert_eq!(metrics.attempts_total, 1);
+        assert_eq!(metrics.failed_attempts_total, 1);
+    }
+
+    #[test]
+    fn old_interruption_guard_does_not_release_a_later_claim() {
+        let dispatcher = interruption_dispatcher();
+        let _ids = dispatcher.enqueue_event(
+            WebhookEventType::PaymentSettled,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let first = dispatcher.claim_next_for_idle_target().unwrap();
+        let old_guard = DeliveryAttemptGuard::new(&dispatcher, &first);
+        let _result = dispatcher.record_attempt_result(first.delivery_id, false, Some(503), None);
+        let next = dispatcher.claim_next_for_idle_target().unwrap();
+        let next_guard = DeliveryAttemptGuard::new(&dispatcher, &next);
+        drop(old_guard);
+        assert_eq!(dispatcher.metrics_snapshot().in_flight, 1);
+        assert_eq!(dispatcher.metrics_snapshot().attempts_total, 1);
+        drop(next_guard);
+        assert_eq!(dispatcher.metrics_snapshot().in_flight, 0);
+        assert_eq!(dispatcher.metrics_snapshot().attempts_total, 2);
+    }
+
+    #[test]
+    fn interruption_guard_does_not_overflow_the_attempt_counter() {
+        let dispatcher = interruption_dispatcher();
+        let _ids = dispatcher.enqueue_event(
+            WebhookEventType::PaymentSettled,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let mut record = dispatcher.claim_next_for_idle_target().unwrap();
+        record.attempts = u32::MAX;
+        record.max_retries = u32::MAX;
+        dispatcher
+            .state
+            .write()
+            .unwrap()
+            .in_flight
+            .insert(record.delivery_id, record.clone());
+        drop(DeliveryAttemptGuard::new(&dispatcher, &record));
+        let metrics = dispatcher.metrics_snapshot();
+        assert_eq!(metrics.in_flight, 0);
+        assert_eq!(metrics.queued, 0);
+        assert_eq!(metrics.abandoned_total, 1);
+        assert_eq!(dispatcher.history()[0].attempts, u32::MAX);
+    }
 
     #[test]
     fn webhook_debug_redacts_config_signing_secret() {

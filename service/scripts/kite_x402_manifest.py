@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Validate the service catalog and compare it with the Axum binary's unpaid quotes."""
+"""Compare catalog prices with a local Axum binary or a deployed Axum service."""
 
 import argparse
 import base64
 from contextlib import contextmanager
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
 from pathlib import Path
 import re
@@ -13,9 +13,9 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
-from dotenv import dotenv_values
+from dotenv.parser import parse_stream
 from jsonschema import Draft202012Validator
 import yaml
 
@@ -31,6 +31,8 @@ PRICING_ENV = {
     "ROUTE_PRICES_USD", "ROUTE_PRICES_REQUIRE_MATCH",
 }
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+QUOTE_PATH = "/.well-known/x402/quote"
+MAX_QUOTE_BYTES = 256 * 1024
 
 
 class ManifestError(ValueError):
@@ -119,14 +121,25 @@ def load_manifest(path, validator):
         except ManifestError as error:
             raise ManifestError(f"{method} {path}: {error}") from error
         probes.append((method, target, options))
-    return keys, probes
+    return manifest, keys, probes
 
 
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
-    values = dotenv_values(path, interpolate=False, encoding="utf-8")
-    env = {key: value for key, value in values.items() if key in PRICING_ENV and value is not None}
+    env = {}
+    # Reject duplicate assignments before the parser can collapse them. The
+    # validator must not use a different value than the service's dotenv loader.
+    with path.open(encoding="utf-8") as stream:
+        for binding in parse_stream(stream):
+            if binding.key not in PRICING_ENV or binding.value is None:
+                continue
+            if binding.key in env:
+                original = binding.original
+                leading = len(original.string) - len(original.string.lstrip())
+                line = original.line + original.string.count("\n", 0, leading)
+                raise ManifestError(f"duplicate {binding.key} assignment at line {line} in {path.name}")
+            env[binding.key] = binding.value
     if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
         raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
     rules = json.loads(env.get("ROUTE_PRICES_USD", "[]"))
@@ -164,9 +177,13 @@ def check_quote(status, header, expected):
         challenge = json.loads(base64.b64decode(header or "", validate=True))
     except ValueError:
         raise ManifestError("missing or malformed PAYMENT-REQUIRED header") from None
+    check_quote_payload(challenge, expected)
+
+
+def check_quote_payload(challenge, expected):
     version = challenge.get("x402Version") if isinstance(challenge, dict) else None
     if type(version) is not int or version != 2:
-        raise ManifestError("expected x402Version 2 in PAYMENT-REQUIRED")
+        raise ManifestError("expected x402Version 2 in quote")
     accepts = challenge.get("accepts")
     if not isinstance(accepts, list) or len(accepts) != len(expected):
         raise ManifestError(f"expected {len(expected)} payment options, got {accepts!r}")
@@ -222,7 +239,7 @@ def running_service(binary, pricing_env):
 
 
 def validate_service(path, validator, binary):
-    routes, probes = load_manifest(path, validator)
+    _, routes, probes = load_manifest(path, validator)
     pricing = load_pricing(path.with_name(".env.example"), routes)
     with running_service(binary, pricing) as port:
         for method, target, expected in probes:
@@ -235,14 +252,72 @@ def validate_service(path, validator, binary):
         if status != 404:
             raise ManifestError(f"undeclared method OPTIONS must return HTTP 404, got {status}")
 
+        # A template can match any single segment, but never a different depth.
+        depth = max(path.count("/") for _, path in routes)
+        unlisted = "/v1" + "/x" * depth
+        method = probes[0][0]
+        status, _ = request(port, method, unlisted)
+        if status != 404:
+            raise ManifestError(f"undeclared path {method} {unlisted} must return HTTP 404, got {status}")
+
+
+def deployed_quote(origin, method, path):
+    query = urlencode({"method": method, "path": path})
+    connection = HTTPSConnection(origin.hostname, origin.port, timeout=5)
+    try:
+        connection.request("GET", f"{QUOTE_PATH}?{query}")
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ManifestError(f"quote endpoint returned HTTP {response.status}")
+        body = response.read(MAX_QUOTE_BYTES + 1)
+    finally:
+        connection.close()
+    if len(body) > MAX_QUOTE_BYTES:
+        raise ManifestError("quote response exceeds 256 KiB")
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        raise ManifestError("quote endpoint returned invalid JSON") from None
+    if not isinstance(payload, dict) or payload.get("method") != method or payload.get("path") != path:
+        raise ManifestError("quote response does not identify the requested method and path")
+    return payload
+
+
+def validate_deployed_service(path, validator):
+    manifest, _, probes = load_manifest(path, validator)
+    if manifest["status"] == "draft":
+        raise ManifestError("deployed quote checks require a testnet or live manifest")
+    origin = urlsplit(manifest["base_url"])
+    if not origin.hostname or origin.port == 0:
+        raise ManifestError("base_url must identify an HTTPS host with a valid port")
+    for method, target, expected in probes:
+        route_path = target.partition("?")[0]
+        try:
+            check_quote_payload(deployed_quote(origin, method, route_path), expected)
+        except (ValueError, OSError, HTTPException) as error:
+            raise ManifestError(f"{method} {route_path}: {error}") from error
+        print(f"{path.parent.name}: {method} {route_path} — deployed quote matches ({len(expected)} option(s))")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--service-bin", required=True, type=Path, help="path to the built kite-x402-service binary")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--service-bin", type=Path, help="path to the built kite-x402-service binary")
+    mode.add_argument("--deployed", metavar="SERVICE", help="check the named catalog service at its HTTPS base_url")
     args = parser.parse_args()
     schema = json.loads((ROOT / "schema/service.schema.json").read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
+    if args.deployed is not None:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,63}", args.deployed):
+            parser.error("--deployed requires a catalog service name")
+        path = ROOT / "services" / args.deployed / "service.yaml"
+        try:
+            validate_deployed_service(path, validator)
+        except (OSError, ValueError, yaml.YAMLError) as error:
+            print(f"{path.relative_to(ROOT)}: {error}", file=sys.stderr)
+            return 1
+        return 0
     directories = sorted(
         path for path in (ROOT / "services").iterdir()
         if path.is_dir() and not path.name.startswith(".")

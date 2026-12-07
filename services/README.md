@@ -16,7 +16,8 @@ credentials and deployment secrets out of the example configuration.
 route, the checker sends an unpaid request using its method, path and example
 query. It compares the `402` challenge's payment options in order, including
 scheme, network, asset address, atomic amount and recipient. Example headers
-and body are documentation. The check uses loopback and makes no payment.
+and body are documentation. The checker also expects HTTP 404 for an
+undeclared method and an undeclared path. It uses loopback and makes no payment.
 
 Quote addresses and USD prices in YAML. For Axum routes with additional payment
 choices, list their effective alternatives in `extra_payment_options`, in quote
@@ -34,3 +35,16 @@ python -m pip install -r service/scripts/manifest-requirements.txt
 cargo build -p kite-x402-service --locked
 python service/scripts/kite_x402_manifest.py --service-bin target/debug/kite-x402-service
 ```
+
+After deploying a `testnet` or `live` service, compare the manifest with the
+quotes returned by its HTTPS `base_url`.
+
+```sh
+python service/scripts/kite_x402_manifest.py --deployed YOUR_SERVICE_NAME
+```
+
+Use the service directory name. The command sends a free `GET` to
+`/.well-known/x402/quote` for each documented method and example path. It
+exits with code `1` and identifies the route if the deployed quote differs in
+option order, scheme, network, asset, amount or recipient, or if the quote
+endpoint fails. No wallet or local Axum binary is required.

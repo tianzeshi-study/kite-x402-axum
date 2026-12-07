@@ -91,7 +91,7 @@ class ClientSettlementTests(unittest.TestCase):
                 argv = ["kite_x402_client.py", "--url", URL, "--payment-timeout", timeout]
                 with (
                     patch.object(sys, "argv", argv),
-                    patch.object(client.Account, "from_key") as load_key,
+                    patch.object(Account, "from_key") as load_key,
                     patch.object(requests, "request") as send,
                     redirect_stderr(io.StringIO()) as errors,
                     self.assertRaises(SystemExit) as exit_code,
@@ -147,7 +147,7 @@ class ClientSettlementTests(unittest.TestCase):
     def test_invalid_json_body_stops_before_any_request(self):
         for body in ('{"message":}', ""):
             with self.subTest(body=body):
-                with patch.object(client.Account, "from_key") as load_key:
+                with patch.object(Account, "from_key") as load_key:
                     status, errors, send = self.run_client(argv=["--method", "POST", "--body", body])
                 self.assertEqual(status, 2)
                 self.assertIn("--body must be valid JSON", errors)
@@ -158,7 +158,7 @@ class ClientSettlementTests(unittest.TestCase):
         for number in ("NaN", "Infinity", "-Infinity", "1e400"):
             with self.subTest(number=number):
                 body = '{"values": [' + number + ']}'
-                with patch.object(client.Account, "from_key") as load_key:
+                with patch.object(Account, "from_key") as load_key:
                     status, errors, send = self.run_client(argv=["--method", "POST", "--body", body])
                 self.assertEqual(status, 2)
                 self.assertIn("--body must be valid JSON", errors)
@@ -436,7 +436,7 @@ class ClientOptionAndCapTests(unittest.TestCase):
             patch.object(sys, "argv", ["kite_x402_client.py", "--url", URL, "--quote-only", *argv]),
             patch.dict(os.environ, env or {}, clear=True),
             patch.object(requests, "request", return_value=challenge) as send,
-            patch.object(client.Account, "from_key") as load_key,
+            patch.object(Account, "from_key") as load_key,
             patch.object(client, "build_payment_header") as sign,
             redirect_stdout(output),
             redirect_stderr(errors),

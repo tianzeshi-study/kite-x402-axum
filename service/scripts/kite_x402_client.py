@@ -22,7 +22,8 @@ What it does, step by step:
      succeeds and `PAYMENT-RESPONSE` confirms settlement on the requested network.
 
 Install:
-    pip install eth-account requests
+    pip install requests              # quote-only mode
+    pip install eth-account requests  # signed payments
 
 Usage:
     python kite_x402_client.py \\
@@ -70,7 +71,6 @@ from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
 import requests
-from eth_account import Account
 
 from kite_x402_reconcile import NETWORKS, hex_field
 
@@ -103,6 +103,8 @@ ASSET_DECIMALS = {
 DEFAULT_MAX_USD = "1"
 
 DEFAULT_PAYMENT_READ_TIMEOUT = 75
+QUOTE_FIELDS = ("network", "asset", "amount", "payTo")
+MAX_QUOTE_FILE_BYTES = 4096
 
 # USD amounts are compared as integer micro-dollars, so the price check is
 # exact: no float ever touches a price.
@@ -118,6 +120,26 @@ def b64_decode_json(value: str) -> dict:
     if not isinstance(decoded, dict):
         raise ValueError("payment header must contain a JSON object")
     return decoded
+
+
+def _settlement_details_match(settlement: dict, authorization: dict) -> bool:
+    """可选回报字段不补造证据；非空时必须匹配本次原授权。"""
+    payer = settlement.get("payer")
+    if payer is not None and (
+        not isinstance(payer, str) or payer.lower() != authorization["from"].lower()
+    ):
+        return False
+    amount = settlement.get("amount")
+    if amount is None:
+        return True
+    if not isinstance(amount, str):
+        return False
+    # 与服务端一致，金额允许空白/前导零，但必须是可编码的正uint256，不能隐式接受JSON数值或布尔值。
+    digits = amount.strip().lstrip("0")
+    if re.fullmatch(r"[0-9]{1,78}", digits) is None:
+        return False
+    value = int(digits)
+    return value < (1 << 256) and value == int(authorization["value"])
 
 
 def evm_chain_id(network: str) -> int:
@@ -157,6 +179,9 @@ def sign_authorization(private_key: str, requirements: dict, authorization: dict
         "validBefore": int(authorization["validBefore"]),
         "nonce": authorization["nonce"],
     }
+
+    # 签名库仅在实际签名时加载；读取报价不需要付款依赖或付款密钥。
+    from eth_account import Account
 
     signed = Account.sign_typed_data(
         private_key,
@@ -292,15 +317,16 @@ def _validate_payment_option(version, requirements: dict, *, allow_integer_amoun
             raise ValueError(f"quoted `{field}` must be an EVM address")
 
 
-def print_quote(version, requirements: dict) -> int:
+def print_quote(version, requirements: dict, *, json_only=False) -> int:
     try:
         _validate_payment_option(version, requirements)
     except ValueError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
 
-    print("\npayment quote (amount in atomic units):")
-    print(pretty({field: requirements[field] for field in ("network", "asset", "amount", "payTo")}))
+    if not json_only:
+        print("\npayment quote (amount in atomic units):")
+    print(pretty({field: requirements[field] for field in QUOTE_FIELDS}))
     return 0
 
 
@@ -317,15 +343,58 @@ def _url_for_log(value: str) -> str:
         return "[invalid URL]"
 
 
+def load_expected_quote(path: Path) -> dict:
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate keys")
+        return fields
+
+    with path.open("rb") as file:
+        data = file.read(MAX_QUOTE_FILE_BYTES + 1)
+    if len(data) > MAX_QUOTE_FILE_BYTES:
+        raise ValueError(f"file exceeds {MAX_QUOTE_FILE_BYTES} bytes")
+    try:
+        quote = json.loads(data, object_pairs_hook=unique_fields)
+    except (ValueError, RecursionError):
+        raise ValueError("expected a valid JSON object with unique keys") from None
+    if not isinstance(quote, dict) or quote.keys() != set(QUOTE_FIELDS):
+        raise ValueError("expected exactly network, asset, amount and payTo")
+    _validate_payment_option(2, {**quote, "scheme": "exact"})
+    return quote
+
+
+def quote_differences(expected: dict, actual: dict) -> list[str]:
+    comparisons = (
+        ("network", expected["network"], actual["network"]),
+        ("asset", expected["asset"].lower(), actual["asset"].lower()),
+        ("amount", int(expected["amount"]), int(actual["amount"])),
+        ("payTo", expected["payTo"].lower(), actual["payTo"].lower()),
+    )
+    return [field for field, agreed, offered in comparisons if agreed != offered]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", required=True, help="Final URL of the paid endpoint, e.g. http://localhost:8402/v1/forecast?...")
     parser.add_argument("--method", default="GET", help="HTTP method (default: GET)")
     parser.add_argument("--body", default=None, help="JSON string request body, for POST/PUT")
-    parser.add_argument(
+    quote_mode = parser.add_mutually_exclusive_group()
+    quote_mode.add_argument(
         "--quote-only",
         action="store_true",
         help="show the target's 402 quote without loading a payer key or signing a payment",
+    )
+    quote_mode.add_argument(
+        "--quote-json",
+        action="store_true",
+        help="write only the unsigned quote JSON to stdout",
+    )
+    quote_mode.add_argument(
+        "--expect-quote",
+        type=Path,
+        metavar="FILE",
+        help="sign only if the selected quote matches this JSON file",
     )
     parser.add_argument(
         "--private-key",
@@ -359,6 +428,19 @@ def main() -> int:
     if not 1 <= args.payment_timeout <= 3600:
         parser.error("--payment-timeout must be between 1 and 3600 seconds")
 
+    if args.quote_json:
+        args.quote_only = True
+    expected_quote = None
+    if args.expect_quote is not None:
+        try:
+            expected_quote = load_expected_quote(args.expect_quote)
+        except OSError:
+            print("error: could not read --expect-quote file", file=sys.stderr)
+            return 2
+        except ValueError as error:
+            print(f"error: invalid --expect-quote file ({error})", file=sys.stderr)
+            return 2
+
     if not args.quote_only and not args.private_key:
         print("error: missing --private-key (or set X402_PRIVATE_KEY)", file=sys.stderr)
         return 2
@@ -383,6 +465,13 @@ def main() -> int:
             )
             return 2
 
+        # 付款模式在第一次 HTTP 调用前确认签名依赖，缺库时不发出请求。
+        try:
+            from eth_account import Account
+        except ImportError:
+            print("error: payments require eth-account; install with: python -m pip install eth-account", file=sys.stderr)
+            return 2
+
         try:
             account = Account.from_key(args.private_key)
         except ValueError:
@@ -391,11 +480,18 @@ def main() -> int:
         print(f"payer address: {account.address}")
 
     headers = {}
+    request_body = {"json": body}
+    if args.body is not None and body is None:
+        # Requests 将 json=None 当作无请求体；显式 JSON null 在两次请求中都必须保留。
+        request_body = {"data": b"null"}
+        headers["Content-Type"] = "application/json"
 
-    print(f"\n--- 1) unauthenticated {args.method} {_url_for_log(args.url)}")
+    # 纯 JSON 报价不输出进度；其余模式只展示脱敏副本，HTTP 目标仍使用原 URL。
+    if not args.quote_json:
+        print(f"\n--- 1) unauthenticated {args.method} {_url_for_log(args.url)}")
     try:
         first = requests.request(
-            args.method, args.url, json=body, headers=headers, timeout=30, allow_redirects=False,
+            args.method, args.url, **request_body, headers=headers, timeout=30, allow_redirects=False,
         )
     except requests.RequestException as error:
         print(
@@ -403,7 +499,8 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"HTTP {first.status_code}")
+    if not args.quote_json:
+        print(f"HTTP {first.status_code}")
 
     if 300 <= first.status_code < 400:
         print(
@@ -414,8 +511,11 @@ def main() -> int:
         return 1
 
     if first.status_code != 402:
-        print("Expected 402 Payment Required. Response body:")
-        print(first.text)
+        if args.quote_json:
+            print(f"error: expected HTTP 402, received {first.status_code}", file=sys.stderr)
+        else:
+            print("Expected 402 Payment Required. Response body:")
+            print(first.text)
         return 1
 
     challenge_header = first.headers.get("PAYMENT-REQUIRED")
@@ -450,17 +550,23 @@ def main() -> int:
         return 1
 
     if args.quote_only:
-        return print_quote(challenge.get("x402Version"), requirements)
+        return print_quote(challenge.get("x402Version"), requirements, json_only=args.quote_json)
 
     try:
+        if expected_quote is not None:
+            _validate_payment_option(challenge.get("x402Version"), requirements, allow_integer_amount=True)
+            differences = quote_differences(expected_quote, requirements)
+            if differences:
+                raise ValueError(f"quote differs from --expect-quote in {', '.join(differences)}")
         over_cap = price_exceeds_cap(
             requirements.get("amount"),
             requirements.get("network"),
             requirements.get("asset"),
             cap_micro_usd,
         )
-        # 关闭价格上限只停止额度比较，不能跳过签名前的协议、金额与地址校验。
-        _validate_payment_option(challenge.get("x402Version"), requirements, allow_integer_amount=True)
+        if expected_quote is None:
+            # 关闭价格上限只停止额度比较，不能跳过签名前的协议、金额与地址校验。
+            _validate_payment_option(challenge.get("x402Version"), requirements, allow_integer_amount=True)
     except ValueError as error:
         print(f"error: {error}; no payment was signed", file=sys.stderr)
         return 1
@@ -511,7 +617,7 @@ def main() -> int:
         second = requests.request(
             args.method,
             args.url,
-            json=body,
+            **request_body,
             headers={**headers, "PAYMENT-SIGNATURE": payment_header},
             timeout=(30, args.payment_timeout),
             allow_redirects=False,
@@ -562,7 +668,13 @@ def main() -> int:
     except (ValueError, RecursionError):
         print(second.text)
 
-    if second.status_code >= 400:
+    # 结算回报不能证明 HTTP 操作成功；Requests 也可能直接返回 103 等信息响应。
+    if not 200 <= second.status_code < 300:
+        print(
+            "error: signed request did not return HTTP success. "
+            "Reconcile the original payment before retrying",
+            file=sys.stderr,
+        )
         return 1
 
     transaction = settlement.get("transaction") if settlement is not None else None
@@ -570,6 +682,7 @@ def main() -> int:
         settlement is None
         or settlement.get("success") is not True
         or settlement.get("network") != requirements["network"]
+        or not _settlement_details_match(settlement, authorization)
         or not isinstance(transaction, str)
         # 标识形状只用于拒绝畸形服务回报，不能替代链上交易核验。
         or re.fullmatch(r"0x[0-9a-fA-F]{64}", transaction) is None

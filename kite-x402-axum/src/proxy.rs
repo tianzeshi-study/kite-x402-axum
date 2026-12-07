@@ -67,7 +67,8 @@ pub struct UpstreamConfig {
     /// credential header (`UPSTREAM_AUTH_HEADER=X-Api-Key`) would be sent to
     /// whatever host the upstream redirects to.
     pub http: reqwest::Client,
-    /// Upstream origin with no trailing slash, e.g. `https://api.example.com`.
+    /// Upstream origin with an optional base path and no trailing slash,
+    /// query or fragment, e.g. `https://api.example.com/public`.
     pub base_url: String,
     /// Header to inject with `auth_value`, e.g. `Authorization`.
     pub auth_header: String,
@@ -206,6 +207,18 @@ pub async fn proxy(State(cfg): State<Arc<UpstreamConfig>>, req: Request) -> Resp
         format!("/{forwarded}")
     };
 
+    // 基础 URL 后直接追加请求路径；查询或片段会吞掉该路径，导致错路由仍可能返回 200 并结算。
+    // 只拒绝字面的 URL 分隔符，路径中的 %3F/%23 和买方请求的查询参数保持原有语义。
+    if cfg.base_url.contains(['?', '#']) {
+        return (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(
+                json!({ "error": "upstream base URL must not contain a query or fragment" }),
+            ),
+        )
+            .into_response();
+    }
+
     let url = format!("{}{}", cfg.base_url, forwarded);
     let log_url = crate::diagnostics::url_for_log(&url);
 
@@ -308,6 +321,15 @@ pub async fn proxy(State(cfg): State<Arc<UpstreamConfig>>, req: Request) -> Resp
 
     let status = StatusCode::from_u16(upstream_response.status().as_u16())
         .unwrap_or(StatusCode::BAD_GATEWAY);
+
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        // 此代理只交付有限HTTP响应，不转交升级连接；101不能作为可结算的业务结果。
+        return (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(json!({ "error": "upstream protocol switching is not supported" })),
+        )
+            .into_response();
+    }
 
     tracing::debug!(
         url = %log_url,
