@@ -5282,9 +5282,108 @@ fn refuses_invalid_webhook_configuration() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn prometheus_groups_payment_outcomes_by_configured_route() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        ("X402_ROUTE_METRICS".into(), "true".into()),
+        (
+            "ROUTE_PRICES_USD".into(),
+            json!([
+                {"method": "GET", "path": "/v1/reports/{id}", "price": "0.05",
+                 "extra_payment_options": [{"network": "mainnet", "price": "0.06"}]},
+                {"method": "GET", "path": "/v1/reports/sample", "price": "0.02"},
+                {"method": "POST", "path": "/v1/reports/{id}", "price": "0.03"}
+            ])
+            .to_string(),
+        ),
+    ]);
+    let svc = Service::start(env).await;
+
+    assert_eq!(svc.get("/.well-known/x402").await.status(), 200);
+    let quote = svc
+        .http
+        .get(svc.url("/.well-known/x402/quote"))
+        .query(&[("method", "GET"), ("path", "/v1/reports/quote-only")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(quote.status(), 200);
+
+    assert_eq!(
+        svc.pay_get("/v1/reports/first?format=json").await.status(),
+        200
+    );
+    mocks.facilitator.set_settle(settle_failed(
+        "settlement declined",
+        kite_x402_axum::KITE_TESTNET.network,
+    ));
+    assert_eq!(svc.pay_get("/v1/reports/second").await.status(), 402);
+    assert_eq!(svc.get("/v1/reports/sample").await.status(), 402);
+    assert_eq!(
+        svc.http
+            .post(svc.url("/v1/reports/third"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        402
+    );
+    assert_eq!(svc.get("/v1/unconfigured").await.status(), 402);
+
+    let text = svc.get("/metrics/prometheus").await.text().await.unwrap();
+    for (method, route, challenges, settled, failed) in [
+        ("GET", "/v1/reports/{id}", 2, 1, 1),
+        ("GET", "/v1/reports/sample", 1, 0, 0),
+        ("POST", "/v1/reports/{id}", 1, 0, 0),
+    ] {
+        let labels = format!(r#"method="{method}",route="{route}""#);
+        assert_eq!(
+            prometheus_sample(
+                &text,
+                &format!("kite_x402_route_challenges_total{{{labels}}}")
+            ),
+            Some(challenges),
+        );
+        for (result, count) in [("success", settled), ("failed", failed)] {
+            let sample =
+                format!(r#"kite_x402_route_settlements_total{{{labels},result="{result}"}}"#);
+            assert_eq!(prometheus_sample(&text, &sample), Some(count));
+        }
+    }
+    assert_eq!(
+        prometheus_sample(&text, "kite_x402_challenges_total"),
+        Some(5)
+    );
+    assert_eq!(
+        prometheus_sample(&text, r#"kite_x402_settlements_total{result="success"}"#),
+        Some(1)
+    );
+    assert_eq!(
+        prometheus_sample(&text, r#"kite_x402_settlements_total{result="failed"}"#),
+        Some(1)
+    );
+    for path in [
+        "/first",
+        "/second",
+        "/third",
+        "/unconfigured",
+        "/quote-only",
+    ] {
+        assert!(!text.contains(path), "unexpected path {path} in metrics");
+    }
+    assert!(!text.contains("format=json"));
+}
+
+#[tokio::test]
 async fn prometheus_endpoint_is_free_typed_and_reflects_traffic() {
     let mocks = Mocks::start().await;
-    let svc = Service::start(Service::base_env(&mocks, free_port())).await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.push((
+        "ROUTE_PRICES_USD".into(),
+        r#"[{"method":"GET","path":"/v1/forecast","price":"0.02"}]"#.into(),
+    ));
+    let svc = Service::start(env).await;
 
     assert_eq!(svc.get("/v1/forecast").await.status(), 402);
     assert_eq!(svc.pay_get("/v1/forecast").await.status(), 200);
@@ -5310,6 +5409,7 @@ async fn prometheus_endpoint_is_free_typed_and_reflects_traffic() {
     assert_eq!(resp.headers()["cache-control"], "no-store");
     let text = resp.text().await.unwrap();
 
+    assert!(!text.contains("kite_x402_route_"));
     assert!(!text.contains("kite_x402_reconciliation_"));
     assert!(
         !text.contains("kite_x402_webhook_"),

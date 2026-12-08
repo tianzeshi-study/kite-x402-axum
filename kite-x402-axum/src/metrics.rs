@@ -5,7 +5,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -19,6 +22,7 @@ pub struct PaymentMetrics {
     settlements_success: AtomicU64,
     settlements_failed: AtomicU64,
     total_settlement_latency_ms: AtomicU64,
+    aggregate: Option<Arc<Self>>,
 }
 
 /// Point-in-time snapshot of x402 payment statistics, serializable to JSON.
@@ -127,14 +131,30 @@ impl PaymentMetrics {
         Self::default()
     }
 
+    /// Creates an independent collector that also forwards payment events to an aggregate.
+    /// Reading or resetting this collector only affects its local counters.
+    #[must_use]
+    pub fn with_aggregate(aggregate: Arc<Self>) -> Self {
+        Self {
+            aggregate: Some(aggregate),
+            ..Self::default()
+        }
+    }
+
     /// Records an incoming request to an x402-protected route.
     pub fn record_request(&self) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
+        if let Some(aggregate) = &self.aggregate {
+            aggregate.record_request();
+        }
     }
 
     /// Records a 402 challenge response sent to a client.
     pub fn record_challenge(&self) {
         self.challenges_total.fetch_add(1, Ordering::Relaxed);
+        if let Some(aggregate) = &self.aggregate {
+            aggregate.record_challenge();
+        }
     }
 
     /// Records facilitator signature verification outcome.
@@ -143,6 +163,9 @@ impl PaymentMetrics {
             self.verifications_success.fetch_add(1, Ordering::Relaxed);
         } else {
             self.verifications_failed.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(aggregate) = &self.aggregate {
+            aggregate.record_verification(success);
         }
     }
 
@@ -155,6 +178,9 @@ impl PaymentMetrics {
         }
         self.total_settlement_latency_ms
             .fetch_add(latency.as_millis() as u64, Ordering::Relaxed);
+        if let Some(aggregate) = &self.aggregate {
+            aggregate.record_settlement(success, latency);
+        }
     }
 
     /// Captures a point-in-time snapshot with calculated rates.
