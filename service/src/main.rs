@@ -42,6 +42,8 @@ mod health;
 mod rate_limit;
 mod route_prices;
 mod settlement_query;
+#[cfg(test)]
+mod test_util;
 mod webhooks;
 use cors::{cors_middleware, CorsConfig};
 use health::ReadinessState;
