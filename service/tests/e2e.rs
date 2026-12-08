@@ -5884,3 +5884,352 @@ async fn upstream_startup_privacy_preserves_plain_targets_and_safe_metadata() {
             && logs.contains("network=testnet")
     );
 }
+// ---------------------------------------------------------------------------
+// HTTP-level fuzzing of the running service (deterministic, seeded)
+// ---------------------------------------------------------------------------
+
+/// Same xorshift64* generator as the library's unit tests; seeds are constants,
+/// so any failure reproduces exactly.
+struct FuzzRng(u64);
+
+impl FuzzRng {
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next_u64() % bound
+    }
+    fn index(&mut self, len: usize) -> usize {
+        self.below(len as u64) as usize
+    }
+    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+        &items[self.index(items.len())]
+    }
+    fn chance(&mut self, one_in: u64) -> bool {
+        self.below(one_in) == 0
+    }
+    /// Between 0 and `max - 1` random bytes.
+    fn bytes_up_to(&mut self, max: usize) -> Vec<u8> {
+        let len = self.index(max);
+        (0..len).map(|_| (self.next_u64() >> 24) as u8).collect()
+    }
+    fn text(&mut self, pool: &[&str], pieces: usize) -> String {
+        (0..pieces).map(|_| *self.pick(pool)).collect()
+    }
+}
+
+const PATH_PIECES: &[&str] = &[
+    "/",
+    "v1",
+    "forecast",
+    "..",
+    ".",
+    "%2e",
+    "%2E%2e",
+    "%2f",
+    "%5c",
+    "%00",
+    "%",
+    "%zz",
+    "%c0%ae",
+    "%e2%80%ae",
+    "%F0%9F%98%80",
+    "//",
+    ";",
+    "?",
+    "?a=b",
+    "#",
+    "\\",
+    "é",
+    "中",
+    "*",
+    "@",
+    ":",
+    "~",
+    "healthz",
+    "metrics",
+    "readyz",
+    "metrics/prometheus",
+    "x402",
+    "a",
+    "0",
+    " ",
+];
+
+const HEADER_VALUE_PIECES: &[&str] = &[
+    "",
+    " ",
+    "a",
+    "0",
+    "-1",
+    "999999999999999999999999",
+    "null",
+    "{}",
+    "[",
+    "\"",
+    "\\",
+    ",",
+    ";",
+    "=",
+    "*",
+    "://",
+    "::1",
+    "127.0.0.1",
+    "1.2.3.4, 5.6.7.8",
+    "eyJ4NDAyVmVyc2lvbiI6Mn0=",
+    "e30=",
+    "AAAA",
+    "====",
+    "%",
+    "\t",
+    "é",
+    "中",
+    "😀",
+    "Bearer x",
+    "chunked",
+    "gzip",
+    "identity",
+];
+
+/// Sends `request` over a fresh TCP connection and returns the numeric status
+/// of the first response, or `None` if the server closed without answering.
+async fn raw_exchange(port: u16, request: &[u8]) -> Option<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let work = async {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .ok()?;
+        stream.write_all(request).await.ok()?;
+        let mut head = Vec::new();
+        let mut chunk = [0u8; 2048];
+        while head.len() < 16 && !head.windows(2).any(|w| w == b"\r\n") {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            head.extend_from_slice(&chunk[..n]);
+        }
+        let line = String::from_utf8_lossy(&head);
+        let mut parts = line.split_whitespace();
+        let version = parts.next()?;
+        if !version.starts_with("HTTP/") {
+            return None;
+        }
+        parts.next()?.parse::<u16>().ok()
+    };
+    tokio::time::timeout(Duration::from_secs(3), work)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn fuzz_request(rng: &mut FuzzRng) -> Vec<u8> {
+    let methods = [
+        "GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD", "TRACE", "CONNECT", "BREW",
+        "get", "",
+    ];
+    let mut out: Vec<u8> = Vec::new();
+
+    match rng.below(10) {
+        // Pure garbage, sometimes with a plausible prefix.
+        0 => {
+            if rng.chance(2) {
+                out.extend_from_slice(b"GET / HTTP/1.1\r\n");
+            }
+            out.extend(rng.bytes_up_to(600));
+            return out;
+        }
+        // Absolute-form, asterisk-form and odd versions.
+        1 => {
+            let target = *rng.pick(&[
+                "http://evil.example/v1/x",
+                "*",
+                "/",
+                "//v1//x",
+                "http://127.0.0.1:1/",
+            ]);
+            let version = *rng.pick(&[
+                "HTTP/1.1",
+                "HTTP/1.0",
+                "HTTP/0.9",
+                "HTTP/2.0",
+                "HTTP/9.9",
+                "HTCPCP/1.0",
+                "",
+            ]);
+            out.extend_from_slice(
+                format!("{} {} {}\r\n", rng.pick(&methods), target, version).as_bytes(),
+            );
+        }
+        _ => {
+            let path_pieces = 1 + rng.index(8);
+            // Most requests aim at the paid area so the payment gate, the
+            // route matcher and the proxy see hostile input, not just the router.
+            let prefix = if rng.chance(3) { "/" } else { "/v1/" };
+            let mut path = format!("{prefix}{}", rng.text(PATH_PIECES, path_pieces));
+            if rng.chance(20) {
+                path.push_str(&"a".repeat(rng.index(20_000)));
+            }
+            let method = *rng.pick(&methods);
+            out.extend_from_slice(format!("{method} {path} HTTP/1.1\r\n").as_bytes());
+        }
+    }
+
+    out.extend_from_slice(b"Host: 127.0.0.1\r\n");
+    let header_count = rng.index(10);
+    let names = [
+        "X-PAYMENT",
+        "PAYMENT-SIGNATURE",
+        "PAYMENT-REQUIRED",
+        "X-Forwarded-For",
+        "Forwarded",
+        "X-Real-IP",
+        "Origin",
+        "Access-Control-Request-Method",
+        "Access-Control-Request-Headers",
+        "Content-Type",
+        "Authorization",
+        "Cookie",
+        "Referer",
+        "User-Agent",
+        "Idempotency-Key",
+        "Accept-Encoding",
+        "Range",
+        "If-None-Match",
+        "X-Kite-Signature",
+    ];
+    // Framing headers are what make a request unparseable, so use them rarely;
+    // otherwise nearly every case would stop at the HTTP layer.
+    let framing = [
+        "Content-Length",
+        "Transfer-Encoding",
+        "Expect",
+        "Connection",
+        "Upgrade",
+        "TE",
+        "Trailer",
+        "Host",
+    ];
+    for _ in 0..header_count {
+        let name = if rng.chance(8) {
+            *rng.pick(&framing)
+        } else {
+            *rng.pick(&names)
+        };
+        let piece_count = rng.index(5);
+        let mut value = rng.text(HEADER_VALUE_PIECES, piece_count).into_bytes();
+        if rng.chance(8) {
+            value.extend(rng.bytes_up_to(40)); // arbitrary, often non-UTF-8, bytes
+            value.retain(|b| *b != b'\r' && *b != b'\n');
+        }
+        if rng.chance(25) {
+            value = "x".repeat(rng.index(70_000)).into_bytes(); // oversized header
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(&value);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+
+    // Body: absent, mismatching, chunked-looking, or random.
+    match rng.below(5) {
+        0 => out.extend(rng.bytes_up_to(300)),
+        1 => out.extend_from_slice(b"5\r\nhello\r\n0\r\n\r\n"),
+        2 => out.extend_from_slice(b"ffffffffffffffff\r\nx"),
+        _ => {}
+    }
+    out
+}
+
+#[tokio::test]
+async fn fuzzed_http_traffic_never_yields_a_5xx_a_crash_or_a_panic() {
+    let mocks = Mocks::start().await;
+    let mut svc = Service::start(Service::base_env(&mocks, free_port())).await;
+    let port = svc.port;
+    let mut rng = FuzzRng(0xF022_5EED);
+
+    let mut seen_status = std::collections::BTreeMap::<u16, usize>::new();
+    let mut unanswered = 0usize;
+    for round in 0..2000 {
+        let request = fuzz_request(&mut rng);
+        match raw_exchange(port, &request).await {
+            Some(status) => {
+                *seen_status.entry(status).or_default() += 1;
+                assert!(
+                    status < 500,
+                    "round {round}: {status} for request {:?}",
+                    String::from_utf8_lossy(&request[..request.len().min(300)])
+                );
+            }
+            None => unanswered += 1,
+        }
+        if round % 100 == 0 {
+            assert!(
+                svc.child.try_wait().unwrap().is_none(),
+                "service died at round {round}"
+            );
+        }
+    }
+
+    // The service must still serve normal traffic, correctly.
+    assert_eq!(svc.get("/healthz").await.status(), 200);
+    assert_eq!(svc.get("/v1/forecast").await.status(), 402);
+    assert!(svc.child.try_wait().unwrap().is_none(), "service exited");
+    eprintln!("fuzz status distribution: {seen_status:?}, unanswered: {unanswered}");
+    assert!(
+        seen_status.values().sum::<usize>() > 300,
+        "too few answered requests to be meaningful: {seen_status:?} (unanswered {unanswered})"
+    );
+
+    svc.child.kill().unwrap();
+    svc.child.wait().unwrap();
+    let stderr = svc.stderr_so_far();
+    assert!(
+        !stderr.contains("panicked"),
+        "the service panicked:\n{stderr}"
+    );
+}
+
+/// Same idea over paid routes: hostile payment headers on real paths must be
+/// refused with a 4xx challenge, never settle, and never crash anything.
+#[tokio::test]
+async fn fuzzed_payment_headers_are_always_refused_and_never_reach_the_facilitator() {
+    let mocks = Mocks::start().await;
+    let svc = Service::start(Service::base_env(&mocks, free_port())).await;
+    let mut rng = FuzzRng(0x009A_71ED);
+
+    let valid = STANDARD.encode(r#"{"x402Version":2,"accepted":{},"payload":{}}"#);
+    for round in 0..600 {
+        let header_value = match rng.below(6) {
+            0 => valid.clone(),
+            1 => STANDARD.encode(rng.bytes_up_to(200)),
+            2 => {
+                let pieces = 1 + rng.index(6);
+                rng.text(HEADER_VALUE_PIECES, pieces)
+            }
+            3 => "A".repeat(rng.index(9000)),
+            4 => valid[..rng.index(valid.len())].to_owned(),
+            _ => format!("{valid}{}", rng.text(HEADER_VALUE_PIECES, 2)),
+        };
+        let header_value: String = header_value.chars().filter(|c| !c.is_control()).collect();
+        let name = *rng.pick(&["X-PAYMENT", "PAYMENT-SIGNATURE"]);
+        let request = format!(
+            "GET /v1/forecast HTTP/1.1\r\nHost: 127.0.0.1\r\n{name}: {header_value}\r\nConnection: close\r\n\r\n"
+        );
+        let status = raw_exchange(svc.port, request.as_bytes()).await;
+        assert!(
+            matches!(status, Some(400..=499) | None),
+            "round {round}: status {status:?} for header {header_value:?}"
+        );
+    }
+    assert_eq!(
+        mocks.facilitator.settle_count(),
+        0,
+        "nothing hostile may ever settle"
+    );
+    assert_eq!(svc.get("/healthz").await.status(), 200);
+}
