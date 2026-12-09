@@ -86,6 +86,18 @@ letter or underscore. Placeholders must fill the entire segment. Paths are
 matched as URL-encoded strings, so a literal brace must be encoded as `%7B` or
 `%7D`. Query strings do not affect pricing.
 
+The proxy forwards the request path byte for byte, and many upstream servers
+treat several spellings as one resource, so price lookup first puts the request
+path in a canonical form: percent-escapes of unreserved characters are decoded
+(`/v1/%70remium` is `/v1/premium`), the hex digits of other escapes are
+upper-cased, repeated slashes are merged and a trailing slash is ignored
+(`/v1//premium/` is `/v1/premium`). Rule paths are canonicalized the same way, so
+two rules that differ only in spelling count as duplicates. Case still matters
+(`/v1/Premium` is a different path) and encoded separators (`%2f`, `%5c`) are left
+alone, because whether they separate segments depends on your upstream. If your
+upstream resolves paths in other ways that this does not cover, use
+`ROUTE_PRICES_REQUIRE_MATCH=true` so that only the listed paths can be paid for.
+
 An exact path rule takes priority over a matching template for the same method.
 Invalid rules, duplicate exact rules, and overlapping templates for the same
 method fail at startup. By default, unmatched metered requests use `PRICE_USD`,

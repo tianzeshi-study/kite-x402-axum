@@ -6233,3 +6233,52 @@ async fn fuzzed_payment_headers_are_always_refused_and_never_reach_the_facilitat
     );
     assert_eq!(svc.get("/healthz").await.status(), 200);
 }
+
+#[tokio::test]
+async fn equivalent_spellings_of_a_priced_path_get_the_priced_challenge() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        ("PRICE_USD".into(), "0.01".into()),
+        (
+            "ROUTE_PRICES_USD".into(),
+            json!([
+                {"method": "GET", "path": "/v1/premium", "price": "0.50"},
+                {"method": "GET", "path": "/v1/reports/{id}", "price": "0.25"},
+            ])
+            .to_string(),
+        ),
+    ]);
+    let svc = Service::start(env).await;
+
+    // 0.50 and 0.25 in the asset's 18-decimal atomic units.
+    for path in [
+        "/v1/premium",
+        "/v1/%70remium",
+        "/v1/p%72emium",
+        "/v1//premium",
+        "/v1/premium/",
+        "/v1//%70remium//",
+    ] {
+        assert_eq!(
+            svc.requirements(path).await.amount,
+            "500000000000000000",
+            "{path} must cost the premium price"
+        );
+    }
+    for path in ["/v1/reports/42", "/v1/reports/%34%32", "/v1/reports//42/"] {
+        assert_eq!(
+            svc.requirements(path).await.amount,
+            "250000000000000000",
+            "{path}"
+        );
+    }
+    // Genuinely different resources keep the default price.
+    for path in ["/v1/Premium", "/v1/premium2", "/v1/a/premium"] {
+        assert_eq!(
+            svc.requirements(path).await.amount,
+            "10000000000000000",
+            "{path}"
+        );
+    }
+}
