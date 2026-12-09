@@ -65,6 +65,26 @@ let paid = Router::new()
 let app: Router = Router::new().nest("/v1", paid);
 ```
 
+## Proxy request-body errors
+
+The proxy buffers the request body before contacting the upstream:
+
+- `400` with `{"error":"invalid request body"}` means the body could not be fully
+  read, for example after an upload stream failure.
+- `413` with `{"error":"request body too large to proxy"}` means a real body
+  length limit was hit. The proxy's 16 MiB limit is unchanged; typed limits from
+  enclosing body wrappers retain the same response.
+
+Buffering failures do not forward a partial body. Request-stream errors are
+identified by their cause types, and internal error details are not returned.
+
+```text
+cargo test -p kite-x402-axum --test proxy_body_read_errors
+```
+
+These regressions use finite bodies and a loopback upstream. They do not require
+a wallet, facilitator or live Kite transaction.
+
 ## Runnable example
 
 `examples/paid_proxy_with_webhooks.rs` is a complete, compiled (and CI-linted)
