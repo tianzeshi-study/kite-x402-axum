@@ -247,4 +247,32 @@ mod tests {
         drop(tx);
         task.await.unwrap();
     }
+
+    #[test]
+    fn interval_parsing_matches_a_reference_on_random_text() {
+        use crate::test_util::Rng;
+        let mut rng = Rng::new(0x4EA1);
+        let digits: Vec<char> = "0123456789".chars().collect();
+        for _ in 0..30_000 {
+            let text = match rng.below(4) {
+                0 => rng.hostile_string(8),
+                1 => {
+                    let len = 1 + rng.index(7);
+                    rng.string_from(&digits, len)
+                }
+                2 => format!(" {} ", rng.below(100_000)),
+                _ => format!("{}{}", ["+", "-", "0x", "1e"][rng.index(4)], rng.below(100)),
+            };
+            let reference = match text.trim() {
+                "" => Ok(None),
+                trimmed => match trimmed.parse::<u64>() {
+                    Ok(0) => Ok(None),
+                    Ok(secs @ 1..=MAX_INTERVAL_SECS) => Ok(Some(Duration::from_secs(secs))),
+                    _ => Err(()),
+                },
+            };
+            let got = parse_interval(Some(&text)).map_err(|_| ());
+            assert_eq!(got, reference, "{text:?}");
+        }
+    }
 }
