@@ -6,6 +6,7 @@ import base64
 from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -210,6 +211,11 @@ def running_service(binary, pricing_env):
         "FACILITATOR_URL": "http://127.0.0.1:0",
         "RUST_LOG": "warn",
     }
+    # Windows套接字初始化需要系统目录；其他主机配置仍不传入隔离服务。
+    if sys.platform == "win32":
+        system_root = os.environ.get("SystemRoot")
+        if system_root is not None:
+            env["SystemRoot"] = system_root
     with tempfile.TemporaryDirectory(prefix="kite-x402-quotes-") as directory, tempfile.TemporaryFile() as logs:
         # Stop dotenvy from picking up credentials in any parent directory.
         (Path(directory) / ".env").touch()
