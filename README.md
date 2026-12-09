@@ -516,6 +516,8 @@ completion; it cannot guarantee that a disconnected buyer receives every byte.
 
 The service exposes lightweight Kubernetes-compatible health endpoints outside the metered `/v1/*` namespace:
 
+The `/healthz`, `/livez` and `/readyz` probes send `Cache-Control: no-store` on their HTTP responses, including HEAD and readiness failures. This prevents HTTP storage by compliant caches even when optional security headers are disabled. The configured background readiness snapshot and its `checked_at` semantics remain unchanged.
+
 - **`GET /healthz`** (Liveness probe): Returns `200 OK` with `{"ok": true, "network", "asset", "price"}` immediately without contacting backends. Free and unmetered.
 - **`GET /readyz`** checks x402 v2 `exact` support for every network offered by the paid routes. Each probe uses a single facilitator `/supported` request to check the primary network and applicable alternatives. Global alternatives are checked if an unmatched route can use the default price or if any route inherits them. The `networks` field lists the checked networks without duplicates. On success, `network` identifies the primary network.
   - Returns `200` when all checked networks are supported, or `503` when the response is unsuccessful, malformed, or missing support for a checked network. This checks advertised capabilities only. Confirm funded settlements separately.

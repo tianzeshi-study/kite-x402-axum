@@ -435,7 +435,9 @@ async fn run_service() {
     let diag_router = Router::new()
         .route(
             "/livez",
-            axum::routing::get(livez).with_state(Arc::clone(&service_metrics)),
+            axum::routing::get(livez)
+                .with_state(Arc::clone(&service_metrics))
+                .layer(middleware::map_response(no_store_probe_response)),
         )
         .route(
             "/metrics",
@@ -477,10 +479,17 @@ async fn run_service() {
     );
 
     let mut app = Router::new()
-        .route("/healthz", axum::routing::get(healthz).with_state(health))
+        .route(
+            "/healthz",
+            axum::routing::get(healthz)
+                .with_state(health)
+                .layer(middleware::map_response(no_store_probe_response)),
+        )
         .route(
             "/readyz",
-            axum::routing::get(readyz).with_state(readyz_state),
+            axum::routing::get(readyz)
+                .with_state(readyz_state)
+                .layer(middleware::map_response(no_store_probe_response)),
         )
         .route(
             "/.well-known/x402",
@@ -909,6 +918,15 @@ pub async fn security_headers_middleware(
         headers.insert(axum::http::header::CONTENT_SECURITY_POLICY, val);
     }
 
+    response
+}
+
+// 健康探测禁止HTTP缓存；后台就绪快照仍按配置复用，也不依赖可选安全头开关。
+async fn no_store_probe_response(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
     response
 }
 
