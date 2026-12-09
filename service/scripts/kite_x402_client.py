@@ -38,11 +38,16 @@ Usage:
     # Read the target's x402 quote without a payer key or a signed retry:
     python kite_x402_client.py --quote-only --url "http://localhost:8402/v1/forecast?..."
 
+    # Select one token when a network offers multiple payment assets:
+    python kite_x402_client.py --url "http://localhost:8402/v1/forecast?..." \
+        --network eip155:2368 --asset 0xTOKEN_CONTRACT
+
 Choosing what to pay:
     The wrapper may advertise several payment options (see the service's
     EXTRA_PAYMENT_OPTIONS and ROUTE_PRICES_USD). By default the first one is
     paid, as before. Pass --network to pay the option advertised on that
-    CAIP-2 network instead (e.g. --network eip155:2368 for Kite testnet).
+    CAIP-2 network instead (e.g. --network eip155:2368 for Kite testnet). If
+    that network offers multiple assets, add --asset with the token contract.
 
     No single payment may cost more than $1 unless you raise it:
         --max-usd 0.01        # refuse anything above one cent
@@ -230,20 +235,25 @@ def price_exceeds_cap(amount, network: object, asset: object, cap_micro_usd: int
     return int(units) * MICRO_USD > cap_micro_usd * 10**decimals
 
 
-def select_option(accepts, network: Optional[str]) -> Optional[dict]:
+def select_option(
+    accepts, network: Optional[str], asset: Optional[str] = None
+) -> Optional[dict]:
     """The payment option to pay.
 
-    Without `network`: the first advertised option, as this script always
-    did. With it: the first option advertised on that CAIP-2 network, or
-    None when the challenge offers none there.
+    Without selectors: the first advertised option, as this script always
+    did. Selectors filter by CAIP-2 network and token contract address.
     """
     options = [option for option in accepts if isinstance(option, dict)]
-    if network is None:
-        return options[0] if options else None
-    for option in options:
-        if option.get("network") == network:
-            return option
-    return None
+    if network is not None:
+        options = [option for option in options if option.get("network") == network]
+    if asset is not None:
+        options = [
+            option
+            for option in options
+            if isinstance(option.get("asset"), str)
+            and option["asset"].lower() == asset.lower()
+        ]
+    return options[0] if options else None
 
 
 def default_max_usd() -> str:
@@ -396,6 +406,11 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--asset",
+        default=None,
+        help="EVM token contract address to select; requires --network",
+    )
+    parser.add_argument(
         "--max-usd",
         default=default_max_usd(),
         help=(
@@ -413,6 +428,11 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.payment_timeout <= 3600:
         parser.error("--payment-timeout must be between 1 and 3600 seconds")
+    if args.asset is not None:
+        if args.network is None:
+            parser.error("--asset requires --network to avoid cross-network ambiguity")
+        if re.fullmatch(r"0x[0-9a-fA-F]{40}", args.asset) is None:
+            parser.error("--asset must be a 20-byte EVM contract address")
 
     if args.quote_json:
         args.quote_only = True
@@ -522,8 +542,25 @@ def main() -> int:
     if not isinstance(accepts, list) or not accepts:
         print("error: 402 challenge has an invalid or empty `accepts` list; no payment was signed", file=sys.stderr)
         return 1
-    requirements = select_option(accepts, args.network)
+    requirements = select_option(accepts, args.network, args.asset)
     if requirements is None:
+        if args.asset is not None:
+            network_assets = sorted(
+                {
+                    option["asset"]
+                    for option in accepts
+                    if isinstance(option, dict)
+                    and option.get("network") == args.network
+                    and isinstance(option.get("asset"), str)
+                }
+            )
+            print(
+                f"error: the challenge advertises no payment option on --network {args.network!r} "
+                f"with --asset {args.asset!r} (advertised assets: "
+                f"{', '.join(network_assets) or 'none'}); no payment was signed",
+                file=sys.stderr,
+            )
+            return 1
         advertised = sorted(
             {str(option.get("network")) for option in accepts if isinstance(option, dict)}
         )

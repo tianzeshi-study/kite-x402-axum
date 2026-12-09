@@ -386,6 +386,17 @@ class SelectOptionTests(unittest.TestCase):
     def test_the_match_is_exact_not_prefix_based(self):
         self.assertIsNone(client.select_option(self.options, "eip155:236"))
 
+    def test_asset_selection_is_case_insensitive_and_combines_with_network(self):
+        options = [
+            {"network": MAINNET, "asset": TESTNET_ASSET},
+            {"network": NETWORK, "asset": "0x" + "ab" * 20},
+            {"network": NETWORK, "asset": TESTNET_ASSET},
+        ]
+        self.assertIs(
+            client.select_option(options, NETWORK, TESTNET_ASSET.lower()), options[2]
+        )
+        self.assertIsNone(client.select_option(options, MAINNET, "0x" + "ab" * 20))
+
 
 class ClientOptionAndCapTests(unittest.TestCase):
     @classmethod
@@ -465,6 +476,57 @@ class ClientOptionAndCapTests(unittest.TestCase):
             "amount": amount,
             "payTo": route_option["payTo"],
         })
+
+    def test_quote_can_select_a_token_when_a_network_advertises_multiple_assets(self):
+        alternate = {**self.testnet_option, "asset": "0x" + "ab" * 20}
+        status, output, errors, send = self.run_quote(
+            self.challenge(alternate, self.testnet_option),
+            "--network", NETWORK, "--asset", TESTNET_ASSET.lower(),
+        )
+
+        self.assertEqual((status, errors, send.call_count), (0, "", 1))
+        quote = json.loads(output.split("payment quote (amount in atomic units):\n")[1])
+        self.assertEqual(quote["asset"], TESTNET_ASSET)
+
+    def test_asset_selection_requires_a_network_and_valid_evm_address(self):
+        for extra_args in (
+            ("--asset", TESTNET_ASSET),
+            ("--network", NETWORK, "--asset", "not-an-address"),
+        ):
+            with self.subTest(extra_args=extra_args):
+                with (
+                    patch.object(sys, "argv", ["kite_x402_client.py", "--url", URL, *extra_args]),
+                    patch.object(requests, "request") as send,
+                    redirect_stderr(io.StringIO()) as errors,
+                    self.assertRaises(SystemExit) as exit_code,
+                ):
+                    client.main()
+                self.assertEqual(exit_code.exception.code, 2)
+                self.assertIn("--asset", errors.getvalue())
+                send.assert_not_called()
+
+    def test_paid_request_can_select_a_specific_asset_on_a_network(self):
+        alternate = {**self.testnet_option, "asset": "0x" + "ab" * 20}
+        receipt = {"success": True, "network": NETWORK, "transaction": "0x" + "42" * 32}
+        status, errors, send = self.run_client(
+            self.challenge(alternate, self.testnet_option),
+            response(200, **{"Payment-Response": encode_header(receipt)}),
+            argv=["--network", NETWORK, "--asset", TESTNET_ASSET.lower(), "--max-usd", "0"],
+        )
+
+        self.assertEqual(status, 0)
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(self.signed_header(send)["accepted"], self.testnet_option)
+
+    def test_missing_asset_on_selected_network_stops_before_signing(self):
+        status, errors, send = self.run_client(
+            self.challenge(self.testnet_option),
+            argv=["--network", NETWORK, "--asset", "0x" + "ab" * 20],
+        )
+        self.assertEqual((status, send.call_count), (1, 1))
+        self.assertIn("no payment option", errors)
+        self.assertIn("advertised assets", errors)
+        self.assertIn("no payment was signed", errors)
 
     def test_quote_defaults_to_first_option_and_ignores_payer_settings(self):
         status, output, errors, send = self.run_quote(

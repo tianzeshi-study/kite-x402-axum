@@ -265,7 +265,11 @@ With `EXTRA_PAYMENT_OPTIONS` or `ROUTE_PRICES_USD` the challenge can offer
 several payment options. The Python test client pays the first one unless
 `--network <CAIP-2>` names another (for example `--network eip155:2368` for
 Kite testnet); a network the challenge does not offer stops the client
-before it signs. No single payment may cost more than **$1** unless you
+before it signs. If a network offers multiple token contracts, add
+`--asset <EVM-address>` to select one explicitly; `--asset` requires
+`--network` so the client cannot choose an asset from an unintended chain.
+This filter works in paid and quote-only modes and compares addresses without
+case sensitivity. No single payment may cost more than **$1** unless you
 raise the limit with `--max-usd` (or `X402_MAX_PAYMENT_USD`); `--max-usd 0`
 removes it. When the cap is enabled, the client checks the network and token
 contract before using the configured precision for USDC.e on Kite mainnet
@@ -1005,7 +1009,7 @@ payments. A missing signing dependency stops paid mode before any HTTP request:
 python -m pip install requests
 python service/scripts/kite_x402_client.py --quote-only \
   --url 'http://localhost:8402/v1/forecast?latitude=52.52&longitude=13.41' \
-  --network eip155:2368
+  --network eip155:2368 --asset 0x38129cf4CE5E183eFF248F42A7D345Bb1B47621A
 ```
 
 The command sends the requested method and optional JSON `--body` once without
@@ -1016,6 +1020,8 @@ Without `--network`, the client shows the first advertised option. The command
 needs no payer key and skips the `--max-usd` payment cap. Redirects, missing
 challenges, and invalid quotes return a nonzero status. Use a target and method
 you are prepared to invoke, since the request still reaches the target.
+When a network advertises multiple assets, pass both `--network` and
+`--asset` to inspect the exact token option.
 
 ### Pay only if the quote matches
 
