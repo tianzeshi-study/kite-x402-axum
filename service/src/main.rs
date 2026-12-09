@@ -42,6 +42,8 @@ mod health;
 mod rate_limit;
 mod route_prices;
 mod settlement_query;
+#[cfg(test)]
+mod test_util;
 mod webhooks;
 use cors::{cors_middleware, CorsConfig};
 use health::ReadinessState;
@@ -448,6 +450,7 @@ async fn run_service() {
         .with_state(PrometheusState {
             service: Arc::clone(&service_metrics),
             payments: Arc::clone(&metrics),
+            route_prices: Arc::clone(&route_prices),
             durable_store,
             webhooks: webhook_dispatcher,
         });
@@ -922,6 +925,7 @@ async fn livez(State(metrics): State<Arc<ServiceMetrics>>) -> Json<serde_json::V
 struct PrometheusState {
     service: Arc<ServiceMetrics>,
     payments: Arc<PaymentMetrics>,
+    route_prices: Arc<RoutePrices>,
     durable_store: Option<Arc<durable_settlement::DurableStore>>,
     webhooks: Option<Arc<WebhookDispatcher>>,
 }
@@ -933,6 +937,7 @@ async fn metrics_prometheus_endpoint(State(state): State<PrometheusState>) -> Re
         state.service.to_prometheus(),
         state.payments.snapshot().to_prometheus()
     );
+    state.route_prices.append_prometheus(&mut body);
     let mut metric = |name: &str, kind: &str, help: &str, value: &dyn std::fmt::Display| {
         use std::fmt::Write as _;
         let _ = write!(
@@ -1276,7 +1281,16 @@ fn load_route_prices(
             return Err("ROUTE_PRICES_REQUIRE_MATCH must be valid UTF-8".into());
         }
     };
-    RoutePrices::parse(&rules, require_match, default, extras)
+    let route_metrics = match env::var("X402_ROUTE_METRICS") {
+        Ok(value) => value
+            .parse::<bool>()
+            .map_err(|_| "X402_ROUTE_METRICS must be true or false".to_owned())?,
+        Err(env::VarError::NotPresent) => false,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("X402_ROUTE_METRICS must be valid UTF-8".into());
+        }
+    };
+    RoutePrices::parse(&rules, require_match, default, extras, route_metrics)
         .map_err(|error| format!("invalid ROUTE_PRICES_USD: {error}"))
 }
 

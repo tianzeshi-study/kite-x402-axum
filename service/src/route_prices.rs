@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    fmt::Write as _,
     sync::Arc,
 };
 
@@ -14,6 +15,7 @@ use kite_x402_axum::{
     kite::kite_chain_by_name,
     middleware::{x402_payment, x402_payment_multi, MultiPaymentConfig, PaymentConfig},
     payment_options::{requirements_all, PaymentOption},
+    PaymentMetrics,
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
@@ -46,6 +48,7 @@ fn deserialize_extra_options<'de, D: Deserializer<'de>>(
 struct RoutePrice {
     primary: Arc<PaymentConfig>,
     extras: Option<Vec<PaymentOption>>,
+    metric_labels: Option<String>,
 }
 
 #[derive(Debug)]
@@ -95,6 +98,7 @@ impl RoutePrices {
         require_match: bool,
         default: Arc<PaymentConfig>,
         default_extras: Vec<PaymentOption>,
+        route_metrics: bool,
     ) -> Result<Self, String> {
         if !default_extras.is_empty() {
             let default_option = PaymentOption::new(default.chain, default.price_usd.clone());
@@ -144,8 +148,16 @@ impl RoutePrices {
                     .extra_payment_options
                     .map(|extras| parse_extra_options(extras, index + 1))
                     .transpose()?;
+                let metrics = if route_metrics {
+                    default.metrics.as_ref().map(|aggregate| {
+                        Arc::new(PaymentMetrics::with_aggregate(Arc::clone(aggregate)))
+                    })
+                } else {
+                    default.metrics.clone()
+                };
                 let primary = Arc::new(PaymentConfig {
                     price_usd: rule.price,
+                    metrics,
                     ..default.as_ref().clone()
                 });
                 let effective_extras = extras.as_deref().unwrap_or(&default_extras);
@@ -158,7 +170,14 @@ impl RoutePrices {
                         &format!("rule {} payment options", index + 1),
                     )?;
                 }
-                let price = RoutePrice { primary, extras };
+                // The validated method and path exclude characters that need label escaping.
+                let metric_labels = (route_metrics && primary.metrics.is_some())
+                    .then(|| format!(r#"method="{method}",route="{}""#, rule.path));
+                let price = RoutePrice {
+                    primary,
+                    extras,
+                    metric_labels,
+                };
                 if let Some(segments) = segments {
                     let method_patterns = patterns.entry(method).or_default();
                     if method_patterns
@@ -194,16 +213,60 @@ impl RoutePrices {
         Ok(prices)
     }
 
-    pub(super) fn advertised_networks(&self) -> Vec<&'static str> {
-        let routes = self.overrides.values().flat_map(HashMap::values).chain(
+    fn rules(&self) -> impl Iterator<Item = &RoutePrice> {
+        self.overrides.values().flat_map(HashMap::values).chain(
             self.patterns
                 .values()
                 .flatten()
                 .map(|pattern| &pattern.price),
-        );
+        )
+    }
+
+    pub(super) fn append_prometheus(&self, out: &mut String) {
+        let mut snapshots: Vec<_> = self
+            .rules()
+            .filter_map(|rule| {
+                let labels = rule.metric_labels.as_deref()?;
+                let metrics = rule.primary.metrics.as_ref()?;
+                Some((labels, metrics.snapshot()))
+            })
+            .collect();
+        if snapshots.is_empty() {
+            return;
+        }
+        snapshots.sort_unstable_by_key(|(labels, _)| *labels);
+        out.push_str(concat!(
+            "# HELP kite_x402_route_challenges_total Payment challenges issued per configured route.\n",
+            "# TYPE kite_x402_route_challenges_total counter\n",
+        ));
+        for (labels, snapshot) in &snapshots {
+            let _ = writeln!(
+                out,
+                "kite_x402_route_challenges_total{{{labels}}} {}",
+                snapshot.challenges_total
+            );
+        }
+        out.push_str(concat!(
+            "# HELP kite_x402_route_settlements_total Payment settlement attempts per configured route and result.\n",
+            "# TYPE kite_x402_route_settlements_total counter\n",
+        ));
+        for (labels, snapshot) in snapshots {
+            for (result, count) in [
+                ("success", snapshot.settlements_success),
+                ("failed", snapshot.settlements_failed),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "kite_x402_route_settlements_total{{{labels},result=\"{result}\"}} {count}"
+                );
+            }
+        }
+    }
+
+    pub(super) fn advertised_networks(&self) -> Vec<&'static str> {
         let mut networks = BTreeSet::from([self.default.chain.network]);
         let mut include_default_extras = !self.require_match;
-        for route in routes {
+        for route in self.rules() {
             if let Some(extras) = &route.extras {
                 networks.extend(extras.iter().map(|option| option.chain.network));
             } else {
@@ -498,7 +561,7 @@ mod tests {
     }
 
     fn parse(rules: &str) -> Result<RoutePrices, String> {
-        RoutePrices::parse(rules, false, default_config(), Vec::new())
+        RoutePrices::parse(rules, false, default_config(), Vec::new(), false)
     }
 
     #[test]

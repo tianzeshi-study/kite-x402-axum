@@ -757,4 +757,218 @@ mod tests {
             }
         }
     }
+
+    // ---- randomized tests ---------------------------------------------------
+
+    use crate::test_util::Rng;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    /// Few distinct values so random networks and addresses actually collide.
+    fn random_ip(rng: &mut Rng) -> IpAddr {
+        let v4 = |rng: &mut Rng| {
+            Ipv4Addr::new(
+                [10, 192, 203][rng.index(3)],
+                [0, 1, 168][rng.index(3)],
+                [0, 7][rng.index(2)],
+                rng.below(4) as u8,
+            )
+        };
+        match rng.below(4) {
+            0 | 1 => IpAddr::V4(v4(rng)),
+            2 => IpAddr::V6(v4(rng).to_ipv6_mapped()),
+            _ => IpAddr::V6(Ipv6Addr::new(
+                0x2001,
+                0xdb8,
+                [0, 1][rng.index(2)],
+                0,
+                0,
+                0,
+                [0, 0xffff][rng.index(2)],
+                rng.below(4) as u16,
+            )),
+        }
+    }
+
+    /// Bit-by-bit reference for "is `ip` inside `address/prefix`".
+    ///
+    /// Policy being pinned: addresses are first normalized (IPv4-mapped IPv6
+    /// becomes IPv4) and an address is only ever inside a network of its own
+    /// family. So `2001:db8::/1` does not trust IPv4 clients even though, bit
+    /// for bit, `::ffff:0:0/96` lies inside it: trusting fewer proxies is the
+    /// safe direction, because an untrusted peer cannot choose its own bucket.
+    fn reference_contains(address: IpAddr, prefix: u8, ip: IpAddr) -> bool {
+        let bits = |ip: IpAddr| -> Option<(bool, u128, u32)> {
+            match ip {
+                IpAddr::V4(v4) => Some((true, u128::from(u32::from(v4)), 32)),
+                IpAddr::V6(v6) => Some((false, u128::from(v6), 128)),
+            }
+        };
+        let (net_is_v4, net, width) = bits(address).unwrap();
+        let (ip_is_v4, ip, _) = bits(normalize_ip(ip)).unwrap();
+        if net_is_v4 != ip_is_v4 {
+            return false;
+        }
+        (0..u32::from(prefix)).all(|bit| {
+            let mask = 1u128 << (width - 1 - bit);
+            net & mask == ip & mask
+        })
+    }
+
+    #[test]
+    fn network_membership_matches_a_bitwise_reference() {
+        let mut rng = Rng::new(0x1B5E);
+        for round in 0..20_000 {
+            let address = random_ip(&mut rng);
+            let bits: u8 = if address.is_ipv4() { 32 } else { 128 };
+            let prefix = rng.below(u64::from(bits) + 1) as u8;
+            let ip = random_ip(&mut rng);
+            let spec = format!("{address}/{prefix}");
+
+            let parsed = TrustedProxies::parse(&spec);
+            // A v4-mapped v6 network narrower than /96 is rejected on purpose
+            // (it would also cover non-IPv4 addresses).
+            let mapped_too_wide =
+                matches!(address, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()) && prefix < 96;
+            if mapped_too_wide {
+                assert!(parsed.is_err(), "round {round}: {spec}");
+                continue;
+            }
+            let proxies = parsed.unwrap_or_else(|e| panic!("round {round}: {spec} rejected: {e}"));
+            // Mapped v6 networks are evaluated in IPv4 space; build the
+            // reference with the same normalization.
+            let (ref_address, ref_prefix) = match address {
+                IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                    Some(v4) => (IpAddr::V4(v4), prefix - 96),
+                    None => (address, prefix),
+                },
+                v4 @ IpAddr::V4(_) => (v4, prefix),
+            };
+            assert_eq!(
+                proxies.contains(ip),
+                reference_contains(ref_address, ref_prefix, ip),
+                "round {round}: {spec} contains {ip}?"
+            );
+        }
+    }
+
+    #[test]
+    fn trusted_proxy_lists_accept_exactly_well_formed_entries() {
+        let mut rng = Rng::new(0x7E57);
+        for _ in 0..20_000 {
+            let text = rng.hostile_string(30);
+            // Never panics; ok only if every comma-separated entry is a valid
+            // address with an optional in-range prefix (or the list is blank).
+            let entries_valid = text.trim().is_empty()
+                || text.split(',').map(str::trim).all(|entry| {
+                    let (addr, prefix) = match entry.split_once('/') {
+                        Some((a, p)) => (a, Some(p)),
+                        None => (entry, None),
+                    };
+                    let Ok(ip) = addr.parse::<IpAddr>() else {
+                        return false;
+                    };
+                    let bits: u32 = if ip.is_ipv4() { 32 } else { 128 };
+                    let mapped = matches!(ip, IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some());
+                    match prefix {
+                        None => true,
+                        Some(p) => p
+                            .parse::<u8>()
+                            .map(|p| u32::from(p) <= bits && (!mapped || p >= 96))
+                            .unwrap_or(false),
+                    }
+                });
+            assert_eq!(
+                TrustedProxies::parse(&text).is_ok(),
+                entries_valid,
+                "{text:?}"
+            );
+        }
+    }
+
+    fn chain_headers(rng: &mut Rng, hops: &[String]) -> HeaderMap {
+        // Spread the hops over one to three X-Forwarded-For header lines.
+        let mut headers = HeaderMap::new();
+        let mut rest = hops;
+        while !rest.is_empty() {
+            let take = 1 + rng.index(rest.len());
+            let (line, tail) = rest.split_at(take);
+            let separator = if rng.chance(2) { "," } else { " , " };
+            headers.append("x-forwarded-for", line.join(separator).parse().unwrap());
+            rest = tail;
+        }
+        headers
+    }
+
+    /// Spoofing resistance: the address charged for a request is the first one,
+    /// walking inwards from the socket peer, that is not a trusted proxy.
+    #[test]
+    fn client_ip_resolution_matches_a_walk_from_the_peer_inward() {
+        let proxies = TrustedProxies::parse("10.0.0.0/16, 192.168.0.0/24, 2001:db8::/32").unwrap();
+        let mut rng = Rng::new(0xC11E);
+        for round in 0..20_000 {
+            let peer = random_ip(&mut rng);
+            let hop_count = rng.index(7);
+            let hops: Vec<IpAddr> = (0..hop_count).map(|_| random_ip(&mut rng)).collect();
+            let texts: Vec<String> = hops.iter().map(ToString::to_string).collect();
+            let headers = if hops.is_empty() {
+                HeaderMap::new()
+            } else {
+                chain_headers(&mut rng, &texts)
+            };
+
+            let mut expected = normalize_ip(peer);
+            if proxies.contains(expected) {
+                for hop in hops.iter().rev() {
+                    if !proxies.contains(expected) {
+                        break;
+                    }
+                    expected = normalize_ip(*hop);
+                }
+            }
+            let got = client_ip(&headers, peer, &proxies)
+                .unwrap_or_else(|()| panic!("round {round}: valid chain rejected"));
+            assert_eq!(got, expected, "round {round}: peer {peer}, chain {texts:?}");
+
+            // An untrusted peer can never choose its own bucket.
+            if !proxies.contains(normalize_ip(peer)) {
+                assert_eq!(got, normalize_ip(peer), "round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn client_ip_resolution_never_panics_on_hostile_forwarding_headers() {
+        let proxies = TrustedProxies::parse("10.0.0.0/8, ::1").unwrap();
+        let mut rng = Rng::new(0xDEAD);
+        let peers = ["10.1.2.3", "::1", "8.8.8.8", "::ffff:10.0.0.9"];
+        for _ in 0..20_000 {
+            let mut headers = HeaderMap::new();
+            for _ in 0..rng.index(4) {
+                let name = ["x-forwarded-for", "x-real-ip", "forwarded"][rng.index(3)];
+                let value = if rng.chance(3) {
+                    axum::http::HeaderValue::from_bytes(
+                        &(0..rng.index(30))
+                            .map(|_| rng.next_u64() as u8)
+                            .collect::<Vec<u8>>(),
+                    )
+                } else {
+                    axum::http::HeaderValue::from_str(
+                        &rng.hostile_string(40).replace(['\r', '\n', '\0'], ""),
+                    )
+                };
+                if let Ok(value) = value {
+                    headers.append(name, value);
+                }
+            }
+            let peer: IpAddr = peers[rng.index(peers.len())].parse().unwrap();
+            let outcome = client_ip(&headers, peer, &proxies);
+            if !proxies.contains(normalize_ip(peer)) {
+                assert_eq!(
+                    outcome,
+                    Ok(normalize_ip(peer)),
+                    "untrusted peers ignore every header"
+                );
+            }
+        }
+    }
 }

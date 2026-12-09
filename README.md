@@ -353,6 +353,24 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 - **`GET /metrics/x402`**: JSON snapshot of the payment counters: requests, challenges issued, verification and settlement successes/failures, cumulative and mean settlement latency (ms) and the settlement success rate.
 - **`GET /metrics/prometheus`**: Both sets of counters in the Prometheus text exposition format (`text/plain; version=0.0.4`), for scraping. Payment counters are monotonic counters (`kite_x402_requests_total`, `kite_x402_challenges_total`, `kite_x402_verifications_total{result}`, `kite_x402_settlements_total{result}`, and `kite_x402_settlement_latency_milliseconds_sum` / `_count`); process figures are prefixed `kite_x402_service_`. Mean settlement latency is `rate(..._sum[5m]) / rate(..._count[5m])`. Like the other diagnostics routes it is free and unauthenticated, so keep it on an internal network or behind your proxy if the figures are sensitive.
 
+Set `X402_ROUTE_METRICS=true` to add
+`kite_x402_route_challenges_total{method,route}` and
+`kite_x402_route_settlements_total{method,route,result}` to the Prometheus
+endpoint. Labels use the methods and paths from `ROUTE_PRICES_USD`. For
+example, requests to `/v1/reports/42` and `/v1/reports/93` share the
+`/v1/reports/{id}` label. An exact rule takes precedence over a template.
+Requests using the default price contribute only to the service-wide counters.
+Quote lookups do not emit challenges. The metrics endpoint is unauthenticated,
+so restrict access at your proxy if configured route names are private.
+
+To see failed settlements per route over the last five minutes:
+
+```promql
+sum by (method, route) (
+  increase(kite_x402_route_settlements_total{result="failed"}[5m])
+)
+```
+
 ## Timeouts & Configuration
 
 | Variable | Default | Description |
@@ -363,6 +381,7 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 | `PRICE_USD` | `0.001` | Default price per call in USD, e.g. `0.001` or `$0.001`. It may use at most the asset's decimals and must be an amount a uint256 can hold. |
 | `ROUTE_PRICES_USD` | Empty | Optional JSON array of [route price overrides](#pricing-by-route). |
 | `ROUTE_PRICES_REQUIRE_MATCH` | `false` | Accept only methods and paths in `ROUTE_PRICES_USD`; unmatched requests return `404` before payment processing. Requires at least one rule. Accepts `true` or `false`. |
+| `X402_ROUTE_METRICS` | `false` | Expose payment challenge and settlement counts for configured pricing rules in `/metrics/prometheus`. Accepts `true` or `false`. |
 | `X402_DISCOVERY_ROUTES` | Empty | Optional JSON array of concrete method/path pairs to list publicly in `/.well-known/x402`. Each pair must match a pricing rule. |
 | `EXTRA_PAYMENT_OPTIONS` | *(unset)* | Comma-separated default alternatives, e.g. `testnet:0.002,mainnet:$0.05`. A route rule can replace or disable them. |
 | `PORT` | `8402` | Port for the reverse proxy service (1..=65535; `0` is rejected at startup). |
@@ -1004,12 +1023,32 @@ needs no payer key and skips the `--max-usd` payment cap. Redirects, missing
 challenges, and invalid quotes return a nonzero status. Use a target and method
 you are prepared to invoke, since the request still reaches the target.
 
+For this Axum wrapper, use `--read-only-quote` to look up a configured price
+without calling the business endpoint. For example, with `POST /v1/report`
+configured on your wrapper:
+
+```bash
+python service/scripts/kite_x402_client.py --read-only-quote \
+  --url 'http://localhost:8402/v1/report' --method POST \
+  --network eip155:2368 > quote.json
+```
+
+The client sends one GET to `/.well-known/x402/quote` on the same origin with
+the target method and path. It omits the target query string, does not accept
+`--body`, and does not load a payer key or check the spending cap. If the
+quote endpoint is unavailable or rejects the query, the client exits with an
+error without calling the business endpoint. The quote reflects the wrapper's
+pricing configuration; it does not check whether the upstream implements the
+operation. Only use the saved file if the command succeeds and you have
+reviewed the terms.
+
 ### Pay only if the quote matches
 
-Save the selected quote to a new file with `--quote-json`. Review its network,
-token contract (`asset`), atomic amount, and recipient (`payTo`) before using
-the file to approve payment. Run both commands with the same URL, method, body,
-and network selection.
+Save the selected quote to a new file with `--read-only-quote` or
+`--quote-json`. Review its network, token contract (`asset`), atomic amount,
+and recipient (`payTo`) before using the file to approve payment. Use the same
+target URL, method, and network selection when paying, and supply the intended
+business request body separately.
 
 ```bash
 TARGET='http://localhost:8402/v1/forecast?latitude=52.52&longitude=13.41'
