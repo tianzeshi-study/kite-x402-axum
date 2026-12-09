@@ -994,6 +994,20 @@ not confirm that the paid operation completed, even if it includes a settlement
 header. Reconcile the original authorization before retrying; the client does
 not send another payment automatically.
 
+Add `--verify-on-chain` when the command must also verify the Kite transaction
+receipt. After the paid HTTP response, the client performs read-only RPC calls
+and exits successfully only when the receipt contains the original EIP-3009
+authorization and the immediately following token transfer matches its payer,
+recipient, and amount. The option supports the configured Kite networks and
+token contracts only. Use `--rpc-url` to override the network RPC or
+`--rpc-timeout` to set its 1–300 second timeout. This check is disabled by
+default; requests without the option keep their existing behavior.
+
+If the RPC is unavailable, the receipt is not yet visible, or the chain data
+does not confirm the exact transfer, the client returns an error and prints the
+existing reconciliation command. It does not send another paid request.
+Reconcile that nonce before retrying.
+
 ### Inspect a route's payment quote
 
 With `requests` installed, run the Python client against a running wrapper
@@ -1032,7 +1046,7 @@ cat quote.json
 
 # After reviewing the quote, use your testnet payer via X402_PRIVATE_KEY.
 python service/scripts/kite_x402_client.py --expect-quote quote.json \
-  --url "$TARGET" --network eip155:2368 --max-usd 0.01
+  --url "$TARGET" --network eip155:2368 --max-usd 0.01 --verify-on-chain
 ```
 
 `--quote-json` writes one JSON object to stdout on success. With

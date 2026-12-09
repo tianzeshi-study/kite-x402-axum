@@ -68,10 +68,11 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 import requests
 
-from kite_x402_reconcile import NETWORKS, hex_field
+from kite_x402_reconcile import NETWORKS, QueryError, hex_field, reconcile
 
 # EIP-712 type definition for EIP-3009's transferWithAuthorization, exactly
 # as the official @x402/evm SDK's `constants.ts` defines it (field names,
@@ -410,12 +411,41 @@ def main() -> int:
         default=DEFAULT_PAYMENT_READ_TIMEOUT,
         help="signed request read timeout in seconds (1–3600, default %(default)s)",
     )
+    parser.add_argument(
+        "--verify-on-chain",
+        action="store_true",
+        help="require Kite RPC to confirm the exact authorization transfer before exiting successfully",
+    )
+    parser.add_argument("--rpc-url", help="override the Kite RPC URL used by --verify-on-chain")
+    parser.add_argument(
+        "--rpc-timeout", type=int, default=10,
+        help="RPC connect and read timeout in seconds (1–300, default %(default)s)",
+    )
     args = parser.parse_args()
     if not 1 <= args.payment_timeout <= 3600:
         parser.error("--payment-timeout must be between 1 and 3600 seconds")
-
+    if not 1 <= args.rpc_timeout <= 300:
+        parser.error("--rpc-timeout must be between 1 and 300 seconds")
+    if args.rpc_url is not None:
+        try:
+            if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in args.rpc_url):
+                raise ValueError
+            raw_rpc_url = urlsplit(args.rpc_url)
+            if (
+                raw_rpc_url.scheme not in ("http", "https")
+                or not raw_rpc_url.hostname
+                or raw_rpc_url.port == 0
+            ):
+                raise ValueError
+            rpc_url = args.rpc_url
+        except (ValueError, requests.RequestException):
+            parser.error("--rpc-url must be a valid HTTP or HTTPS URL")
+    else:
+        rpc_url = None
     if args.quote_json:
         args.quote_only = True
+    if args.verify_on_chain and args.quote_only:
+        parser.error("--verify-on-chain requires a signed payment")
     expected_quote = None
     if args.expect_quote is not None:
         try:
@@ -563,6 +593,16 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    if args.verify_on_chain:
+        network = requirements.get("network")
+        asset = requirements.get("asset")
+        if network not in NETWORKS or hex_field(asset, 20) != NETWORKS[network][0]:
+            print(
+                "error: --verify-on-chain supports only configured Kite networks and token contracts; "
+                "no payment was signed",
+                file=sys.stderr,
+            )
+            return 1
     print(
         f"\npayment option: network={requirements.get('network')} "
         f"amount={requirements.get('amount')} (cap ${args.max_usd})"
@@ -677,6 +717,39 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    if args.verify_on_chain:
+        rpc_args = argparse.Namespace(
+            network=requirements["network"],
+            asset=NETWORKS[requirements["network"]][0],
+            payer=authorization["from"].lower(),
+            pay_to=authorization["to"].lower(),
+            nonce=authorization["nonce"].lower(),
+            amount=int(authorization["value"]),
+            transaction=transaction.lower(),
+            rpc_url=rpc_url or NETWORKS[requirements["network"]][1],
+            blocks=1000,
+        )
+        try:
+            with requests.Session() as http:
+                proof = reconcile(http, rpc_args, rpc_timeout=args.rpc_timeout)
+        except (QueryError, requests.RequestException) as error:
+            print(
+                f"error: on-chain payment verification failed ({type(error).__name__}). "
+                "Reconcile the original payment before retrying",
+                file=sys.stderr,
+            )
+            return 1
+        if proof.get("status") != "confirmed":
+            print(
+                f"error: payment is not yet confirmed on-chain (status: {proof.get('status')}). "
+                "Reconcile the original payment before retrying",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"on-chain payment confirmed: {proof['transaction']}",
+            file=sys.stderr,
+        )
     return 0
 
 
