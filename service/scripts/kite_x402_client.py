@@ -38,6 +38,9 @@ Usage:
     # Read the target's x402 quote without a payer key or a signed retry:
     python kite_x402_client.py --quote-only --url "http://localhost:8402/v1/forecast?..."
 
+    # Read a wrapper's configured price without calling its business endpoint:
+    python kite_x402_client.py --read-only-quote --method POST --url http://localhost:8402/v1/report
+
 Choosing what to pay:
     The wrapper may advertise several payment options (see the service's
     EXTRA_PAYMENT_OPTIONS and ROUTE_PRICES_USD). By default the first one is
@@ -68,6 +71,7 @@ import sys
 import time
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
@@ -104,6 +108,8 @@ DEFAULT_MAX_USD = "1"
 DEFAULT_PAYMENT_READ_TIMEOUT = 75
 QUOTE_FIELDS = ("network", "asset", "amount", "payTo")
 MAX_QUOTE_FILE_BYTES = 4096
+MAX_QUOTE_RESPONSE_BYTES = 256 * 1024
+QUOTE_ENDPOINT = "/.well-known/x402/quote"
 
 # USD amounts are compared as integer micro-dollars, so the price check is
 # exact: no float ever touches a price.
@@ -329,6 +335,70 @@ def print_quote(version, requirements: dict, *, json_only=False) -> int:
     return 0
 
 
+def read_only_quote(url: str, method: str, network: Optional[str]) -> int:
+    if method == "*" or not re.fullmatch(r"[A-Z0-9!#$%&'*+.^_`|~-]+", method):
+        print("error: --read-only-quote requires an uppercase HTTP method", file=sys.stderr)
+        return 2
+    try:
+        # Match the encoded path Requests would send during an actual payment.
+        target = urlsplit(requests.Request("GET", url).prepare().url)
+        if (
+            target.scheme not in ("http", "https")
+            or not target.hostname
+            or target.port == 0
+            or target.username is not None
+            or target.password is not None
+            or not target.path.startswith("/v1/")
+            or target.path == "/v1/"
+        ):
+            raise ValueError
+    except (ValueError, requests.RequestException):
+        print(
+            "error: --read-only-quote requires an HTTP(S) URL under /v1/ without URL credentials",
+            file=sys.stderr,
+        )
+        return 2
+
+    def require_success(reply, **_kwargs):
+        # Reject redirects before Requests reads their bodies to prepare a follow-up.
+        if reply.status_code != 200:
+            reply.close()
+            raise ValueError(f"quote endpoint returned HTTP {reply.status_code}")
+
+    endpoint = urlunsplit((target.scheme, target.netloc, QUOTE_ENDPOINT, "", ""))
+    try:
+        with requests.get(
+            endpoint, params={"method": method, "path": target.path},
+            timeout=30, allow_redirects=False, stream=True, hooks={"response": require_success},
+        ) as reply:
+            body = bytearray()
+            for chunk in reply.iter_content(chunk_size=64 * 1024):
+                if len(chunk) > MAX_QUOTE_RESPONSE_BYTES - len(body):
+                    raise ValueError("quote response exceeds 256 KiB")
+                body.extend(chunk)
+    except requests.RequestException as error:
+        print(f"error: read-only quote request failed ({type(error).__name__})", file=sys.stderr)
+        return 1
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+
+    try:
+        quote = json.loads(body)
+    except (ValueError, RecursionError):
+        print("error: quote endpoint returned invalid JSON", file=sys.stderr)
+        return 1
+    if not isinstance(quote, dict) or quote.get("method") != method or quote.get("path") != target.path:
+        print("error: quote response does not identify the requested method and path", file=sys.stderr)
+        return 1
+    accepts = quote.get("accepts")
+    requirements = select_option(accepts, network) if isinstance(accepts, list) else None
+    if requirements is None:
+        print("error: quote response has no payment option for the requested network", file=sys.stderr)
+        return 1
+    return print_quote(quote.get("x402Version"), requirements, json_only=True)
+
+
 def load_expected_quote(path: Path) -> dict:
     def unique_fields(pairs):
         fields = dict(pairs)
@@ -377,6 +447,11 @@ def main() -> int:
         help="write only the unsigned quote JSON to stdout",
     )
     quote_mode.add_argument(
+        "--read-only-quote",
+        action="store_true",
+        help="write quote JSON from the wrapper's quote endpoint without calling the paid URL",
+    )
+    quote_mode.add_argument(
         "--expect-quote",
         type=Path,
         metavar="FILE",
@@ -413,6 +488,11 @@ def main() -> int:
     args = parser.parse_args()
     if not 1 <= args.payment_timeout <= 3600:
         parser.error("--payment-timeout must be between 1 and 3600 seconds")
+
+    if args.read_only_quote:
+        if args.body is not None:
+            parser.error("--read-only-quote does not accept --body")
+        return read_only_quote(args.url, args.method, args.network)
 
     if args.quote_json:
         args.quote_only = True
