@@ -861,7 +861,7 @@ mod tests {
                 ),
             };
             for require_match in [false, true] {
-                let _ = RoutePrices::parse(&text, require_match, default_config(), Vec::new());
+                let _ = RoutePrices::parse(&text, require_match, default_config(), Vec::new(), false);
             }
         }
     }
