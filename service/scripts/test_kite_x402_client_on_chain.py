@@ -140,6 +140,25 @@ class ClientOnChainVerificationTests(unittest.TestCase):
         self.assertEqual(status, 0)
         verify.assert_not_called()
 
+    def test_chain_verification_rejects_quote_modes_before_http(self):
+        for mode in ("--read-only-quote", "--quote-only", "--quote-json"):
+            with self.subTest(mode=mode):
+                with (
+                    patch.object(sys, "argv", [
+                        "kite_x402_client.py", "--url", "http://localhost/v1/fixture",
+                        "--verify-on-chain", mode,
+                    ]),
+                    redirect_stderr(io.StringIO()) as errors,
+                    patch.object(client.requests.sessions.Session, "request") as send,
+                    patch.object(Account, "from_key") as load_key,
+                ):
+                    with self.assertRaises(SystemExit) as raised:
+                        client.main()
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn("--verify-on-chain requires a signed payment", errors.getvalue())
+                send.assert_not_called()
+                load_key.assert_not_called()
+
     def test_invalid_rpc_url_is_rejected_before_http(self):
         for url in ("http://example.com:0", "https://exa mple.com", "file:///tmp/rpc"):
             with self.subTest(url=url):

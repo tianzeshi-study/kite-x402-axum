@@ -1031,12 +1031,32 @@ needs no payer key and skips the `--max-usd` payment cap. Redirects, missing
 challenges, and invalid quotes return a nonzero status. Use a target and method
 you are prepared to invoke, since the request still reaches the target.
 
+For this Axum wrapper, use `--read-only-quote` to look up a configured price
+without calling the business endpoint. For example, with `POST /v1/report`
+configured on your wrapper:
+
+```bash
+python service/scripts/kite_x402_client.py --read-only-quote \
+  --url 'http://localhost:8402/v1/report' --method POST \
+  --network eip155:2368 > quote.json
+```
+
+The client sends one GET to `/.well-known/x402/quote` on the same origin with
+the target method and path. It omits the target query string, does not accept
+`--body`, and does not load a payer key or check the spending cap. If the
+quote endpoint is unavailable or rejects the query, the client exits with an
+error without calling the business endpoint. The quote reflects the wrapper's
+pricing configuration; it does not check whether the upstream implements the
+operation. Only use the saved file if the command succeeds and you have
+reviewed the terms.
+
 ### Pay only if the quote matches
 
-Save the selected quote to a new file with `--quote-json`. Review its network,
-token contract (`asset`), atomic amount, and recipient (`payTo`) before using
-the file to approve payment. Run both commands with the same URL, method, body,
-and network selection.
+Save the selected quote to a new file with `--read-only-quote` or
+`--quote-json`. Review its network, token contract (`asset`), atomic amount,
+and recipient (`payTo`) before using the file to approve payment. Use the same
+target URL, method, and network selection when paying, and supply the intended
+business request body separately.
 
 ```bash
 TARGET='http://localhost:8402/v1/forecast?latitude=52.52&longitude=13.41'
