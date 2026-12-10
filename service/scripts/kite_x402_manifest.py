@@ -256,10 +256,10 @@ def validate_service(path, validator, binary):
         # A template can match any single segment, but never a different depth.
         depth = max(path.count("/") for _, path in routes)
         unlisted = "/v1" + "/x" * depth
-        method = probes[0][0]
-        status, _ = request(port, method, unlisted)
-        if status != 404:
-            raise ManifestError(f"undeclared path {method} {unlisted} must return HTTP 404, got {status}")
+        for method in sorted({method for method, _ in routes}):
+            status, _ = request(port, method, unlisted)
+            if status != 404:
+                raise ManifestError(f"undeclared path {method} {unlisted} must return HTTP 404, got {status}")
 
 
 def fetch_deployed_json(origin, target, endpoint):

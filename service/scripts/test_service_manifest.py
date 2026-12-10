@@ -102,6 +102,35 @@ class ServiceManifestTests(unittest.TestCase):
         self.assertTrue(path.startswith("/v1/"))
         self.assertGreater(path.count("/"), max(route.count("/") for _, route in routes))
 
+    def test_binary_checks_unlisted_path_for_each_distinct_declared_method(self):
+        expected = catalog.expected_options(self.manifest, self.endpoint)
+        probes = [
+            ("GET", "/v1/forecast", expected),
+            ("GET", "/v1/elevation", expected),
+            ("POST", "/v1/report", expected),
+        ]
+        routes = {(method, target) for method, target, _ in probes}
+        unknown_requests = []
+
+        def respond(port, method, path):
+            if (method, path) in routes:
+                return 402, encode_challenge(expected)
+            if method == "OPTIONS":
+                return 404, None
+            unknown_requests.append((method, path))
+            return (405 if method == "POST" else 404), None
+
+        with (
+            patch.object(catalog, "load_manifest", return_value=(self.manifest, routes, probes)),
+            patch.object(catalog, "load_pricing", return_value={}),
+            patch.object(catalog, "running_service", return_value=nullcontext(8402)),
+            patch.object(catalog, "request", side_effect=respond),
+            self.assertRaisesRegex(catalog.ManifestError, r"undeclared path POST .*HTTP 404, got 405"),
+        ):
+            catalog.validate_service(SAMPLE, VALIDATOR, Path("unused"))
+        self.assertEqual([method for method, _ in unknown_requests], ["GET", "POST"])
+        self.assertEqual(unknown_requests[0][1], unknown_requests[1][1])
+
     def test_deployed_cli_compares_the_public_quote_without_invoking_the_route(self):
         self.manifest.update(status="testnet", base_url="https://catalog.example:8443")
         self.endpoint.update(path="/v1/reports/{id}", method="POST", example_request={
