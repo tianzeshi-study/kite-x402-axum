@@ -17,7 +17,8 @@ route, the checker sends an unpaid request using its method, path and example
 query. It compares the `402` challenge's payment options in order, including
 scheme, network, asset address, atomic amount and recipient. Example headers
 and body are documentation. The checker also expects HTTP 404 for an
-undeclared method and an undeclared path. It uses loopback and makes no payment.
+undeclared method and for an undeclared path under each distinct method in the
+manifest. It uses loopback and makes no payment.
 
 Quote addresses and USD prices in YAML. For Axum routes with additional payment
 choices, list their effective alternatives in `extra_payment_options`, in quote
@@ -48,3 +49,19 @@ Use the service directory name. The command sends a free `GET` to
 exits with code `1` and identifies the route if the deployed quote differs in
 option order, scheme, network, asset, amount or recipient, or if the quote
 endpoint fails. No wallet or local Axum binary is required.
+
+If the deployment should advertise every catalog operation to agents, enable
+the public discovery check:
+
+```sh
+python service/scripts/kite_x402_manifest.py --deployed YOUR_SERVICE_NAME --require-discovery
+```
+
+The checker reads `GET /.well-known/x402` once and requires every manifest
+method and concrete URL-encoded example path in its `routes` array. For a
+template, publish the path expanded from `example_request.path_params` in
+`X402_DISCOVERY_ROUTES`. Omit query parameters from the published path. Extra
+published routes are allowed. If a catalog route is missing, the command lists
+it and exits with code `1`. The command only requests public discovery and
+quotes. For deployments that publish selected operations, use `--deployed`
+on its own to check quotes.
