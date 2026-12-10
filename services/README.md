@@ -27,6 +27,24 @@ field declares a single payment option. For a route template like
 `"42"`. Both fields extend the upstream schema for Axum. The Open-Meteo example
 uses the upstream-compatible fields only.
 
+Generate the Axum payment settings after editing a manifest:
+
+```sh
+python service/scripts/kite_x402_manifest.py --generate-env open-meteo-weather
+```
+
+The command prints `PAY_TO`, `KITE_NETWORK`, strict route matching, and the
+per-route prices and payment options as dotenv assignments. It preserves route
+templates and explicitly configures each route's alternatives, so the routes
+do not inherit `EXTRA_PAYMENT_OPTIONS`. Review the output and replace the
+matching assignments in your service configuration. Keep existing upstream,
+discovery, and deployment settings. Draft manifests may contain a placeholder
+recipient; use a wallet you control before enabling payments.
+
+The generator validates the manifest without starting a service. Run the
+service's `--check-config` and the quote check below to validate the settings
+with Axum before deploying.
+
 Run the same check as the required CI job from the repository root. Use a Python
 virtual environment for the validator dependencies.
 
