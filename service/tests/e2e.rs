@@ -1385,6 +1385,8 @@ async fn settlement_queries_show_recent_and_hash_indexed_attempts() {
     assert_eq!(summary["status_counts"]["unconfirmed"], 1);
     assert_eq!(summary["status_counts"]["reported_success"], 1);
     assert_eq!(summary["status_counts"]["confirmed"], 0);
+    assert_eq!(summary["reported_success_volumes"], summary["volumes"]);
+    assert_eq!(summary["confirmed_volumes"], json!([]));
     assert_eq!(
         svc.http
             .get(format!("{recent_url}/id/1"))
@@ -1454,7 +1456,9 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     let rpc_url = format!("http://{}", rpc_listener.local_addr().unwrap());
     let chain_has_payment = Arc::new(AtomicBool::new(false));
     let rpc_unavailable = Arc::new(AtomicBool::new(false));
-    let rpc = Router::new().route("/", post(|State((has_payment, unavailable)): State<(Arc<AtomicBool>, Arc<AtomicBool>)>, Json(req): Json<Value>| async move {
+    let reported_mined = Arc::new(AtomicBool::new(false));
+    type RpcState = (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>);
+    let rpc = Router::new().route("/", post(|State((has_payment, unavailable, reported_mined)): State<RpcState>, Json(req): Json<Value>| async move {
         if unavailable.load(Ordering::SeqCst) {
             return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
         }
@@ -1466,10 +1470,15 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
         let method = req["method"].as_str().unwrap();
         let params = &req["params"];
         let visible = has_payment.load(Ordering::SeqCst);
+        let reported_nonce = [19, 21].into_iter().find(|nonce| params[0] == format!("0x{nonce:064x}"));
+        let reported_mined = reported_mined.load(Ordering::SeqCst);
         let first_nonce = format!("0x{:064x}", 17);
         let second_nonce = format!("0x{:064x}", 18);
         let second_tx = format!("0x{:064x}", 18);
-        let (nonce, tx) = if params[0]["topics"][2] == second_nonce || params[0] == second_tx {
+        let (nonce, tx) = if let Some(nonce) = reported_nonce {
+            let hash = format!("0x{nonce:064x}");
+            (hash.clone(), hash)
+        } else if params[0]["topics"][2] == second_nonce || params[0] == second_tx {
             (second_nonce, second_tx)
         } else {
             (first_nonce, TX_HASH.to_owned())
@@ -1477,9 +1486,11 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
         let event = json!({"address": asset, "topics": [USED, signer_topic, nonce],
             "removed": false, "transactionHash": tx, "blockHash": block_hash,
             "blockNumber": "0x111", "logIndex": "0x1"});
+        let token_amount = if reported_nonce == Some(21) { 1 } else { AMOUNT.parse::<u128>().unwrap() };
         let result = match method {
             "eth_chainId" => json!("0x940"),
             "eth_blockNumber" if visible => json!("0x130"),
+            "eth_blockNumber" if reported_mined => json!("0x11d"),
             "eth_blockNumber" => json!("0x110"),
             "eth_getLogs" if visible => {
                 assert_eq!(params[0]["address"], asset);
@@ -1490,15 +1501,20 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
                 json!([event])
             }
             "eth_getLogs" => json!([]),
-            "eth_getTransactionReceipt" if visible => json!({"transactionHash": tx,
+            "eth_getBlockByNumber" if reported_mined => {
+                assert_eq!(params, &json!(["0x111", false]));
+                json!({"number": "0x111", "hash": block_hash})
+            }
+            "eth_getTransactionReceipt" if visible || (reported_mined && reported_nonce.is_some()) => json!({"transactionHash": tx,
                 "blockHash": block_hash, "blockNumber": "0x111", "status": "0x1", "logs": [
                     event, {"address": asset, "topics": [TRANSFER, signer_topic, pay_to_topic],
-                    "data": format!("0x{:064x}", AMOUNT.parse::<u128>().unwrap())}
+                    "data": format!("0x{token_amount:064x}")}
                 ]}),
+            "eth_getTransactionReceipt" => Value::Null,
             _ => panic!("unexpected RPC method: {method}"),
         };
         (StatusCode::OK, Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result})))
-    })).with_state((Arc::clone(&chain_has_payment), Arc::clone(&rpc_unavailable)));
+    })).with_state((Arc::clone(&chain_has_payment), Arc::clone(&rpc_unavailable), Arc::clone(&reported_mined)));
     let rpc_task = tokio::spawn(async move { axum::serve(rpc_listener, rpc).await.unwrap() });
 
     let mocks = Mocks::start().await;
@@ -1838,6 +1854,76 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
         .unwrap();
     assert_eq!(summary["status_counts"]["reported_success"], 2);
     assert_eq!(summary["successful_count"], 4);
+    assert_eq!(
+        summary["reported_success_volumes"][0]["amount_atomic"],
+        "40000000000000000000"
+    );
+    assert_eq!(
+        summary["confirmed_volumes"][0]["amount_atomic"],
+        "40000000000000000000"
+    );
+    assert_eq!(
+        summary["volumes"][0]["amount_atomic"],
+        "80000000000000000000"
+    );
+
+    // Both hashes now have deep receipts. Mark one schedule NULL to exercise
+    // rows left behind by older versions and release the other retry lease.
+    reported_mined.store(true, Ordering::SeqCst);
+    let scheduled = sqlx::query(
+        "UPDATE kite_x402_settlement_v1 SET next_check_at = CASE WHEN transaction_hash = $1
+         THEN NULL ELSE NOW() END WHERE state = 'reported_success'",
+    )
+    .bind(&padded_hash)
+    .execute(&journal)
+    .await
+    .unwrap();
+    assert_eq!(scheduled.rows_affected(), 2);
+    let summary = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let summary = restarted
+                .http
+                .get(format!("{recent_url}/summary"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            if summary["status_counts"]["reported_success"] == 0 {
+                break summary;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(summary["status_counts"]["confirmed"], 3);
+    assert_eq!(summary["status_counts"]["transfer_mismatch"], 1);
+    assert_eq!(summary["successful_count"], 3);
+    assert_eq!(summary["failed_count"], 1);
+    assert_eq!(summary["reported_success_volumes"], json!([]));
+    assert_eq!(summary["confirmed_volumes"], summary["volumes"]);
+    assert_eq!(
+        summary["volumes"][0]["amount_atomic"],
+        "60000000000000000000"
+    );
+    for (hash, expected) in [
+        (format!("0x{:064x}", 19), "confirmed"),
+        (padded_hash, "transfer_mismatch"),
+    ] {
+        let entry = restarted
+            .http
+            .get(format!("{recent_url}/{}/{hash}", req.network))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(entry["status"], expected);
+        assert_eq!(entry["transaction"], hash);
+    }
 
     drop(restarted);
     journal.close().await;

@@ -19,6 +19,9 @@ ALTER TABLE kite_x402_settlement_v1
     ADD COLUMN IF NOT EXISTS settlement_started_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS kite_x402_settlement_v1_pending
     ON kite_x402_settlement_v1 (next_check_at, id) WHERE state = 'settling';
+CREATE INDEX IF NOT EXISTS kite_x402_settlement_v1_reconciliation_due
+    ON kite_x402_settlement_v1 (COALESCE(next_check_at, '-infinity'::timestamptz), id)
+    WHERE state IN ('settling', 'reported_success');
 CREATE INDEX IF NOT EXISTS kite_x402_settlement_v1_verifying
     ON kite_x402_settlement_v1 (lease_until, id) WHERE state = 'verifying';
 CREATE INDEX IF NOT EXISTS kite_x402_settlement_v1_transaction
