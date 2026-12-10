@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare catalog prices with a local Axum binary or a deployed Axum service."""
+"""Check catalog quotes and optionally check public discovery on a deployment."""
 
 import argparse
 import base64
@@ -32,11 +32,12 @@ PRICING_ENV = {
 }
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 QUOTE_PATH = "/.well-known/x402/quote"
-MAX_QUOTE_BYTES = 256 * 1024
+DISCOVERY_PATH = "/.well-known/x402"
+MAX_RESPONSE_BYTES = 256 * 1024
 
 
 class ManifestError(ValueError):
-    """The manifest, pricing configuration, or observed quote is invalid."""
+    """The manifest, pricing configuration, or service response is invalid."""
 
 
 class ManifestLoader(yaml.SafeLoader):
@@ -261,35 +262,64 @@ def validate_service(path, validator, binary):
             raise ManifestError(f"undeclared path {method} {unlisted} must return HTTP 404, got {status}")
 
 
-def deployed_quote(origin, method, path):
-    query = urlencode({"method": method, "path": path})
+def fetch_deployed_json(origin, target, endpoint):
     connection = HTTPSConnection(origin.hostname, origin.port, timeout=5)
     try:
-        connection.request("GET", f"{QUOTE_PATH}?{query}")
+        connection.request("GET", target)
         response = connection.getresponse()
         if response.status != 200:
-            raise ManifestError(f"quote endpoint returned HTTP {response.status}")
-        body = response.read(MAX_QUOTE_BYTES + 1)
+            raise ManifestError(f"{endpoint} endpoint returned HTTP {response.status}")
+        body = response.read(MAX_RESPONSE_BYTES + 1)
     finally:
         connection.close()
-    if len(body) > MAX_QUOTE_BYTES:
-        raise ManifestError("quote response exceeds 256 KiB")
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise ManifestError(f"{endpoint} response exceeds 256 KiB")
     try:
-        payload = json.loads(body)
+        return json.loads(body)
     except (ValueError, RecursionError):
-        raise ManifestError("quote endpoint returned invalid JSON") from None
+        raise ManifestError(f"{endpoint} endpoint returned invalid JSON") from None
+
+
+def deployed_quote(origin, method, path):
+    query = urlencode({"method": method, "path": path})
+    payload = fetch_deployed_json(origin, f"{QUOTE_PATH}?{query}", "quote")
     if not isinstance(payload, dict) or payload.get("method") != method or payload.get("path") != path:
         raise ManifestError("quote response does not identify the requested method and path")
     return payload
 
 
-def validate_deployed_service(path, validator):
+def check_discovery_routes(payload, expected):
+    if not isinstance(payload, dict):
+        raise ManifestError("discovery response must be an object")
+    routes = payload.get("routes", [])
+    if not isinstance(routes, list):
+        raise ManifestError("discovery routes must be an array")
+    published = set()
+    for index, route in enumerate(routes, start=1):
+        if not isinstance(route, dict) or not all(isinstance(route.get(key), str) for key in ("method", "path")):
+            raise ManifestError(f"discovery route {index} must contain a string method and path")
+        published.add((route["method"], route["path"]))
+    missing = expected - published
+    if missing:
+        pairs = ", ".join(f"{method} {path}" for method, path in sorted(missing))
+        raise ManifestError(f"missing routes in public discovery: {pairs}")
+
+
+def validate_deployed_service(path, validator, *, require_discovery=False):
     manifest, _, probes = load_manifest(path, validator)
     if manifest["status"] == "draft":
         raise ManifestError("deployed quote checks require a testnet or live manifest")
     origin = urlsplit(manifest["base_url"])
     if not origin.hostname or origin.port == 0:
         raise ManifestError("base_url must identify an HTTPS host with a valid port")
+    if require_discovery:
+        expected_routes = {(method, target.partition("?")[0]) for method, target, _ in probes}
+        try:
+            discovery = fetch_deployed_json(origin, DISCOVERY_PATH, "discovery")
+            check_discovery_routes(discovery, expected_routes)
+        except (ValueError, OSError, HTTPException) as error:
+            raise ManifestError(f"{DISCOVERY_PATH}: {error}") from error
+        print(f"{path.parent.name}: public discovery includes all {len(expected_routes)} catalog route(s)")
     for method, target, expected in probes:
         route_path = target.partition("?")[0]
         try:
@@ -304,7 +334,13 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--service-bin", type=Path, help="path to the built kite-x402-service binary")
     mode.add_argument("--deployed", metavar="SERVICE", help="check the named catalog service at its HTTPS base_url")
+    parser.add_argument(
+        "--require-discovery", action="store_true",
+        help="with --deployed, require all catalog example routes in public discovery",
+    )
     args = parser.parse_args()
+    if args.require_discovery and args.deployed is None:
+        parser.error("--require-discovery requires --deployed")
     schema = json.loads((ROOT / "schema/service.schema.json").read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
@@ -313,7 +349,7 @@ def main():
             parser.error("--deployed requires a catalog service name")
         path = ROOT / "services" / args.deployed / "service.yaml"
         try:
-            validate_deployed_service(path, validator)
+            validate_deployed_service(path, validator, require_discovery=args.require_discovery)
         except (OSError, ValueError, yaml.YAMLError) as error:
             print(f"{path.relative_to(ROOT)}: {error}", file=sys.stderr)
             return 1
