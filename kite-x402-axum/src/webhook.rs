@@ -90,7 +90,7 @@ pub struct WebhookDeliveryRecord {
     pub last_status_code: Option<u16>,
     /// Error message of the last attempt, if any.
     pub last_error: Option<String>,
-    /// Time of the last attempt in Unix milliseconds.
+    /// Completion time of the last attempt in Unix milliseconds; retry backoff starts here.
     pub last_attempt_ms: Option<u64>,
 }
 
@@ -303,8 +303,11 @@ async fn delivery_loop(
             let dispatcher = dispatcher.clone();
             let client = client.clone();
             attempts.spawn(async move {
+                // 取消清理与完成时钟分别覆盖占用生命周期和重试期限，不能二选一。
                 let _attempt = attempt;
-                dispatcher.deliver_record(&client, record, now_ms()).await;
+                dispatcher
+                    .deliver_record(&client, record, now_ms(), now_ms)
+                    .await;
             });
         }
         let result = if stopping {
@@ -689,18 +692,22 @@ impl WebhookDispatcher {
     /// time per dispatcher (a single background worker); concurrent
     /// callers could deliver the same record twice.
     pub async fn deliver_next(&self, client: &reqwest::Client) -> Option<WebhookDeliveryRecord> {
-        self.deliver_next_at(client, now_ms()).await
+        let started_at = now_ms();
+        let record = self.next_due(started_at)?;
+        self.deliver_record(client, record, started_at, now_ms)
+            .await
     }
 
-    /// Like [`Self::deliver_next`], with the current time supplied by the
-    /// caller so scheduling can be tested without sleeping.
+    /// Like [`Self::deliver_next`], using a fixed caller-supplied time for
+    /// scheduling, signing and result records so tests need not sleep.
+    /// Use `deliver_next` for runtime delivery with a live completion clock.
     pub async fn deliver_next_at(
         &self,
         client: &reqwest::Client,
         now_ms: u64,
     ) -> Option<WebhookDeliveryRecord> {
         let record = self.next_due(now_ms)?;
-        self.deliver_record(client, record, now_ms).await
+        self.deliver_record(client, record, now_ms, || now_ms).await
     }
 
     async fn deliver_record(
@@ -708,6 +715,7 @@ impl WebhookDispatcher {
         client: &reqwest::Client,
         record: WebhookDeliveryRecord,
         now_ms: u64,
+        completed_at: impl FnOnce() -> u64,
     ) -> Option<WebhookDeliveryRecord> {
         let timestamp_secs = now_ms / 1000;
 
@@ -745,16 +753,23 @@ impl WebhookDispatcher {
             }
         };
 
+        // 请求耗时不能抵扣失败后的退避期；签名仍使用请求发出前的时间。
+        // 显式时间接口注入固定时钟，保留原有可重复测试的调度与签名语义。
+        let finished_at = completed_at();
         match outcome {
-            Ok(status) => {
-                self.record_attempt_result_at(record.delivery_id, true, Some(status), None, now_ms)
-            }
+            Ok(status) => self.record_attempt_result_at(
+                record.delivery_id,
+                true,
+                Some(status),
+                None,
+                finished_at,
+            ),
             Err((status, message)) => self.record_attempt_result_at(
                 record.delivery_id,
                 false,
                 status,
                 Some(message),
-                now_ms,
+                finished_at,
             ),
         }
     }

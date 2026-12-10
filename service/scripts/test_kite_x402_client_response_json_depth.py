@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import requests
+from eth_account import Account
 
 import kite_x402_client as client
 
@@ -55,7 +56,7 @@ class SignedResponseDepthTests(unittest.TestCase):
         with (
             patch.object(sys, "argv", ["kite_x402_client.py", "--url", "http://localhost/v1/example"]),
             patch.dict(os.environ, {"X402_PRIVATE_KEY": "fixture", "X402_MAX_PAYMENT_USD": "1"}),
-            patch.object(client.Account, "from_key", return_value=SimpleNamespace(address=self.payer)),
+            patch.object(Account, "from_key", return_value=SimpleNamespace(address=self.payer)),
             patch.object(client, "build_payment_header", return_value=self.payment) as sign,
             patch.object(requests, "request", side_effect=[initial, signed_response]) as send,
             redirect_stdout(output), redirect_stderr(errors),

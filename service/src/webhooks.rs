@@ -321,4 +321,120 @@ mod tests {
         assert_eq!(cfg.max_retries, 2);
         assert_eq!(cfg.signing_secret.as_deref(), Some("0123456789abcdef"));
     }
+
+    // ---- randomized tests ---------------------------------------------------
+
+    use crate::test_util::Rng;
+
+    fn random_url_entry(rng: &mut Rng) -> String {
+        match rng.below(6) {
+            0 => format!("https://h{}.example/hook", rng.below(40)),
+            1 => format!(
+                "http://localhost:{}/h?token=SECRETTOKEN{}",
+                8000 + rng.below(5),
+                rng.below(3)
+            ),
+            2 => format!("HTTPS://H{}.EXAMPLE:443/Hook#frag", rng.below(40)),
+            3 => format!("ftp://h{}.example", rng.below(5)),
+            4 => rng.hostile_string(14),
+            _ => format!("https://u:SECRETPASS@h{}.example/", rng.below(3)),
+        }
+    }
+
+    /// Whatever the environment holds, the parser either refuses it or returns
+    /// settings that satisfy every documented limit; and error text never
+    /// repeats the (possibly secret) values it was given.
+    #[test]
+    fn random_environments_are_refused_or_yield_settings_within_every_limit() {
+        let mut rng = Rng::new(0x3E11);
+        let mut accepted = 0;
+        for round in 0..20_000 {
+            let mut pairs: Vec<(&str, String)> = Vec::new();
+            if rng.chance(8) {
+                let count = rng.index(20);
+                let list: Vec<String> = (0..count).map(|_| random_url_entry(&mut rng)).collect();
+                pairs.push((
+                    "WEBHOOK_URLS",
+                    list.join(if rng.chance(2) { "," } else { " , " }),
+                ));
+            }
+            if rng.chance(2) {
+                let secret = if rng.chance(2) {
+                    "0123456789abcdefSECRETVALUE".to_owned()
+                } else {
+                    rng.hostile_string(24)
+                };
+                pairs.push(("WEBHOOK_SECRET", secret));
+            }
+            if rng.chance(2) {
+                let retries = match rng.below(4) {
+                    0 => rng.below(30).to_string(),
+                    1 => rng.hostile_string(5),
+                    2 => format!("-{}", rng.below(5)),
+                    _ => "99999999999999999999".to_owned(),
+                };
+                pairs.push(("WEBHOOK_MAX_RETRIES", retries));
+            }
+            // WEBHOOK_URLS only half the time above; make it present more often.
+            if !pairs.iter().any(|(k, _)| *k == "WEBHOOK_URLS") && rng.chance(2) {
+                pairs.push(("WEBHOOK_URLS", random_url_entry(&mut rng)));
+            }
+
+            let map: std::collections::HashMap<&str, String> = pairs.iter().cloned().collect();
+            let result = WebhookSettings::from_lookup(|k| map.get(k).cloned());
+            match result {
+                Ok(None) => assert!(
+                    !map.contains_key("WEBHOOK_URLS") || map["WEBHOOK_URLS"].trim().is_empty(),
+                    "round {round}: URLs were silently ignored"
+                ),
+                Ok(Some(settings)) => {
+                    accepted += 1;
+                    assert!(
+                        !settings.urls.is_empty() && settings.urls.len() <= 16,
+                        "round {round}"
+                    );
+                    let unique: std::collections::HashSet<_> = settings.urls.iter().collect();
+                    assert_eq!(
+                        unique.len(),
+                        settings.urls.len(),
+                        "duplicate target survived"
+                    );
+                    for url in &settings.urls {
+                        let parsed = reqwest::Url::parse(url).expect("stored URLs parse");
+                        assert!(
+                            matches!(parsed.scheme(), "http" | "https")
+                                && parsed.host_str().is_some(),
+                            "{url}"
+                        );
+                        // Normalization is idempotent.
+                        assert_eq!(&parsed.to_string(), url);
+                    }
+                    if let Some(secret) = &settings.secret {
+                        assert!(secret.chars().count() >= MIN_SECRET_LEN, "round {round}");
+                    }
+                    assert!(settings.max_retries <= MAX_RETRIES_LIMIT, "round {round}");
+                }
+                Err(message) => {
+                    for secret in ["SECRETPASS", "SECRETTOKEN", "SECRETVALUE"] {
+                        assert!(
+                            !message.contains(secret),
+                            "round {round}: error leaks a value: {message}"
+                        );
+                    }
+                    for (key, value) in &pairs {
+                        if value.len() > 3 {
+                            assert!(
+                                !message.contains(value.as_str()),
+                                "round {round}: {key} value echoed: {message}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            accepted > 300,
+            "the generator must exercise the accepting path: {accepted}"
+        );
+    }
 }

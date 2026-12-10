@@ -8,6 +8,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `X402_DISCOVERY_ROUTES` lets operators list selected paid operations in
+  `/.well-known/x402`. Agents can send those method and path pairs to the route
+  quote endpoint.
+
 - `/.well-known/x402` now names the route quote endpoint (`quote.endpoint`,
   `quote.parameters`). The document only publishes default prices, so without
   this pointer an agent had to provoke a `402` on a paid route to learn what a
@@ -88,6 +92,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `X-RateLimit-Limit`. The header now reports the bucket capacity
   (`RATE_LIMIT_BURST`), which is the number `remaining` counts down from, on both
   admitted and `429` responses.
+- `service`: route prices were looked up by the raw request path, so with
+  `ROUTE_PRICES_REQUIRE_MATCH=false` (the default) a priced route could be called at
+  the default price through a spelling the upstream treats as the same resource, for
+  example `/v1/%70remium`, `/v1//premium` or `/v1/premium/` instead of `/v1/premium`.
+  Price lookup now canonicalizes the path (decodes escapes of unreserved characters,
+  upper-cases other escape hex digits, merges repeated slashes, ignores a trailing
+  slash); rule paths are canonicalized the same way. The path forwarded to the
+  upstream is unchanged. Case-sensitivity and encoded separators are unchanged.
 - `kite-x402-axum`: `SlidingWindowLimiter` panicked ("overflow when adding duration to
   instant") on the first rejected request when `window_duration` was large enough to
   overflow an `Instant` (for example `Duration::MAX`). The retry hint is now computed as

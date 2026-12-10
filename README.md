@@ -50,6 +50,16 @@ directly; it does not add startup validation or verify a real chain payment.
 
 ## Service manifests and quote checks
 
+### Optional verification cache
+
+The exported `VerificationCacheStore` is an opt-in in-memory helper; the default
+service does not use it to bypass facilitator verification. Each write reclaims
+expired records through an ordered index, rather than scanning all live records.
+Writes cost O(log n), plus O(k log n) for k expired records. Overwrite, zero TTL,
+snapshot ownership and clear semantics are unchanged. The index holds at most one
+deadline per live key; live records remain uncapped as before. This cache stores
+verification results, not proof of on-chain settlement or replay prevention.
+
 The [service catalog](services/README.md) documents published routes, sample
 requests, and USD prices. Its CI check starts the real Axum binary with each
 service's checked-in pricing configuration and compares every unpaid
@@ -75,6 +85,18 @@ Use ASCII letters, digits and underscores in placeholder names, starting with a
 letter or underscore. Placeholders must fill the entire segment. Paths are
 matched as URL-encoded strings, so a literal brace must be encoded as `%7B` or
 `%7D`. Query strings do not affect pricing.
+
+The proxy forwards the request path byte for byte, and many upstream servers
+treat several spellings as one resource, so price lookup first puts the request
+path in a canonical form: percent-escapes of unreserved characters are decoded
+(`/v1/%70remium` is `/v1/premium`), the hex digits of other escapes are
+upper-cased, repeated slashes are merged and a trailing slash is ignored
+(`/v1//premium/` is `/v1/premium`). Rule paths are canonicalized the same way, so
+two rules that differ only in spelling count as duplicates. Case still matters
+(`/v1/Premium` is a different path) and encoded separators (`%2f`, `%5c`) are left
+alone, because whether they separate segments depends on your upstream. If your
+upstream resolves paths in other ways that this does not cover, use
+`ROUTE_PRICES_REQUIRE_MATCH=true` so that only the listed paths can be paid for.
 
 An exact path rule takes priority over a matching template for the same method.
 Invalid rules, duplicate exact rules, and overlapping templates for the same
@@ -213,6 +235,10 @@ duplicates still receive `402`. Unpaid challenges and free health/diagnostic rou
 remain available. The retry header is a hint, not a guarantee that a slot becomes
 available after one second. Expired retained entries are reclaimed on admissions,
 at most 64 per admission; both storage and the expiry index are capacity-bounded.
+The requested key is checked first so an expired retained authorization is not
+misreported as a replay merely because it is behind the cleanup batch. Reclaiming
+that key uses one of the same 64 slots. Pending reservations and unrepresentable
+retention deadlines remain protected.
 
 This protection is local to one process, resets on restart, and ends after the
 retention TTL. It does not replace on-chain authorization checks, provide a shared
@@ -238,7 +264,12 @@ reconciliation command before retrying.
 
 The [Python test client](service/scripts/kite_x402_client.py) exits with `0`
 only after receiving a payment challenge and a successful HTTP response with a
-settlement receipt for the requested network and a nonempty transaction ID.
+settlement receipt for the requested network and a 32-byte transaction hash.
+Non-null optional `payer` and `amount` fields must match the original signed
+authorization. Payer comparison is case-insensitive; amounts accept surrounding
+whitespace and leading zeros as the server does. Missing or null fields retain
+legacy compatibility and do not provide additional evidence. These checks reject
+conflicting service reports; they do not verify the transaction on-chain.
 When the client reports an unconfirmed settlement, reconcile the original
 payment before signing another authorization.
 
@@ -252,6 +283,11 @@ removes it. When the cap is enabled, the client checks the network and token
 contract before using the configured precision for USDC.e on Kite mainnet
 or pieUSD on Kite testnet. It refuses to sign for other assets or for prices
 above the cap. Use `--quote-only` to inspect the quoted asset and atomic amount.
+
+For JSON requests, pass `--method POST --body '<JSON>'`. An explicit
+`--body 'null'` sends the JSON literal `null` with `Content-Type: application/json`
+on the initial request and the signed retry; omitting `--body` sends no body.
+Quote-only mode preserves the same body without loading a payer key or signing.
 
 ### Reconcile an uncertain Kite payment
 
@@ -323,6 +359,24 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 - **`GET /metrics/x402`**: JSON snapshot of the payment counters: requests, challenges issued, verification and settlement successes/failures, cumulative and mean settlement latency (ms) and the settlement success rate.
 - **`GET /metrics/prometheus`**: Both sets of counters in the Prometheus text exposition format (`text/plain; version=0.0.4`), for scraping. Payment counters are monotonic counters (`kite_x402_requests_total`, `kite_x402_challenges_total`, `kite_x402_verifications_total{result}`, `kite_x402_settlements_total{result}`, and `kite_x402_settlement_latency_milliseconds_sum` / `_count`); process figures are prefixed `kite_x402_service_`. Mean settlement latency is `rate(..._sum[5m]) / rate(..._count[5m])`. Like the other diagnostics routes it is free and unauthenticated, so keep it on an internal network or behind your proxy if the figures are sensitive.
 
+Set `X402_ROUTE_METRICS=true` to add
+`kite_x402_route_challenges_total{method,route}` and
+`kite_x402_route_settlements_total{method,route,result}` to the Prometheus
+endpoint. Labels use the methods and paths from `ROUTE_PRICES_USD`. For
+example, requests to `/v1/reports/42` and `/v1/reports/93` share the
+`/v1/reports/{id}` label. An exact rule takes precedence over a template.
+Requests using the default price contribute only to the service-wide counters.
+Quote lookups do not emit challenges. The metrics endpoint is unauthenticated,
+so restrict access at your proxy if configured route names are private.
+
+To see failed settlements per route over the last five minutes:
+
+```promql
+sum by (method, route) (
+  increase(kite_x402_route_settlements_total{result="failed"}[5m])
+)
+```
+
 ## Timeouts & Configuration
 
 | Variable | Default | Description |
@@ -333,13 +387,15 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
 | `PRICE_USD` | `0.001` | Default price per call in USD, e.g. `0.001` or `$0.001`. It may use at most the asset's decimals and must be an amount a uint256 can hold. |
 | `ROUTE_PRICES_USD` | Empty | Optional JSON array of [route price overrides](#pricing-by-route). |
 | `ROUTE_PRICES_REQUIRE_MATCH` | `false` | Accept only methods and paths in `ROUTE_PRICES_USD`; unmatched requests return `404` before payment processing. Requires at least one rule. Accepts `true` or `false`. |
+| `X402_ROUTE_METRICS` | `false` | Expose payment challenge and settlement counts for configured pricing rules in `/metrics/prometheus`. Accepts `true` or `false`. |
+| `X402_DISCOVERY_ROUTES` | Empty | Optional JSON array of concrete method/path pairs to list publicly in `/.well-known/x402`. Each pair must match a pricing rule. |
 | `EXTRA_PAYMENT_OPTIONS` | *(unset)* | Comma-separated default alternatives, e.g. `testnet:0.002,mainnet:$0.05`. A route rule can replace or disable them. |
 | `PORT` | `8402` | Port for the reverse proxy service (1..=65535; `0` is rejected at startup). |
 | `FACILITATOR_URL` | `https://facilitator.pieverse.io/v2` | Kite facilitator URL (retaining `/v2`). |
 | `UPSTREAM_TIMEOUT_MS` | `10000` | Upstream request timeout in milliseconds (100..=300000). |
 | `FACILITATOR_TIMEOUT_MS` | `30000` | Facilitator verification/settlement timeout in milliseconds (100..=300000). |
-| `UPSTREAM_AUTH_HEADER` | `Authorization` | Credential header injected into upstream calls. |
-| `UPSTREAM_AUTH_VALUE` | Empty | Upstream secret credential (redacted from logs). |
+| `UPSTREAM_AUTH_HEADER` | `Authorization` | Credential header injected into upstream calls; must be a valid header name when a credential is enabled. |
+| `UPSTREAM_AUTH_VALUE` | Empty | Upstream secret credential (redacted from logs); invalid header values and non-Unicode credential settings fail startup. Blank disables injection. |
 | `SERVICE_DESCRIPTION` | `Paid API access via Kite x402` | Resource description shown in the 402 challenge. |
 | `SHUTDOWN_TIMEOUT_SECONDS` | `30` | Bounded graceful-shutdown window in seconds (1..=86400). |
 | `CORS_ORIGIN` | Empty (disabled) | `*` for any origin, or a comma-separated allowlist; see [Browser CORS support](#browser-cors-support). |
@@ -384,9 +440,10 @@ cargo run --locked -p kite-x402-service -- --check-config
 ```
 
 The command checks the receiving address, Kite network, default and alternate
-prices, and route pricing rules. It applies the same strict matching and option
-inheritance rules as the service. Global prices must be valid even if every
-route overrides them, because `/.well-known/x402` publishes the default pricing.
+prices, route pricing rules, and public discovery routes. It applies the same
+strict matching and option inheritance rules as the service. Global prices
+must be valid even if every route overrides them, because `/.well-known/x402`
+publishes the default pricing.
 
 Exit code `0` confirms valid payment settings. Exit code `1` reports an invalid
 setting or route rule on stderr. This check runs offline without binding a port
@@ -400,6 +457,8 @@ The service and library use [`tracing`](https://crates.io/crates/tracing) for st
 JSON decoder diagnostics log only the error category and line/column, because a JSON type-error message can include rejected header values. Both `PAYMENT-SIGNATURE` and legacy `X-PAYMENT` use this decoder and keep the same rejection behavior.
 
 Facilitator transport, non-success HTTP and malformed-response diagnostics omit URL credentials and remote body values. `FacilitatorClient` Debug and the example service's facilitator startup metadata use an endpoint copy without userinfo, query or fragment. Request errors retain their classification and source while omitting the request URL. `FacilitatorError` Display/Debug preserve the operation, HTTP status or transport category without including the remote body; the resulting unavailable-payment errors also avoid copying those values into buyer responses. Display retains the local readiness capability diagnostic when it contains only the fixed message and valid CAIP-2 network identifiers, so missing-network configuration remains actionable. Decoder logs retain category, line/column and byte count. The public `BadResponse.body` remains available for explicit inspection and may contain sensitive data: review it before logging or forwarding it. These changes preserve verification retries, single-attempt settlement and receipt checks. They do not sanitize valid protocol reason strings, path segments, arbitrary caller/source-chain logs or third-party logs.
+
+The service startup event uses `upstream` with the existing safe `UpstreamConfig` Debug representation instead of a raw `upstream_url` string. It omits URL userinfo, query and fragment and redacts the configured auth value while retaining endpoint/path and non-secret configuration metadata. The complete URL and credentials still reach the upstream client; path segments and third-party logs remain outside this protection.
 
 The log level is configured via the standard `RUST_LOG` environment variable (defaults to `info` if unset):
 
@@ -493,7 +552,23 @@ The service exposes lightweight Kubernetes-compatible health endpoints outside t
   - `networks` and `assets` list the primary `KITE_NETWORK` first and then every network named in `EXTRA_PAYMENT_OPTIONS`, each once. An `assets` entry carries the token contract, its symbol and decimals, and the EIP-712 domain name and version the facilitator checks.
   - `price` is `PRICE_USD` and `extraPaymentOptions` mirrors `EXTRA_PAYMENT_OPTIONS`; the latter is absent when none is configured. Where the document and the 402 challenge both have a field, the key is the same.
   - `quote` names the endpoint described below and the two query parameters it takes, so an agent can resolve the price of a concrete operation without provoking a `402` on a paid route first. The endpoint is registered from the same constant the document publishes.
+  - `routes` lists the method and path pairs explicitly configured in `X402_DISCOVERY_ROUTES`. The field is omitted when the list is empty.
   - This document shows default prices. For a specific operation, query the route quote below.
+
+  To publish selected operations from the [pricing rules](#pricing-by-route),
+  set a list like this in the service environment:
+
+  ```dotenv
+  X402_DISCOVERY_ROUTES='[{"method":"GET","path":"/v1/forecast"},{"method":"GET","path":"/v1/reports/42"}]'
+  ```
+
+  Each pair must use an uppercase method and a concrete, URL-encoded path with
+  no query string. For a template such as `/v1/reports/{id}`, supply a public
+  example such as `/v1/reports/42`. Startup and `--check-config` reject invalid
+  pairs, duplicates, and pairs that do not match an explicit pricing rule.
+  Agents can pass either pair directly to the quote endpoint. This list
+  controls what discovery displays. Request admission still follows the
+  service's route and upstream authorization settings.
 
 - **`GET /.well-known/x402/quote`** returns the configured payment options for a supplied HTTP method and path. For example, request a quote for the `POST /v1/report` operation in [Pricing by route](#pricing-by-route):
 
@@ -559,6 +634,13 @@ each request times out after 10 seconds. Deliveries are at-least-once: make your
 receiver idempotent on `X-Kite-Delivery-Id`. Store and compare the full header
 as an opaque string. Before upgrading the sender, update receivers that parse
 it as an integer to accept both earlier numeric IDs and the new string IDs.
+
+The worker and SDK `deliver_next` start the retry delay after the HTTP attempt
+finishes, so a slow receiver does not consume its own backoff while the request
+is in flight. Delivery records' `last_attempt_ms` is the completion time; the
+request's signing timestamp is still captured before sending. The explicit-clock
+`deliver_next_at` API keeps the supplied time for scheduling, signing and result
+records to support deterministic tests.
 
 The queue lives in memory, and a full queue drops its oldest entries. During
 [graceful shutdown](#bounded-graceful-shutdown), the service finishes active and
@@ -678,6 +760,12 @@ The suite grows with every feature PR, so this README does not repeat test count
   `KITE_NETWORK`, unparseable or taken `PORT`) with their exit codes, and
   graceful shutdown on `SIGTERM` (an in-flight paid request is allowed to
   finish, and settle, before the process exits).
+
+The service process harness clears the inherited environment before applying
+each test's settings. On Windows it restores only `SystemRoot`, which the
+socket provider needs; host payment, database and credential settings remain
+excluded. A Windows subprocess regression supplies invalid host payment and
+database settings, then checks a real health request and mocked paid flow.
 
 For a faster inner loop, run just the library's unit + integration tests
 (skips compiling and spawning the service binary that `service/tests/e2e.rs`
@@ -912,12 +1000,21 @@ challenge and connection timeouts are 30 seconds. If the signed request times
 out, use the printed reconciliation command to check the original authorization
 before attempting another payment.
 
+The client exits successfully only with an HTTP 2xx response and a matching
+successful settlement receipt. An informational response such as HTTP 103 does
+not confirm that the paid operation completed, even if it includes a settlement
+header. Reconcile the original authorization before retrying; the client does
+not send another payment automatically.
+
 ### Inspect a route's payment quote
 
-With `eth-account` and `requests` installed, run the Python client against a
-running wrapper to read the price advertised for the target method and URL:
+With `requests` installed, run the Python client against a running wrapper
+to read the price advertised for the target method and URL. Quote-only mode
+does not import `eth-account`; install that additional dependency for signed
+payments. A missing signing dependency stops paid mode before any HTTP request:
 
 ```bash
+python -m pip install requests
 python service/scripts/kite_x402_client.py --quote-only \
   --url 'http://localhost:8402/v1/forecast?latitude=52.52&longitude=13.41' \
   --network eip155:2368
@@ -931,6 +1028,50 @@ Without `--network`, the client shows the first advertised option. The command
 needs no payer key and skips the `--max-usd` payment cap. Redirects, missing
 challenges, and invalid quotes return a nonzero status. Use a target and method
 you are prepared to invoke, since the request still reaches the target.
+
+For this Axum wrapper, use `--read-only-quote` to look up a configured price
+without calling the business endpoint. For example, with `POST /v1/report`
+configured on your wrapper:
+
+```bash
+python service/scripts/kite_x402_client.py --read-only-quote \
+  --url 'http://localhost:8402/v1/report' --method POST \
+  --network eip155:2368 > quote.json
+```
+
+The client sends one GET to `/.well-known/x402/quote` on the same origin with
+the target method and path. It omits the target query string, does not accept
+`--body`, and does not load a payer key or check the spending cap. If the
+quote endpoint is unavailable or rejects the query, the client exits with an
+error without calling the business endpoint. The quote reflects the wrapper's
+pricing configuration; it does not check whether the upstream implements the
+operation. Only use the saved file if the command succeeds and you have
+reviewed the terms.
+
+### Pay only if the quote matches
+
+Save the selected quote to a new file with `--read-only-quote` or
+`--quote-json`. Review its network, token contract (`asset`), atomic amount,
+and recipient (`payTo`) before using the file to approve payment. Use the same
+target URL, method, and network selection when paying, and supply the intended
+business request body separately.
+
+```bash
+TARGET='http://localhost:8402/v1/forecast?latitude=52.52&longitude=13.41'
+python service/scripts/kite_x402_client.py --quote-json \
+  --url "$TARGET" --network eip155:2368 > quote.json
+cat quote.json
+
+# After reviewing the quote, use your testnet payer via X402_PRIVATE_KEY.
+python service/scripts/kite_x402_client.py --expect-quote quote.json \
+  --url "$TARGET" --network eip155:2368 --max-usd 0.01
+```
+
+`--quote-json` writes one JSON object to stdout on success. With
+`--expect-quote`, the client requests a fresh quote and stops before signing
+if any of the four fields differ. The USD cap still applies. The file contains
+only the payment terms, so supply the intended request separately and use a
+quote file you have reviewed.
 
 ### Passport testnet release acceptance
 

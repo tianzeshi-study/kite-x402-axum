@@ -603,4 +603,149 @@ mod tests {
             "{err}"
         );
     }
+
+    // ---- randomized tests ---------------------------------------------------
+
+    use crate::test_util::Rng;
+
+    const DIGITS: &[char] = &['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+
+    /// Independent reference for 18-decimal assets, valid while the whole part
+    /// has at most 20 digits (so the result fits in `u128`).
+    fn reference_units(whole: &str, frac: &str) -> u128 {
+        let whole: u128 = if whole.is_empty() {
+            0
+        } else {
+            whole.parse().unwrap()
+        };
+        let mut frac = frac.to_owned();
+        while frac.len() < 18 {
+            frac.push('0');
+        }
+        whole * 10u128.pow(18) + frac.parse::<u128>().unwrap()
+    }
+
+    #[test]
+    fn price_parsing_matches_an_integer_reference_on_random_decimals() {
+        let mut rng = Rng::new(0xD1CE);
+        for round in 0..20_000 {
+            let whole_len = 1 + rng.index(20);
+            let whole = rng.string_from(DIGITS, whole_len);
+            let has_frac = rng.chance(2);
+            let frac_len = if has_frac { 1 + rng.index(18) } else { 0 };
+            let frac = rng.string_from(DIGITS, frac_len);
+            let mut text = if has_frac {
+                format!("{whole}.{frac}")
+            } else {
+                whole.clone()
+            };
+            if rng.chance(4) {
+                text = format!("${text}");
+            }
+            if rng.chance(4) {
+                text = format!("  {text}\t");
+            }
+
+            let expected = reference_units(&whole, &frac);
+            match KITE_TESTNET.parse_price(&text) {
+                Ok(amount) => {
+                    assert_ne!(
+                        expected, 0,
+                        "round {round}: {text:?} must be below one unit"
+                    );
+                    assert_eq!(
+                        amount.amount,
+                        expected.to_string(),
+                        "round {round}: {text:?}"
+                    );
+                    assert!(!amount.amount.starts_with('0'), "no leading zeros");
+                }
+                Err(KiteError::BelowOneUnit { .. }) => {
+                    assert_eq!(expected, 0, "round {round}: {text:?}");
+                }
+                Err(other) => panic!("round {round}: {text:?} rejected: {other}"),
+            }
+        }
+    }
+
+    #[test]
+    fn price_parsing_rejects_everything_that_is_not_a_plain_decimal() {
+        let mut rng = Rng::new(0xBAD);
+        for _ in 0..30_000 {
+            let text = rng.hostile_string(24);
+            let trimmed = text.trim();
+            let body = trimmed.strip_prefix('$').unwrap_or(trimmed);
+            let plain = !body.is_empty()
+                && body.chars().all(|c| c.is_ascii_digit() || c == '.')
+                && body.matches('.').count() <= 1
+                && !body.starts_with('.')
+                && !body.ends_with('.')
+                && body.chars().any(|c| c.is_ascii_digit());
+            let result = KITE_TESTNET.parse_price(&text);
+            if !plain {
+                assert!(
+                    matches!(result, Err(KiteError::InvalidPrice(_))),
+                    "{text:?} should be InvalidPrice, got {result:?}"
+                );
+            }
+        }
+        for bad in [
+            "１２", "1,5", "1e3", "0x10", "+1", "-1", "1_000", ".5", "5.", "..", "1..2", "$$1",
+            "$ 1", "1 2", "٣", "१", "1\u{0}",
+        ] {
+            assert!(
+                matches!(
+                    KITE_TESTNET.parse_price(bad),
+                    Err(KiteError::InvalidPrice(_))
+                ),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn price_parsing_has_exact_decimal_and_uint256_boundaries() {
+        // 19 decimals is one too many; 18 is fine.
+        assert!(matches!(
+            KITE_TESTNET.parse_price("0.0000000000000000001"),
+            Err(KiteError::TooManyDecimals { .. })
+        ));
+        assert_eq!(
+            KITE_TESTNET
+                .parse_price("0.000000000000000001")
+                .unwrap()
+                .amount,
+            "1"
+        );
+        assert!(matches!(
+            KITE_TESTNET.parse_price("0.000000000000000000"),
+            Err(KiteError::BelowOneUnit { .. })
+        ));
+
+        // The largest representable price is exactly 2^256 - 1 smallest units.
+        let max = MAX_UINT256_DECIMAL;
+        let (whole, frac) = max.split_at(max.len() - 18);
+        let exact = format!("{whole}.{frac}");
+        assert_eq!(KITE_TESTNET.parse_price(&exact).unwrap().amount, max);
+
+        let mut above = max.as_bytes().to_vec();
+        *above.last_mut().unwrap() += 1; // ...935 -> ...936
+        let above = String::from_utf8(above).unwrap();
+        let (whole, frac) = above.split_at(above.len() - 18);
+        assert!(matches!(
+            KITE_TESTNET.parse_price(&format!("{whole}.{frac}")),
+            Err(KiteError::AboveUint256 { .. })
+        ));
+        // Plenty of digits: still an error, never a panic or overflow.
+        assert!(matches!(
+            KITE_TESTNET.parse_price(&"9".repeat(500)),
+            Err(KiteError::AboveUint256 { .. })
+        ));
+        // Leading zeros do not count towards the size.
+        let padded = format!("{}{}", "0".repeat(300), "1");
+        assert_eq!(
+            KITE_TESTNET.parse_price(&padded).unwrap().amount,
+            format!("1{}", "0".repeat(18))
+        );
+    }
 }

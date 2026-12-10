@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    fmt::Write as _,
     sync::Arc,
 };
 
@@ -14,9 +15,12 @@ use kite_x402_axum::{
     kite::kite_chain_by_name,
     middleware::{x402_payment, x402_payment_multi, MultiPaymentConfig, PaymentConfig},
     payment_options::{requirements_all, PaymentOption},
+    PaymentMetrics,
 };
-use serde::{Deserialize, Deserializer};
+
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +50,7 @@ fn deserialize_extra_options<'de, D: Deserializer<'de>>(
 struct RoutePrice {
     primary: Arc<PaymentConfig>,
     extras: Option<Vec<PaymentOption>>,
+    metric_labels: Option<String>,
 }
 
 #[derive(Debug)]
@@ -95,6 +100,7 @@ impl RoutePrices {
         require_match: bool,
         default: Arc<PaymentConfig>,
         default_extras: Vec<PaymentOption>,
+        route_metrics: bool,
     ) -> Result<Self, String> {
         if !default_extras.is_empty() {
             let default_option = PaymentOption::new(default.chain, default.price_usd.clone());
@@ -128,7 +134,19 @@ impl RoutePrices {
                     return Err(invalid_path());
                 }
                 let segments = if rule.path.contains(['{', '}']) {
-                    Some(parse_path_pattern(&rule.path).ok_or_else(invalid_path)?)
+                    Some(
+                        parse_path_pattern(&rule.path)
+                            .ok_or_else(invalid_path)?
+                            .into_iter()
+                            // Same canonical form as the request side.
+                            .filter(|segment| segment.as_deref() != Some(""))
+                            .map(|segment| {
+                                segment.map(|literal| {
+                                    canonical_price_path(&format!("/{literal}"))[1..].to_owned()
+                                })
+                            })
+                            .collect::<Vec<_>>(),
+                    )
                 } else {
                     if !is_paid_path(&rule.path) {
                         return Err(invalid_path());
@@ -144,8 +162,16 @@ impl RoutePrices {
                     .extra_payment_options
                     .map(|extras| parse_extra_options(extras, index + 1))
                     .transpose()?;
+                let metrics = if route_metrics {
+                    default.metrics.as_ref().map(|aggregate| {
+                        Arc::new(PaymentMetrics::with_aggregate(Arc::clone(aggregate)))
+                    })
+                } else {
+                    default.metrics.clone()
+                };
                 let primary = Arc::new(PaymentConfig {
                     price_usd: rule.price,
+                    metrics,
                     ..default.as_ref().clone()
                 });
                 let effective_extras = extras.as_deref().unwrap_or(&default_extras);
@@ -158,7 +184,14 @@ impl RoutePrices {
                         &format!("rule {} payment options", index + 1),
                     )?;
                 }
-                let price = RoutePrice { primary, extras };
+                // The validated method and path exclude characters that need label escaping.
+                let metric_labels = (route_metrics && primary.metrics.is_some())
+                    .then(|| format!(r#"method="{method}",route="{}""#, rule.path));
+                let price = RoutePrice {
+                    primary,
+                    extras,
+                    metric_labels,
+                };
                 if let Some(segments) = segments {
                     let method_patterns = patterns.entry(method).or_default();
                     if method_patterns
@@ -172,7 +205,7 @@ impl RoutePrices {
                     }
                     method_patterns.push(RoutePattern { segments, price });
                 } else if overrides
-                    .entry(rule.path)
+                    .entry(canonical_price_path(&rule.path).into_owned())
                     .or_default()
                     .insert(method, price)
                     .is_some()
@@ -194,16 +227,60 @@ impl RoutePrices {
         Ok(prices)
     }
 
-    pub(super) fn advertised_networks(&self) -> Vec<&'static str> {
-        let routes = self.overrides.values().flat_map(HashMap::values).chain(
+    fn rules(&self) -> impl Iterator<Item = &RoutePrice> {
+        self.overrides.values().flat_map(HashMap::values).chain(
             self.patterns
                 .values()
                 .flatten()
                 .map(|pattern| &pattern.price),
-        );
+        )
+    }
+
+    pub(super) fn append_prometheus(&self, out: &mut String) {
+        let mut snapshots: Vec<_> = self
+            .rules()
+            .filter_map(|rule| {
+                let labels = rule.metric_labels.as_deref()?;
+                let metrics = rule.primary.metrics.as_ref()?;
+                Some((labels, metrics.snapshot()))
+            })
+            .collect();
+        if snapshots.is_empty() {
+            return;
+        }
+        snapshots.sort_unstable_by_key(|(labels, _)| *labels);
+        out.push_str(concat!(
+            "# HELP kite_x402_route_challenges_total Payment challenges issued per configured route.\n",
+            "# TYPE kite_x402_route_challenges_total counter\n",
+        ));
+        for (labels, snapshot) in &snapshots {
+            let _ = writeln!(
+                out,
+                "kite_x402_route_challenges_total{{{labels}}} {}",
+                snapshot.challenges_total
+            );
+        }
+        out.push_str(concat!(
+            "# HELP kite_x402_route_settlements_total Payment settlement attempts per configured route and result.\n",
+            "# TYPE kite_x402_route_settlements_total counter\n",
+        ));
+        for (labels, snapshot) in snapshots {
+            for (result, count) in [
+                ("success", snapshot.settlements_success),
+                ("failed", snapshot.settlements_failed),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "kite_x402_route_settlements_total{{{labels},result=\"{result}\"}} {count}"
+                );
+            }
+        }
+    }
+
+    pub(super) fn advertised_networks(&self) -> Vec<&'static str> {
         let mut networks = BTreeSet::from([self.default.chain.network]);
         let mut include_default_extras = !self.require_match;
-        for route in routes {
+        for route in self.rules() {
             if let Some(extras) = &route.extras {
                 networks.extend(extras.iter().map(|option| option.chain.network));
             } else {
@@ -218,6 +295,32 @@ impl RoutePrices {
 
     pub(super) fn has_overrides(&self) -> bool {
         !self.overrides.is_empty() || !self.patterns.is_empty()
+    }
+
+    pub(super) fn discovery_routes(&self, value: &str) -> Result<Vec<QuoteTarget>, String> {
+        if value.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let targets: Vec<QuoteTarget> = serde_json::from_str(value)
+            .map_err(|_| "expected a JSON array of method/path pairs")?;
+        let mut seen = HashSet::new();
+        for (index, target) in targets.iter().enumerate() {
+            let entry = index + 1;
+            let Some(method) = target.validated_method() else {
+                return Err(format!(
+                    "entry {entry} must specify an uppercase HTTP method and a concrete URL-encoded path under /v1/"
+                ));
+            };
+            if self.price_for(&method, &target.path).is_none() {
+                return Err(format!("entry {entry} must match a ROUTE_PRICES_USD rule"));
+            }
+            if !seen.insert((&target.method, &target.path)) {
+                return Err(format!(
+                    "entry {entry} duplicates an earlier method/path pair"
+                ));
+            }
+        }
+        Ok(targets)
     }
 
     fn resolve(
@@ -237,6 +340,8 @@ impl RoutePrices {
     }
 
     fn price_for(&self, method: &Method, path: &str) -> Option<&RoutePrice> {
+        let path = canonical_price_path(path);
+        let path = path.as_ref();
         self.overrides
             .get(path)
             .and_then(|methods| methods.get(method))
@@ -300,6 +405,77 @@ fn parse_extra_options(
         .collect()
 }
 
+/// The form of a path used **only to look up its price**.
+///
+/// The proxy forwards the request path byte for byte, and common upstream
+/// servers treat several spellings as the same resource: unreserved
+/// characters may be percent-encoded (`%70remium` is `premium`), repeated
+/// slashes are often merged, and a trailing slash is often ignored. If the
+/// price lookup compared raw bytes, `GET /v1/%70remium` would miss the rule for
+/// `/v1/premium` and be charged the default price for the premium resource.
+///
+/// Canonicalization therefore (1) decodes percent-escapes of unreserved
+/// characters (`A-Z a-z 0-9 - . _ ~`, RFC 3986 section 2.3), (2) upper-cases the
+/// hex digits of the escapes it keeps, (3) removes empty segments and (4) drops
+/// a trailing slash. Encoded separators (`%2f`, `%5c`) are deliberately kept
+/// as they are: whether they act as separators depends on the upstream.
+/// Case is significant, as it is for almost every upstream.
+fn canonical_price_path(path: &str) -> Cow<'_, str> {
+    let canonical_segment = |segment: &str| -> String {
+        let bytes = segment.as_bytes();
+        let mut out = String::with_capacity(segment.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit()
+            {
+                let value = (hex_value(bytes[i + 1]) << 4) | hex_value(bytes[i + 2]);
+                if value.is_ascii_alphanumeric() || matches!(value, b'-' | b'.' | b'_' | b'~') {
+                    out.push(char::from(value));
+                } else {
+                    out.push('%');
+                    out.push(char::from(bytes[i + 1].to_ascii_uppercase()));
+                    out.push(char::from(bytes[i + 2].to_ascii_uppercase()));
+                }
+                i += 3;
+            } else {
+                // `segment` is valid UTF-8; copy the whole character.
+                let ch = segment[i..]
+                    .chars()
+                    .next()
+                    .expect("index is on a char boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    };
+
+    let mut canonical = String::with_capacity(path.len());
+    for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+        canonical.push('/');
+        canonical.push_str(&canonical_segment(segment));
+    }
+    if canonical.is_empty() {
+        canonical.push('/');
+    }
+    if canonical == path {
+        Cow::Borrowed(path)
+    } else {
+        Cow::Owned(canonical)
+    }
+}
+
+fn hex_value(digit: u8) -> u8 {
+    match digit {
+        b'0'..=b'9' => digit - b'0',
+        b'a'..=b'f' => digit - b'a' + 10,
+        _ => digit - b'A' + 10,
+    }
+}
+
 fn is_paid_path(path: &str) -> bool {
     path.strip_prefix("/v1/")
         .is_some_and(|suffix| !suffix.is_empty())
@@ -354,11 +530,21 @@ fn is_encoded_path(path: &str) -> bool {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct QuoteTarget {
     method: String,
     path: String,
+}
+
+impl QuoteTarget {
+    fn validated_method(&self) -> Option<Method> {
+        let method = Method::from_bytes(self.method.as_bytes()).ok()?;
+        (method != "*"
+            && !self.method.bytes().any(|byte| byte.is_ascii_lowercase())
+            && is_paid_path(&self.path))
+        .then_some(method)
+    }
 }
 
 pub(super) async fn route_quote(
@@ -366,16 +552,9 @@ pub(super) async fn route_quote(
     Query(target): Query<QuoteTarget>,
 ) -> Response {
     let no_store = [(header::CACHE_CONTROL, "no-store")];
-    let method = Method::from_bytes(target.method.as_bytes());
-    let Ok(method) = method else {
+    let Some(method) = target.validated_method() else {
         return invalid_quote_target();
     };
-    if method == "*"
-        || target.method.bytes().any(|byte| byte.is_ascii_lowercase())
-        || !is_paid_path(&target.path)
-    {
-        return invalid_quote_target();
-    }
     let Some((config, extras)) = prices.resolve(&method, &target.path) else {
         return (no_store, super::not_found().await).into_response();
     };
@@ -469,7 +648,7 @@ mod tests {
     }
 
     fn parse(rules: &str) -> Result<RoutePrices, String> {
-        RoutePrices::parse(rules, false, default_config(), Vec::new())
+        RoutePrices::parse(rules, false, default_config(), Vec::new(), false)
     }
 
     #[test]
@@ -506,5 +685,336 @@ mod tests {
         assert!(prices
             .price_for(&Method::from_bytes(b"PURGE").unwrap(), "/v1/cache")
             .is_some());
+    }
+
+    // ---- randomized tests ---------------------------------------------------
+
+    use crate::test_util::Rng;
+    use serde_json::json;
+
+    /// A generated rule: an exact path or a one-wildcard template.
+    #[derive(Clone, Debug)]
+    struct GenRule {
+        method: &'static str,
+        /// `Some(literal)` or `None` for a `{id}` wildcard, per path segment.
+        segments: Vec<Option<&'static str>>,
+        price: String,
+    }
+
+    impl GenRule {
+        fn is_template(&self) -> bool {
+            self.segments.iter().any(Option::is_none)
+        }
+        fn path(&self) -> String {
+            let parts: Vec<&str> = self.segments.iter().map(|s| s.unwrap_or("{id}")).collect();
+            format!("/v1/{}", parts.join("/"))
+        }
+    }
+
+    const LITERALS: [&str; 3] = ["a", "b", "c"];
+
+    fn random_rule(rng: &mut Rng, number: usize) -> GenRule {
+        let len = 1 + rng.index(3);
+        GenRule {
+            method: ["GET", "POST"][rng.index(2)],
+            segments: (0..len)
+                .map(|_| {
+                    if rng.chance(3) {
+                        None
+                    } else {
+                        Some(LITERALS[rng.index(LITERALS.len())])
+                    }
+                })
+                .collect(),
+            // Distinct, valid prices so the winning rule can be identified.
+            price: format!("0.{:03}", number + 1),
+        }
+    }
+
+    /// Whether two templates of the same length could match one request path.
+    fn templates_overlap(a: &GenRule, b: &GenRule) -> bool {
+        a.segments.len() == b.segments.len()
+            && a.segments
+                .iter()
+                .zip(&b.segments)
+                .all(|(x, y)| match (x, y) {
+                    (Some(x), Some(y)) => x == y,
+                    _ => true,
+                })
+    }
+
+    #[test]
+    fn rule_sets_are_accepted_or_rejected_exactly_like_a_reference_and_price_the_right_route() {
+        let mut rng = Rng::new(0x9071);
+        let mut accepted = 0;
+        let mut rejected = 0;
+        for round in 0..1_500 {
+            let rules: Vec<GenRule> = (0..1 + rng.index(5))
+                .map(|i| random_rule(&mut rng, i))
+                .collect();
+
+            // Reference verdict, rule by rule.
+            let mut verdict_ok = true;
+            for (i, rule) in rules.iter().enumerate() {
+                let earlier = &rules[..i];
+                let clash = if rule.is_template() {
+                    earlier.iter().any(|e| {
+                        e.is_template() && e.method == rule.method && templates_overlap(e, rule)
+                    })
+                } else {
+                    earlier.iter().any(|e| {
+                        !e.is_template() && e.method == rule.method && e.segments == rule.segments
+                    })
+                };
+                if clash {
+                    verdict_ok = false;
+                    break;
+                }
+            }
+
+            let json_rules: Vec<_> = rules
+                .iter()
+                .map(|r| json!({"method": r.method, "path": r.path(), "price": r.price}))
+                .collect();
+            let parsed = parse(&serde_json::to_string(&json_rules).unwrap());
+            assert_eq!(
+                parsed.is_ok(),
+                verdict_ok,
+                "round {round}: {rules:?} -> {:?}",
+                parsed.as_ref().err()
+            );
+            let Ok(prices) = parsed else {
+                rejected += 1;
+                continue;
+            };
+            accepted += 1;
+
+            // Price lookups against a reference over a path space that includes
+            // empty segments, wrong case and extra/missing segments.
+            let method_pool = [Method::GET, Method::POST, Method::DELETE];
+            let segment_pool = ["a", "b", "c", "A", "", "d", "a%2Fb"];
+            for _ in 0..40 {
+                let method = &method_pool[rng.index(method_pool.len())];
+                let count = 1 + rng.index(4);
+                let segments: Vec<&str> = (0..count)
+                    .map(|_| segment_pool[rng.index(segment_pool.len())])
+                    .collect();
+                let path = format!("/v1/{}", segments.join("/"));
+
+                // Price lookup canonicalizes the request: empty segments (repeated
+                // or trailing slashes) do not count.
+                let canon: Vec<&str> = segments.iter().copied().filter(|s| !s.is_empty()).collect();
+                let canon_path = format!("/v1/{}", canon.join("/"));
+                let exact = rules.iter().find(|r| {
+                    !canon.is_empty()
+                        && !r.is_template()
+                        && r.method == method.as_str()
+                        && r.path() == canon_path
+                });
+                let template = || {
+                    rules.iter().find(|r| {
+                        r.is_template()
+                            && r.method == method.as_str()
+                            && r.segments.len() == canon.len()
+                            && r.segments.iter().zip(&canon).all(|(want, got)| match want {
+                                Some(literal) => literal == got,
+                                None => !got.is_empty(),
+                            })
+                    })
+                };
+                let expected = exact.or_else(template).map(|r| r.price.clone());
+                let got = prices
+                    .price_for(method, &path)
+                    .map(|p| p.primary.price_usd.clone());
+                assert_eq!(
+                    got, expected,
+                    "round {round}: {method} {path} with {rules:?}"
+                );
+            }
+        }
+        assert!(
+            accepted > 800 && rejected > 150,
+            "unbalanced: {accepted} accepted, {rejected} rejected"
+        );
+    }
+
+    #[test]
+    fn rule_parsing_never_panics_on_hostile_input() {
+        let mut rng = Rng::new(0x51AB);
+        let valid = r#"[{"method":"GET","path":"/v1/a/{id}","price":"0.01","extra_payment_options":[{"network":"mainnet","price":"0.02"}]}]"#;
+        for _ in 0..20_000 {
+            let text = match rng.below(4) {
+                0 => rng.hostile_string(60),
+                1 => {
+                    // One-character edit of a valid document.
+                    let mut chars: Vec<char> = valid.chars().collect();
+                    let at = rng.index(chars.len());
+                    chars[at] = rng.hostile_string(1).chars().next().unwrap_or('x');
+                    chars.into_iter().collect()
+                }
+                2 => valid[..rng.index(valid.len())].to_owned(),
+                _ => format!(
+                    r#"[{{"method":{:?},"path":{:?},"price":{:?}}}]"#,
+                    rng.hostile_string(8),
+                    format!("/v1/{}", rng.hostile_string(12)),
+                    rng.hostile_string(8)
+                ),
+            };
+            for require_match in [false, true] {
+                let _ =
+                    RoutePrices::parse(&text, require_match, default_config(), Vec::new(), false);
+            }
+        }
+    }
+
+    /// Whatever a rule accepts as a paid path must survive the checks the
+    /// request side applies to real paths: no dot segments, encoded or not.
+    #[test]
+    fn accepted_rule_paths_never_contain_dot_segments_or_encoding_tricks() {
+        let mut rng = Rng::new(0xD07);
+        let pieces = [
+            "a", ".", "..", "%2e", "%2E", "%2e%2e", "%2f", "%5c", "%zz", "%", "//", "{id}", "{",
+            "}", "?", "#", "é", " ", "*",
+        ];
+        for _ in 0..20_000 {
+            let count = 1 + rng.index(5);
+            let path = format!(
+                "/v1/{}",
+                (0..count)
+                    .map(|_| pieces[rng.index(pieces.len())])
+                    .collect::<Vec<_>>()
+                    .join("/")
+            );
+            let text =
+                serde_json::to_string(&json!([{"method": "GET", "path": path, "price": "0.01"}]))
+                    .unwrap();
+            if parse(&text).is_ok() {
+                for segment in path.split('/') {
+                    let decoded = segment.replace("%2e", ".").replace("%2E", ".");
+                    assert!(
+                        decoded != "." && decoded != "..",
+                        "dot segment accepted in {path:?}"
+                    );
+                }
+                assert!(
+                    !path.contains(['?', '#', '*', '\\', ' ', '"', '<', '>']),
+                    "{path:?}"
+                );
+            }
+        }
+    }
+
+    /// A route with a premium price must not be reachable at the default price
+    /// through an alias that an upstream server treats as the same resource.
+    #[test]
+    fn aliases_of_a_priced_path_are_charged_the_priced_amount() {
+        let prices = parse(
+            r#"[{"method":"GET","path":"/v1/premium","price":"0.50"},
+                {"method":"GET","path":"/v1/reports/{id}","price":"0.25"}]"#,
+        )
+        .unwrap();
+        let price = |path: &str| {
+            prices
+                .price_for(&Method::GET, path)
+                .map(|p| p.primary.price_usd.clone())
+        };
+        for alias in [
+            "/v1/premium",
+            "/v1/%70remium",
+            "/v1/p%72emium",
+            "/v1/%70%72%65%6d%69%75%6d",
+            "/v1//premium",
+            "/v1///premium",
+            "/v1/premium/",
+            "/v1/premium//",
+            "/v1//%70remium/",
+        ] {
+            assert_eq!(price(alias).as_deref(), Some("0.50"), "{alias}");
+        }
+        for alias in [
+            "/v1/reports/42",
+            "/v1/reports/%34%32",
+            "/v1/reports//42",
+            "/v1/reports/42/",
+            "/v1//reports/42//",
+        ] {
+            assert_eq!(price(alias).as_deref(), Some("0.25"), "{alias}");
+        }
+        // Not aliases: different case, different resource, encoded separators
+        // (left alone because their meaning depends on the upstream).
+        for other in [
+            "/v1/Premium",
+            "/v1/%50remium",
+            "/v1/premium2",
+            "/v1/premium%2f",
+            "/v1/a/premium",
+        ] {
+            assert_eq!(price(other), None, "{other}");
+        }
+    }
+
+    /// Pricing must be invariant under spellings an upstream treats as the same
+    /// resource: percent-encoded unreserved characters (any hex case), repeated
+    /// slashes and trailing slashes.
+    #[test]
+    fn price_lookup_is_invariant_under_equivalent_spellings() {
+        let mut rng = Rng::new(0xA11A5);
+        for round in 0..2_000 {
+            let rules: Vec<GenRule> = (0..1 + rng.index(5))
+                .map(|i| random_rule(&mut rng, i))
+                .collect();
+            let json_rules: Vec<_> = rules
+                .iter()
+                .map(|r| json!({"method": r.method, "path": r.path(), "price": r.price}))
+                .collect();
+            let Ok(prices) = parse(&serde_json::to_string(&json_rules).unwrap()) else {
+                continue;
+            };
+            for _ in 0..20 {
+                let method = if rng.chance(2) {
+                    Method::GET
+                } else {
+                    Method::POST
+                };
+                let count = 1 + rng.index(3);
+                let segments: Vec<&str> = (0..count)
+                    .map(|_| ["a", "b", "c", "d"][rng.index(4)])
+                    .collect();
+                let plain = format!("/v1/{}", segments.join("/"));
+
+                let mut alias = String::from("/v1");
+                for segment in &segments {
+                    for _ in 0..1 + rng.index(3) {
+                        alias.push('/');
+                    }
+                    for ch in segment.chars() {
+                        if rng.chance(2) {
+                            let escaped = format!("%{:02x}", ch as u32);
+                            alias.push_str(&if rng.chance(2) {
+                                escaped.to_uppercase()
+                            } else {
+                                escaped
+                            });
+                        } else {
+                            alias.push(ch);
+                        }
+                    }
+                }
+                for _ in 0..rng.index(3) {
+                    alias.push('/');
+                }
+
+                let price = |p: &str| {
+                    prices
+                        .price_for(&method, p)
+                        .map(|r| r.primary.price_usd.clone())
+                };
+                assert_eq!(
+                    price(&alias),
+                    price(&plain),
+                    "round {round}: {alias} vs {plain} with {rules:?}"
+                );
+            }
+        }
     }
 }

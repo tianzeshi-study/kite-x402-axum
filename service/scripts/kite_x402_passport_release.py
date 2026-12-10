@@ -3,6 +3,8 @@
 
 import argparse
 import base64
+from contextlib import closing
+from http.client import HTTPConnection, HTTPSConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -34,7 +36,7 @@ class AcceptanceError(ValueError):
 def decode_header(value, name):
     try:
         decoded = json.loads(base64.b64decode(value or "", validate=True))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         decoded = None
     if not isinstance(decoded, dict):
         raise AcceptanceError(f"invalid or missing {name}")
@@ -97,7 +99,7 @@ def passport_body(output):
         return details["parsed_response_body"]
     try:
         return json.loads(details.get("response_body", ""))
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         raise AcceptanceError("Passport did not return the expected JSON fixture") from None
 
 
@@ -198,13 +200,15 @@ class CaptureHandler(FixtureHandler):
             if nonce and response.status_code == 200:
                 settlement = decode_header(response_headers["PAYMENT-RESPONSE"], "PAYMENT-RESPONSE")
                 receipt = checked_receipt(settlement, self.server.payer)
+                # 先完成JSON解析和序列化；失败时保留首次尝试锁，不创建空的付款证据文件。
+                capture = json.dumps({
+                    "probe": self.server.probe, "payer": self.server.payer, "pay_to": self.server.pay_to,
+                    "nonce": nonce, "payment_response": receipt, "service_response": response.json(),
+                })
                 with self.server.capture.open("x", encoding="utf-8") as output:
-                    json.dump({
-                        "probe": self.server.probe, "payer": self.server.payer, "pay_to": self.server.pay_to,
-                        "nonce": nonce, "payment_response": receipt, "service_response": response.json(),
-                    }, output)
+                    output.write(capture)
             self.reply(response.status_code, response.content, response_headers)
-        except (ValueError, OSError, requests.RequestException) as error:
+        except (ValueError, OSError, requests.RequestException, RecursionError) as error:
             # Do not print the incoming signature, request headers, or Passport session data.
             print(f"Fixture request failed ({type(error).__name__})", file=sys.stderr, flush=True)
             self.reply(502 if nonce else 400)
@@ -277,8 +281,71 @@ def serve(args):
                     upstream.shutdown()
 
 
+def probe_response(target, timeout, label):
+    connection = HTTPSConnection if target.scheme == "https" else HTTPConnection
+    try:
+        with closing(connection(target.hostname, target.port, timeout=timeout)) as client:
+            client.request("GET", target.path)
+            with client.getresponse() as response:
+                return response.status, response.getheader("PAYMENT-REQUIRED")
+    except (HTTPException, OSError, ValueError) as error:
+        raise AcceptanceError(f"{label} request failed ({type(error).__name__})") from None
+
+
+def preflight(url, pay_to, axum_port):
+    try:
+        public = urlsplit(url)
+        valid_url = (
+            public.scheme == "https" and public.hostname and public.username is None
+            and public.port != 0 and not public.query and not public.fragment
+            and re.fullmatch(r"/v1/passport-release-[0-9a-f]{32}", public.path)
+        )
+    except ValueError:
+        valid_url = False
+    if not valid_url:
+        raise AcceptanceError("--url must be the public HTTPS fixture URL printed by serve")
+    pay_to = address(pay_to, "pay-to")
+    if not 1 <= axum_port <= 65535:
+        raise AcceptanceError("--axum-port must be between 1 and 65535")
+
+    status, header = probe_response(public, 10, "public fixture")
+    if status != 402:
+        raise AcceptanceError(f"public fixture returned HTTP {status}, expected 402")
+    try:
+        quote = decode_header(header, "public fixture PAYMENT-REQUIRED")
+    except RecursionError:
+        raise AcceptanceError("public fixture PAYMENT-REQUIRED exceeds the JSON nesting limit") from None
+
+    accepts = quote.get("accepts")
+    if (
+        quote.get("x402Version") != 2 or not isinstance(accepts, list)
+        or len(accepts) != 1 or not isinstance(accepts[0], dict)
+    ):
+        raise AcceptanceError("public fixture must offer exactly one x402 v2 payment option")
+    option = accepts[0]
+    for field, actual, expected in (
+        ("scheme", option.get("scheme"), "exact"),
+        ("network", option.get("network"), NETWORK),
+        ("asset", hex_field(option.get("asset"), 20), ASSET),
+        ("amount", option.get("amount"), str(AMOUNT)),
+        ("payTo", hex_field(option.get("payTo"), 20), pay_to),
+    ):
+        if actual != expected:
+            raise AcceptanceError(f"public fixture quote has an unexpected {field}")
+
+    # Axum 发布夹具的 facilitator 请求超时为 30 秒，预检给它留出返回状态的时间。
+    local = urlsplit(f"http://127.0.0.1:{axum_port}/readyz")
+    status, _ = probe_response(local, 35, "local Axum /readyz")
+    if status != 200:
+        raise AcceptanceError(f"local Axum /readyz returned HTTP {status}, expected 200")
+
+
 def read_object(path):
-    obj = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        obj = json.loads(path.read_text(encoding="utf-8"))
+    except RecursionError:
+        # 本地捕获同样可能来自不可信输入，错误信息只给文件名而不回显内容。
+        raise AcceptanceError(f"JSON nesting exceeds the decoder limit in {path.name}") from None
     if not isinstance(obj, dict):
         raise AcceptanceError(f"expected a JSON object in {path.name}")
     return obj
@@ -295,6 +362,10 @@ def main(argv=None):
     fixture_cmd.add_argument("--port", type=int, default=8404)
     fixture_cmd.add_argument("--axum-port", type=int, default=8402)
     fixture_cmd.add_argument("--capture", required=True, type=Path)
+    preflight_cmd = subcommands.add_parser("preflight", help="check the public quote and local readiness before paying")
+    preflight_cmd.add_argument("--url", required=True)
+    preflight_cmd.add_argument("--pay-to", required=True)
+    preflight_cmd.add_argument("--axum-port", type=int, default=8402)
     record_cmd = subcommands.add_parser("record", help="extract a small release proof from the two local captures")
     record_cmd.add_argument("--capture", required=True, type=Path)
     record_cmd.add_argument("--passport-output", required=True, type=Path)
@@ -306,6 +377,9 @@ def main(argv=None):
     try:
         if args.command == "serve":
             serve(args)
+        elif args.command == "preflight":
+            preflight(args.url, args.pay_to, args.axum_port)
+            print(f"Preflight passed: public {NETWORK} quote and local Axum /readyz are ready.")
         else:
             if args.command == "record":
                 evidence = read_object(args.capture)
