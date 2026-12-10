@@ -1073,6 +1073,29 @@ if any of the four fields differ. The USD cap still applies. The file contains
 only the payment terms, so supply the intended request separately and use a
 quote file you have reviewed.
 
+### Read a payment result in automation
+
+Use `--payment-json` with the signed client command to save a payment summary
+without parsing progress messages:
+
+```bash
+python service/scripts/kite_x402_client.py --payment-json --expect-quote quote.json \
+  --url "$TARGET" --network eip155:2368 --max-usd 0.01 > payment.json
+```
+
+On exit code zero, stdout contains one JSON object with `httpStatus` (an
+integer), `transaction` (the reported transaction hash), and the selected
+terms `network`, `asset`, `amount` (a decimal string in atomic token units),
+and `payTo`. This mode omits the business response body and raw payment headers.
+The summary requires HTTP 2xx and a matching settlement receipt reported by
+the service; it does not independently verify the transaction on chain.
+
+On a payment failure, stdout is empty and diagnostics go to stderr. If the
+signed request was attempted, use the reconciliation command printed on
+stderr before trying again. An empty result does not mean you were not charged.
+The client sends no additional paid request in this mode. Omit
+`--payment-json` to see the usual human-readable output and response body.
+
 ### Passport testnet release acceptance
 
 The `Release` workflow checks a pushed version tag. To publish it, manually
