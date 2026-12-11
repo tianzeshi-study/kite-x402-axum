@@ -815,7 +815,10 @@ def main() -> int:
             "network": requirements["network"],
             "asset": requirements["asset"],
             "amount": str(authorization["value"]),
+            "payer": authorization["from"],
             "payTo": authorization["to"],
+            # 授权身份随摘要一起输出，调用方才能重建 stderr 上打印的对账命令。
+            "nonce": authorization["nonce"],
         }))
     return 0
 
