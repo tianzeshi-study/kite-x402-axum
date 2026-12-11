@@ -71,6 +71,8 @@ pub(crate) struct QuerySummary {
     #[serde(flatten)]
     pub(crate) totals: LedgerSummary,
     pub(crate) status_counts: StatusCounts,
+    pub(crate) reported_success_volumes: Vec<SettlementVolume>,
+    pub(crate) confirmed_volumes: Vec<SettlementVolume>,
 }
 
 impl Attempt {
@@ -233,6 +235,8 @@ impl DurableStore {
         let rows = sqlx::query(
             "SELECT network, asset, \
              (SUM(amount_atomic) FILTER (WHERE state IN ('reported_success', 'confirmed')))::text AS amount, \
+             (SUM(amount_atomic) FILTER (WHERE state = 'reported_success'))::text AS reported_amount, \
+             (SUM(amount_atomic) FILTER (WHERE state = 'confirmed'))::text AS confirmed_amount, \
              COUNT(*) FILTER (WHERE state = 'executing') AS executing, \
              COUNT(*) FILTER (WHERE state = 'settling') AS settling, \
              COUNT(*) FILTER (WHERE state = 'reported_success') AS reported_success, \
@@ -245,6 +249,8 @@ impl DurableStore {
         ).fetch_all(&self.pool).await?;
         let mut volumes = Vec::with_capacity(rows.len());
         let mut status_counts = StatusCounts::default();
+        let mut reported_success_volumes = Vec::new();
+        let mut confirmed_volumes = Vec::new();
         for row in rows {
             status_counts.executing += row.try_get::<i64, _>("executing")?.unsigned_abs();
             status_counts.settling += row.try_get::<i64, _>("settling")?.unsigned_abs();
@@ -256,12 +262,18 @@ impl DurableStore {
             status_counts.canceled += row.try_get::<i64, _>("canceled")?.unsigned_abs();
             status_counts.transfer_mismatch +=
                 row.try_get::<i64, _>("transfer_mismatch")?.unsigned_abs();
-            if let Some(amount) = row.try_get::<Option<String>, _>("amount")? {
-                volumes.push(SettlementVolume {
-                    network: row.try_get("network")?,
-                    asset: row.try_get("asset")?,
-                    amount_atomic: amount,
-                });
+            for (column, target) in [
+                ("amount", &mut volumes),
+                ("reported_amount", &mut reported_success_volumes),
+                ("confirmed_amount", &mut confirmed_volumes),
+            ] {
+                if let Some(amount) = row.try_get::<Option<String>, _>(column)? {
+                    target.push(SettlementVolume {
+                        network: row.try_get("network")?,
+                        asset: row.try_get("asset")?,
+                        amount_atomic: amount,
+                    });
+                }
             }
         }
         Ok(QuerySummary {
@@ -273,14 +285,19 @@ impl DurableStore {
                     + status_counts.transfer_mismatch,
             },
             status_counts,
+            reported_success_volumes,
+            confirmed_volumes,
         })
     }
 
     async fn claim(&self) -> Result<Option<Attempt>, sqlx::Error> {
+        // A NULL schedule denotes a successful receipt recorded by an older version.
         let sql = format!(
             "UPDATE kite_x402_settlement_v1 SET next_check_at = NOW() + INTERVAL '90 seconds' \
-             WHERE id = (SELECT id FROM kite_x402_settlement_v1 WHERE state = 'settling' AND next_check_at <= NOW() \
-                         ORDER BY next_check_at, id LIMIT 1 FOR UPDATE SKIP LOCKED) \
+             WHERE id = (SELECT id FROM kite_x402_settlement_v1 \
+                         WHERE state IN ('settling', 'reported_success') \
+                         AND COALESCE(next_check_at, '-infinity'::timestamptz) <= NOW() \
+                         ORDER BY COALESCE(next_check_at, '-infinity'::timestamptz), id LIMIT 1 FOR UPDATE SKIP LOCKED) \
              RETURNING {COLUMNS}"
         );
         sqlx::query(&sql)
@@ -292,6 +309,34 @@ impl DurableStore {
     }
 
     async fn reconcile_one(&self, attempt: Attempt) -> Result<(), SettlementStorageError> {
+        if attempt.state == "reported_success" {
+            self.reconcile_reported(&attempt).await
+        } else {
+            self.reconcile_scan(&attempt).await
+        }
+    }
+
+    async fn reconcile_reported(&self, attempt: &Attempt) -> Result<(), SettlementStorageError> {
+        let transaction = attempt.transaction.as_deref().ok_or_else(|| {
+            SettlementStorageError("Reported settlement has no transaction hash".into())
+        })?;
+        let state = self
+            .rpc
+            .check_reported(&attempt.payment, transaction)
+            .await
+            .inspect_err(|_| {
+                self.rpc_scan_errors.fetch_add(1, Ordering::Relaxed);
+            })?;
+        if let Some(state) = state {
+            sqlx::query(
+                "UPDATE kite_x402_settlement_v1 SET state = $2, updated_at = NOW(), next_check_at = NULL \
+                 WHERE id = $1 AND state = 'reported_success' AND transaction_hash = $3",
+            ).bind(attempt.id).bind(state).bind(transaction).execute(&self.pool).await.map_err(storage_error)?;
+        }
+        Ok(())
+    }
+
+    async fn reconcile_scan(&self, attempt: &Attempt) -> Result<(), SettlementStorageError> {
         let Some(from) = attempt.scan_from else {
             return Ok(());
         };
@@ -447,7 +492,7 @@ impl SettlementStore for DurableStore {
         let updated = sqlx::query(
             "UPDATE kite_x402_settlement_v1 SET state = CASE WHEN $2 THEN 'reported_success' ELSE state END, \
              transaction_hash = $3, updated_at = NOW(), \
-             next_check_at = CASE WHEN $2 THEN NULL ELSE NOW() END WHERE id = $1 AND state = 'settling'",
+             next_check_at = NOW() WHERE id = $1 AND state = 'settling'",
         ).bind(id).bind(record.success).bind(&tx)
             .execute(&self.pool).await.map_err(storage_error)?;
         if updated.rows_affected() == 1 || !record.success {

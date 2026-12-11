@@ -392,7 +392,7 @@ sum by (method, route) (
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PAY_TO` | Required | Receiving wallet address on Kite (`0x` plus 40 hex characters). |
-| `UPSTREAM_URL` | Required | Protected upstream origin URL. |
+| `UPSTREAM_URL` | Required | Protected upstream `http` or `https` URL; other values stop startup. |
 | `KITE_NETWORK` | `mainnet` | `mainnet` or `testnet`. |
 | `PRICE_USD` | `0.001` | Default price per call in USD, e.g. `0.001` or `$0.001`. It may use at most the asset's decimals and must be an amount a uint256 can hold. |
 | `ROUTE_PRICES_USD` | Empty | Optional JSON array of [route price overrides](#pricing-by-route). |
@@ -887,8 +887,13 @@ each status. In PostgreSQL mode `failed_count` counts `upstream_failed`,
 `failed_count` retains its original meaning and counts all `unconfirmed`
 records. Use `status_counts.confirmed` for the count backed by chain proof.
 `successful_count` and `volumes` include both `reported_success` and
-`confirmed`. Every `volumes` entry has `network`, `asset` and a decimal
-`amount_atomic` string in that token's atomic units.
+`confirmed`. Use `reported_success_volumes` for accepted facilitator receipts
+awaiting chain verification and `confirmed_volumes` for chain-confirmed volume.
+Each array groups amounts by `network` and `asset` and uses a decimal
+`amount_atomic` string in that token's atomic units. A confirmation moves the
+amount between the two arrays without changing the combined total. Memory mode
+reports all successful volume in `reported_success_volumes` and returns an empty
+`confirmed_volumes` array.
 
 ### Durable settlement and automatic reconciliation
 
@@ -910,13 +915,20 @@ facilitator response returns `402` with `settlement_outcome_unconfirmed`.
 
 The service stores a chain scan starting block and commits the settlement
 intent before calling `/settle`. Each replica can run the read-only worker.
-It resumes from the saved block, checks the authorization event and its
-matching transfer in the receipt, and waits for 12 more blocks before
-resolving an attempt. Newly visible events can take longer to appear in the
-query while a worker lease expires or RPC calls recover. Use a trusted RPC
-endpoint with historical log access if the default endpoints do not cover
-an outage. Missing or inconsistent proof leaves the attempt pending. The
-worker never resubmits payment.
+For `settling` attempts it resumes from the saved block and checks the
+matching authorization event and transfer in the receipt. A valid facilitator
+success still releases the upstream response immediately. The worker checks
+`reported_success` attempts by their saved transaction hash, including rows
+recorded by older versions. It checks that the RPC's canonical block at that
+height matches the receipt's block hash. Both paths wait for 12 blocks after
+the receipt block before resolving an attempt.
+
+Missing, shallow, or inconsistent RPC evidence leaves the attempt pending for
+retry. A sufficiently deep canonical receipt that reverted or does not prove
+the expected payment moves a reported success to `transfer_mismatch` (or
+`canceled` if it proves cancellation). These entries no longer count towards
+successful volume. Use a trusted RPC endpoint with historical logs and receipts
+if the default endpoints do not cover an outage. The worker never resubmits payment.
 
 Supplied receipt-log indices must be valid JSON-RPC quantities. When the
 matching transfer provides an index, it must immediately follow the
@@ -931,9 +943,9 @@ The durable query adds an `id` and these statuses:
 | `executing` | The handler started. Check the upstream outcome if this stays unchanged after restart. |
 | `upstream_failed` | The handler returned an error and the service skipped settlement. |
 | `settling` | The attempt awaits a valid receipt or chain proof. Query results include the reconciliation fields. |
-| `reported_success` | The service accepted the facilitator's success receipt. |
+| `reported_success` | The service accepted the facilitator's success receipt and chain verification is pending. |
 | `confirmed` | The worker verified the authorization and matching on-chain transfer. |
-| `canceled` / `transfer_mismatch` | The authorization was canceled or used without the expected transfer. |
+| `canceled` / `transfer_mismatch` | The chain proved cancellation, or the receipt failed to prove the expected payment. |
 
 The database retains execution fences and settlement history across restarts.
 Back it up and monitor pending attempts and storage growth. Existing
@@ -1085,6 +1097,29 @@ python service/scripts/kite_x402_client.py --expect-quote quote.json \
 if any of the four fields differ. The USD cap still applies. The file contains
 only the payment terms, so supply the intended request separately and use a
 quote file you have reviewed.
+
+### Read a payment result in automation
+
+Use `--payment-json` with the signed client command to save a payment summary
+without parsing progress messages:
+
+```bash
+python service/scripts/kite_x402_client.py --payment-json --expect-quote quote.json \
+  --url "$TARGET" --network eip155:2368 --max-usd 0.01 > payment.json
+```
+
+On exit code zero, stdout contains one JSON object with `httpStatus` (an
+integer), `transaction` (the reported transaction hash), and the selected
+terms `network`, `asset`, `amount` (a decimal string in atomic token units),
+and `payTo`. This mode omits the business response body and raw payment headers.
+The summary requires HTTP 2xx and a matching settlement receipt reported by
+the service; it does not independently verify the transaction on chain.
+
+On a payment failure, stdout is empty and diagnostics go to stderr. If the
+signed request was attempted, use the reconciliation command printed on
+stderr before trying again. An empty result does not mean you were not charged.
+The client sends no additional paid request in this mode. Omit
+`--payment-json` to see the usual human-readable output and response body.
 
 ### Passport testnet release acceptance
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check catalog quotes and optionally check public discovery on a deployment."""
+"""Check catalog quotes and discovery, or generate Axum payment configuration."""
 
 import argparse
 import base64
@@ -26,6 +26,7 @@ ASSETS = {
     "eip155:2366": ("0x7ab6f3ed87c42ef0adb67ed95090f8bf5240149e", 6),
     "eip155:2368": ("0x38129cf4ce5e183eff248f42a7d345bb1b47621a", 18),
 }
+NETWORK_NAMES = {"eip155:2366": "mainnet", "eip155:2368": "testnet"}
 PRICING_ENV = {
     "PAY_TO", "KITE_NETWORK", "PRICE_USD", "EXTRA_PAYMENT_OPTIONS",
     "ROUTE_PRICES_USD", "ROUTE_PRICES_REQUIRE_MATCH",
@@ -123,6 +124,30 @@ def load_manifest(path, validator):
             raise ManifestError(f"{method} {path}: {error}") from error
         probes.append((method, target, options))
     return manifest, keys, probes
+
+
+def generate_payment_env(path, validator):
+    manifest, _, _ = load_manifest(path, validator)
+    rules = [
+        {
+            "method": endpoint["method"],
+            "path": endpoint["path"],
+            "price": endpoint["price_usd"],
+            "extra_payment_options": [
+                {"network": NETWORK_NAMES[option["network"]], "price": option["price_usd"]}
+                for option in endpoint.get("extra_payment_options", [])
+            ],
+        }
+        for endpoint in manifest["endpoints"]
+    ]
+    # Keep apostrophes inside the single-quoted dotenv value via JSON escaping.
+    encoded_rules = json.dumps(rules, separators=(",", ":")).replace("'", r"\u0027")
+    return "\n".join((
+        f"PAY_TO={manifest['pay_to']}",
+        f"KITE_NETWORK={NETWORK_NAMES[manifest['network']]}",
+        "ROUTE_PRICES_REQUIRE_MATCH=true",
+        f"ROUTE_PRICES_USD='{encoded_rules}'",
+    ))
 
 
 def load_pricing(path, manifest_routes):
@@ -249,9 +274,10 @@ def validate_service(path, validator, binary):
             except (ValueError, OSError, HTTPException) as error:
                 raise ManifestError(f"{method} {target}: {error}") from error
             print(f"{path.parent.name}: {method} {target} — HTTP 402, {len(expected)} payment option(s) match")
-        status, _ = request(port, "OPTIONS", probes[0][1])
-        if status != 404:
-            raise ManifestError(f"undeclared method OPTIONS must return HTTP 404, got {status}")
+        for target in dict.fromkeys(target for _, target, _ in probes):
+            status, _ = request(port, "OPTIONS", target)
+            if status != 404:
+                raise ManifestError(f"undeclared method OPTIONS {target} must return HTTP 404, got {status}")
 
         # A template can match any single segment, but never a different depth.
         depth = max(path.count("/") for _, path in routes)
@@ -334,6 +360,7 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--service-bin", type=Path, help="path to the built kite-x402-service binary")
     mode.add_argument("--deployed", metavar="SERVICE", help="check the named catalog service at its HTTPS base_url")
+    mode.add_argument("--generate-env", metavar="SERVICE", help="print payment dotenv settings for the named catalog service")
     parser.add_argument(
         "--require-discovery", action="store_true",
         help="with --deployed, require all catalog example routes in public discovery",
@@ -344,12 +371,18 @@ def main():
     schema = json.loads((ROOT / "schema/service.schema.json").read_text(encoding="utf-8"))
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema, format_checker=Draft202012Validator.FORMAT_CHECKER)
-    if args.deployed is not None:
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,63}", args.deployed):
-            parser.error("--deployed requires a catalog service name")
-        path = ROOT / "services" / args.deployed / "service.yaml"
+    if args.deployed is not None or args.generate_env is not None:
+        generating = args.generate_env is not None
+        service = args.generate_env if generating else args.deployed
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,63}", service):
+            option = "--generate-env" if generating else "--deployed"
+            parser.error(f"{option} requires a catalog service name")
+        path = ROOT / "services" / service / "service.yaml"
         try:
-            validate_deployed_service(path, validator, require_discovery=args.require_discovery)
+            if generating:
+                print(generate_payment_env(path, validator))
+            else:
+                validate_deployed_service(path, validator, require_discovery=args.require_discovery)
         except (OSError, ValueError, yaml.YAMLError) as error:
             print(f"{path.relative_to(ROOT)}: {error}", file=sys.stderr)
             return 1

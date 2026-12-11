@@ -88,10 +88,10 @@ async fn run_service() {
     let port: u16 =
         parse_listen_port(&env_or("PORT", "8402")).unwrap_or_else(|message| panic!("{message}"));
 
-    let upstream_url = env::var("UPSTREAM_URL")
-        .expect("UPSTREAM_URL is required (the API being wrapped)")
-        .trim_end_matches('/')
-        .to_owned();
+    let upstream_url = parse_upstream_url(
+        &env::var("UPSTREAM_URL").expect("UPSTREAM_URL is required (the API being wrapped)"),
+    )
+    .unwrap_or_else(|message| panic!("{message}"));
     let PaymentSettings {
         pay_to,
         network_name,
@@ -1459,6 +1459,21 @@ fn parse_listen_port(raw: &str) -> Result<u16, String> {
     Ok(port)
 }
 
+/// Validates `UPSTREAM_URL` and strips surrounding blanks and trailing slashes.
+///
+/// A blank value or one without an `http`/`https` scheme would otherwise start a service that looks healthy and fails every
+/// paid request. The error never repeats the value, which may hold credentials.
+/// A query or fragment is left to the proxy, which already refuses it.
+fn parse_upstream_url(raw: &str) -> Result<String, String> {
+    const INVALID: &str = "UPSTREAM_URL must be an http or https URL";
+    let value = raw.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(value).map_err(|_| INVALID.to_owned())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(INVALID.to_owned());
+    }
+    Ok(value.to_owned())
+}
+
 /// Parses `PAYMENT_CLOCK_DRIFT_SECS` from a raw environment value.
 ///
 /// `None` and blank mean the guard is not configured (`Ok(None)`); a value
@@ -1626,6 +1641,39 @@ mod tests {
     #[test]
     fn env_or_does_not_trim_the_fallback() {
         assert_eq!(env_or("KITE_TEST_ENV_OR_UNSET_2", " padded "), " padded ");
+    }
+
+    #[test]
+    fn upstream_url_accepts_http_origins_and_path_prefixes() {
+        for (raw, expected) in [
+            ("http://localhost:1", "http://localhost:1"),
+            (" https://api.example.com/ \n", "https://api.example.com"),
+            (
+                "https://api.example.com/public//",
+                "https://api.example.com/public",
+            ),
+            ("HTTP://[::1]:8080/v2", "HTTP://[::1]:8080/v2"),
+        ] {
+            assert_eq!(parse_upstream_url(raw).unwrap(), expected, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn upstream_url_refuses_values_the_proxy_cannot_use() {
+        for raw in [
+            "",
+            "   ",
+            "/",
+            "api.example.com",
+            "localhost:8080",
+            "ftp://example.com",
+            "http://",
+            "ftp://user:secret@example.com",
+            "https://user:secret@exa mple.com",
+        ] {
+            let error = parse_upstream_url(raw).expect_err(raw);
+            assert!(!error.contains("secret"), "{error}");
+        }
     }
 
     #[test]
