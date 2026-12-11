@@ -102,6 +102,33 @@ class ServiceManifestTests(unittest.TestCase):
         self.assertTrue(path.startswith("/v1/"))
         self.assertGreater(path.count("/"), max(route.count("/") for _, route in routes))
 
+    def test_binary_checks_undeclared_method_on_a_later_example_path(self):
+        expected = catalog.expected_options(self.manifest, self.endpoint)
+        probes = [
+            ("GET", "/v1/forecast", expected),
+            ("GET", "/v1/elevation?unit=metric", expected),
+        ]
+        routes = {(method, target.partition("?")[0]) for method, target, _ in probes}
+        options_targets = []
+
+        def respond(port, method, target):
+            if method == "OPTIONS":
+                options_targets.append(target)
+                return (405 if target == "/v1/elevation?unit=metric" else 404), None
+            if (method, target.partition("?")[0]) in routes:
+                return 402, encode_challenge(expected)
+            return 404, None
+
+        with (
+            patch.object(catalog, "load_manifest", return_value=(self.manifest, routes, probes)),
+            patch.object(catalog, "load_pricing", return_value={}),
+            patch.object(catalog, "running_service", return_value=nullcontext(8402)),
+            patch.object(catalog, "request", side_effect=respond),
+            self.assertRaisesRegex(catalog.ManifestError, r"OPTIONS /v1/elevation.*HTTP 404, got 405"),
+        ):
+            catalog.validate_service(SAMPLE, VALIDATOR, Path("unused"))
+        self.assertEqual(options_targets, ["/v1/forecast", "/v1/elevation?unit=metric"])
+
     def test_binary_checks_unlisted_path_for_each_distinct_declared_method(self):
         expected = catalog.expected_options(self.manifest, self.endpoint)
         probes = [
