@@ -1,14 +1,19 @@
+import io
 import json
 import os
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from types import SimpleNamespace
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
+import kite_x402_client as client
 from kite_x402_client import load_expected_quote
 
 
@@ -88,6 +93,72 @@ class ReadOnlyQuoteTests(unittest.TestCase):
             quote_file = Path(directory) / "quote.json"
             quote_file.write_text(result.stdout, encoding="utf-8")
             self.assertEqual(load_expected_quote(quote_file), self.quote)
+
+    def test_read_only_asset_quote_matches_the_paid_selection_and_cap(self):
+        from eth_account import Account
+        from test_kite_x402_client import encode_header, response
+
+        chosen = {"scheme": "exact", **self.quote}
+        other = {**chosen, "asset": "0x" + "ab" * 20}
+        self.payload["accepts"] = [other, chosen]
+        selector = ["--asset", "0x" + self.quote["asset"][2:].upper()]
+        result = self.invoke(*selector)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_only_quote_requested()
+        self.assertEqual(json.loads(result.stdout), self.quote)
+
+        quote_file = Path(self.enterContext(TemporaryDirectory())) / "quote.json"
+        quote_file.write_text(result.stdout, encoding="utf-8")
+        payer = "0x" + "11" * 20
+        authorization = {
+            "from": payer, "to": self.quote["payTo"], "value": self.quote["amount"],
+            "nonce": "0x" + "34" * 32,
+        }
+        receipt = {"success": True, "network": self.quote["network"], "transaction": "0x" + "42" * 32}
+        argv = [
+            "kite_x402_client.py", "--url", self.url, "--method", "POST",
+            "--network", self.quote["network"], *selector,
+            "--private-key", "mock-key", "--expect-quote", str(quote_file),
+        ]
+        for offer, cap, expected_error in (
+            ({**chosen, "amount": "2000000000000000"}, "0.01", "quote differs"),
+            (chosen, "0.0005", "exceeds the per-payment cap"),
+            (chosen, "0.01", None),
+        ):
+            with self.subTest(cap=cap, expected_error=expected_error):
+                challenge = response(402, **{"Payment-Required": encode_header({
+                    "x402Version": 2, "accepts": [other, offer],
+                })})
+                settled = response(200, **{"Payment-Response": encode_header(receipt)})
+                with (
+                    patch.object(sys, "argv", [*argv, "--max-usd", cap]),
+                    patch.object(Account, "from_key", return_value=SimpleNamespace(address=payer)),
+                    patch.object(client, "build_payment_header", return_value=encode_header({
+                        "payload": {"authorization": authorization},
+                    })) as sign,
+                    patch.object(client.requests, "request", side_effect=[challenge, settled]) as send,
+                    redirect_stdout(io.StringIO()),
+                    redirect_stderr(io.StringIO()) as errors,
+                ):
+                    status = client.main()
+                self.assertNotIn("PAYMENT-SIGNATURE", send.call_args_list[0].kwargs["headers"])
+                if expected_error:
+                    self.assertEqual(status, 1)
+                    self.assertIn(expected_error, errors.getvalue())
+                    send.assert_called_once()
+                    sign.assert_not_called()
+                else:
+                    self.assertEqual(status, 0, errors.getvalue())
+                    self.assertEqual(send.call_count, 2)
+                    sign.assert_called_once_with("mock-key", payer, chosen, resource=None)
+                    self.assertEqual(send.call_args.kwargs["headers"]["PAYMENT-SIGNATURE"], sign.return_value)
+
+    def test_missing_asset_returns_an_error_without_calling_the_business_route(self):
+        result = self.invoke("--asset", "0x" + "ab" * 20)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("no payment option for the requested network and asset", result.stderr)
+        self.assert_only_quote_requested()
 
     def test_http_errors_and_redirects_do_not_invoke_business_route(self):
         for self.status in (302, 404, 503):

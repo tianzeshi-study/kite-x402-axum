@@ -24,7 +24,7 @@ class ClientPaymentJsonTests(unittest.TestCase):
             "x402Version": 2, "accepts": [OPTION], "description": "raw-challenge-marker",
         })
 
-    def invoke(self, *replies, args=(), expected_exit=None):
+    def invoke(self, *replies, args=(), expected_exit=None, payment=PAYMENT, selected_option=None):
         output, errors = io.StringIO(), io.StringIO()
         with (
             patch.object(sys, "argv", [
@@ -32,7 +32,7 @@ class ClientPaymentJsonTests(unittest.TestCase):
                 "--url", "http://localhost/v1/fixture?key=query-marker", *args,
             ]),
             patch.object(Account, "from_key", return_value=SimpleNamespace(address=PAYER)) as load,
-            patch.object(client, "build_payment_header", return_value=PAYMENT) as sign,
+            patch.object(client, "build_payment_header", return_value=payment) as sign,
             patch.object(requests, "request", side_effect=replies) as send,
             redirect_stdout(output), redirect_stderr(errors),
         ):
@@ -48,7 +48,9 @@ class ClientPaymentJsonTests(unittest.TestCase):
                 self.assertNotIn("PAYMENT-SIGNATURE", send.call_args_list[0].kwargs["headers"])
             if len(replies) == 2:
                 sign.assert_called_once()
-                self.assertEqual(send.call_args.kwargs["headers"]["PAYMENT-SIGNATURE"], PAYMENT)
+                if selected_option is not None:
+                    sign.assert_called_once_with("synthetic-not-a-key", PAYER, selected_option, resource=None)
+                self.assertEqual(send.call_args.kwargs["headers"]["PAYMENT-SIGNATURE"], payment)
                 self.assertFalse(send.call_args.kwargs["allow_redirects"])
             else:
                 sign.assert_not_called()
@@ -79,6 +81,26 @@ class ClientPaymentJsonTests(unittest.TestCase):
         self.assertIn(NONCE, err)
         for marker in ("query-marker", "raw-challenge-marker", "raw-receipt-marker", "raw-body-marker"):
             self.assertNotIn(marker, out + err)
+
+    def test_summary_matches_the_selected_asset_and_authorized_amount(self):
+        other_option = {**OPTION, "asset": "0x" + "55" * 20}
+        selected = {**OPTION, "amount": "2000", "payTo": "0x" + "66" * 20}
+        self.challenge.headers["PAYMENT-REQUIRED"] = client.b64_encode_json({
+            "x402Version": 2, "accepts": [other_option, selected],
+        })
+        payment = client.b64_encode_json({"accepted": selected, "payload": {"authorization": {
+            "from": PAYER, "to": selected["payTo"], "value": selected["amount"], "nonce": NONCE,
+        }}})
+        reply = response(200, {**RECEIPT, "amount": selected["amount"]})
+        status, out, _ = self.invoke(
+            self.challenge, reply, args=("--network", NETWORK, "--asset", ASSET),
+            payment=payment, selected_option=selected,
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(out), {
+            "httpStatus": 200, "transaction": TRANSACTION, "network": NETWORK,
+            "asset": ASSET, "amount": "2000", "payTo": selected["payTo"],
+        })
 
     def test_failures_after_signing_leave_stdout_empty_and_keep_recovery(self):
         for reply in (
