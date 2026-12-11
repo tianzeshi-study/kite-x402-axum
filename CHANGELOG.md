@@ -82,6 +82,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `service`: a blank `UPSTREAM_URL`, or one without `http`/`https`, now
+  stops startup instead of failing every paid request later.
 - The service keeps delivering settlement webhooks as HTTP requests drain on
   shutdown. Active and due deliveries can finish within the existing shutdown
   deadline.
