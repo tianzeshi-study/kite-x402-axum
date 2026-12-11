@@ -865,7 +865,12 @@ async fn payment_gate_inner(
     if let Some(ledger) = &cfg.settlement_ledger {
         let record = settlement_record(requirements, verify.payer.as_deref(), &settle);
         if let Some(payment) = &durable {
-            match payment.store.finish_settlement(payment.id, &record).await {
+            let event = settlement_event(&settle, requirements, verify.payer.clone());
+            match payment
+                .store
+                .finish_settlement_with_event(payment.id, &record, &event)
+                .await
+            {
                 Ok(true) => {}
                 Ok(false) => {
                     settle.success = false;

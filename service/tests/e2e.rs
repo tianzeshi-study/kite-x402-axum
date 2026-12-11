@@ -56,6 +56,7 @@ struct CapturedWebhook {
 struct WebhookReceiver {
     requests: Mutex<Vec<CapturedWebhook>>,
     fail_first_settlement: AtomicBool,
+    fail_all_settlements: AtomicBool,
     first_response_gate: Option<Arc<Semaphore>>,
 }
 
@@ -66,10 +67,11 @@ async fn capture_webhook(
 ) -> StatusCode {
     let payload: Value = serde_json::from_slice(&body).unwrap();
     let fail = payload["event_type"] == "payment_settled"
-        && receiver
-            .fail_first_settlement
-            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok();
+        && (receiver.fail_all_settlements.load(Ordering::SeqCst)
+            || receiver
+                .fail_first_settlement
+                .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok());
     let first_request = {
         let mut requests = receiver.requests.lock().unwrap();
         let first_request = requests.is_empty();
@@ -1420,19 +1422,7 @@ async fn settlement_queries_show_recent_and_hash_indexed_attempts() {
     }
 }
 
-#[tokio::test]
-#[ignore = "requires an isolated PostgreSQL server; see SETTLEMENT_TEST_DATABASE_URL"]
-async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
-    use axum::{extract::State, routing::post, Json, Router};
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
-
-    const SIGNER: &str = "0x1111111111111111111111111111111111111111";
-    const USED: &str = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5";
-    const TRANSFER: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
-    const AMOUNT: &str = "20000000000000000000";
+async fn isolated_settlement_database() -> (sqlx::PgPool, reqwest::Url, String) {
     let mut db_url =
         reqwest::Url::parse(&std::env::var("SETTLEMENT_TEST_DATABASE_URL").unwrap()).unwrap();
     let admin = sqlx::PgPool::connect(db_url.as_str()).await.unwrap();
@@ -1451,6 +1441,23 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     db_url
         .query_pairs_mut()
         .append_pair("options[search_path]", &schema);
+    (admin, db_url, schema)
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL server; see SETTLEMENT_TEST_DATABASE_URL"]
+async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
+    use axum::{extract::State, routing::post, Json, Router};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    const SIGNER: &str = "0x1111111111111111111111111111111111111111";
+    const USED: &str = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5";
+    const TRANSFER: &str = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+    const AMOUNT: &str = "20000000000000000000";
+    let (admin, db_url, schema) = isolated_settlement_database().await;
 
     let rpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let rpc_url = format!("http://{}", rpc_listener.local_addr().unwrap());
@@ -1926,6 +1933,240 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     }
 
     drop(restarted);
+    journal.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    rpc_task.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL server; see SETTLEMENT_TEST_DATABASE_URL"]
+async fn durable_settlement_webhook_outbox_survives_replica_loss() {
+    use axum::Json;
+
+    const SIGNER: &str = "0x1111111111111111111111111111111111111111";
+    let (admin, db_url, schema) = isolated_settlement_database().await;
+    let journal = sqlx::PgPool::connect(db_url.as_str()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rpc_url = format!("http://{}", listener.local_addr().unwrap());
+    let rpc = Router::new().route(
+        "/",
+        post(|Json(req): Json<Value>| async move {
+            let result = match req["method"].as_str().unwrap() {
+                "eth_chainId" => json!("0x940"),
+                "eth_blockNumber" => json!("0x111"),
+                "eth_getLogs" => json!([]),
+                "eth_getTransactionReceipt" => Value::Null,
+                method => panic!("unexpected RPC method: {method}"),
+            };
+            Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
+        }),
+    );
+    let rpc_task = tokio::spawn(async move { axum::serve(listener, rpc).await.unwrap() });
+    let mocks = Mocks::start().await;
+    let stalled_response = Arc::new(Semaphore::new(0));
+    let (slow_url, slow) = start_webhook_receiver_with(WebhookReceiver {
+        first_response_gate: Some(stalled_response.clone()),
+        ..Default::default()
+    })
+    .await;
+    let (fast_url, fast) = start_webhook_receiver(false).await;
+    let settings = || {
+        let mut env = Service::base_env(&mocks, free_port());
+        env.extend([
+            ("SETTLEMENT_DATABASE_URL".into(), db_url.to_string()),
+            ("SETTLEMENT_TESTNET_RPC_URL".into(), rpc_url.clone()),
+            (
+                "WEBHOOK_URLS".into(),
+                format!("{slow_url}?token=private-fixture,{fast_url}"),
+            ),
+            ("WEBHOOK_SECRET".into(), WEBHOOK_SECRET.into()),
+            ("WEBHOOK_MAX_RETRIES".into(), "1".into()),
+        ]);
+        env
+    };
+    let a = Service::start(settings()).await;
+    let path = "/v1/durable-webhook";
+    let req = a.requirements(path).await;
+    let signature = |nonce: u8| {
+        let mut payload = payload_for(&req);
+        payload.payload = json!({"signature": "fixture", "authorization": {
+            "from": SIGNER, "to": PAY_TO, "value": req.amount, "nonce": format!("0x{nonce:064x}")
+        }});
+        encode_payload(&payload)
+    };
+    mocks
+        .facilitator
+        .set_verify(Reply::Json(json!({"isValid": true, "payer": SIGNER})));
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true, "network": req.network, "transaction": TX_HASH, "payer": SIGNER,
+        "amount": req.amount,
+    })));
+    let pay = |service: &Service, nonce| {
+        service
+            .http
+            .get(service.url(path))
+            .header("PAYMENT-SIGNATURE", signature(nonce))
+    };
+    assert_eq!(pay(&a, 31).send().await.unwrap().status(), 200);
+    wait_for_webhook_count(&slow, 1).await;
+    wait_for_webhook_count(&fast, 1).await;
+
+    let (state, events, deliveries): (String, i64, i64) = sqlx::query_as(
+        "SELECT state, (SELECT count(*) FROM kite_x402_webhook_event_v1),
+                (SELECT count(*) FROM kite_x402_webhook_delivery_v1) FROM kite_x402_settlement_v1",
+    )
+    .fetch_one(&journal)
+    .await
+    .unwrap();
+    assert_eq!(
+        (state.as_str(), events, deliveries),
+        ("reported_success", 1, 2)
+    );
+    let keys: Vec<String> =
+        sqlx::query_scalar("SELECT target_key FROM kite_x402_webhook_delivery_v1")
+            .fetch_all(&journal)
+            .await
+            .unwrap();
+    assert!(keys
+        .iter()
+        .all(|key| key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit())));
+
+    let b = Service::start(settings()).await;
+    tokio::time::sleep(Duration::from_millis(650)).await;
+    assert_eq!(
+        slow.requests.lock().unwrap().len(),
+        1,
+        "live lease must exclude replica B"
+    );
+    drop(a); // Killed after POST, before acknowledgement could be recorded.
+    stalled_response.add_permits(1);
+    slow.fail_first_settlement.store(true, Ordering::SeqCst);
+    let expired = sqlx::query(
+        "UPDATE kite_x402_webhook_delivery_v1 SET lease_until = NOW()
+                    WHERE outcome IS NULL AND lease_until IS NOT NULL",
+    )
+    .execute(&journal)
+    .await
+    .unwrap();
+    assert_eq!(expired.rows_affected(), 1);
+    wait_for_webhook_count(&slow, 3).await; // reclaimed send fails, then retries successfully
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let outcomes: Vec<(i32, String)> = sqlx::query_as(
+                "SELECT attempts, outcome FROM kite_x402_webhook_delivery_v1
+                 WHERE outcome IS NOT NULL ORDER BY attempts",
+            )
+            .fetch_all(&journal)
+            .await
+            .unwrap();
+            if outcomes.len() == 2 {
+                assert_eq!(outcomes, [(1, "delivered".into()), (2, "delivered".into())]);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let slow = slow.requests.lock().unwrap();
+        let fast = fast.requests.lock().unwrap();
+        assert_eq!(
+            fast.len(),
+            1,
+            "retrying one destination must not resend to another"
+        );
+        assert_ne!(
+            fast[0].headers["x-kite-delivery-id"],
+            slow[0].headers["x-kite-delivery-id"]
+        );
+        let event: Value = serde_json::from_slice(&fast[0].body).unwrap();
+        assert_eq!(event["event_type"], "payment_settled");
+        assert_eq!(event["tx_hash"], TX_HASH);
+        assert_eq!(event["amount_atomic"], req.amount);
+        assert_eq!(
+            event["event_id"],
+            fast[0].headers["x-kite-event-id"].to_str().unwrap()
+        );
+        for attempt in slow.iter().chain(fast.iter()) {
+            assert_eq!(
+                attempt.headers["x-kite-event-id"],
+                fast[0].headers["x-kite-event-id"]
+            );
+            assert_eq!(attempt.body, fast[0].body);
+            let timestamp = attempt.headers[TIMESTAMP_HEADER]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(verify_signature_at(
+                WEBHOOK_SECRET,
+                timestamp,
+                &attempt.body,
+                attempt.headers[SIGNATURE_HEADER].to_str().unwrap(),
+                timestamp,
+                300
+            ));
+        }
+        assert!(slow
+            .iter()
+            .all(|attempt| attempt.headers["x-kite-delivery-id"]
+                == slow[0].headers["x-kite-delivery-id"]));
+    }
+    assert_eq!(pay(&b, 31).send().await.unwrap().status(), 409);
+
+    slow.fail_all_settlements.store(true, Ordering::SeqCst);
+    assert_eq!(pay(&b, 32).send().await.unwrap().status(), 200);
+    wait_for_webhook_count(&slow, 5).await;
+    wait_for_webhook_count(&fast, 2).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let abandoned: Option<i32> = sqlx::query_scalar(
+                "SELECT attempts FROM kite_x402_webhook_delivery_v1 WHERE outcome = 'abandoned'",
+            )
+            .fetch_optional(&journal)
+            .await
+            .unwrap();
+            if let Some(attempts) = abandoned {
+                assert_eq!(attempts, 2, "one attempt and one retry, as configured");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Force a failure in the *delivery* insert, after the event and journal
+    // updates. Neither may survive that transaction and no 200 may escape.
+    sqlx::query("ALTER TABLE kite_x402_webhook_delivery_v1 ADD CONSTRAINT reject_new CHECK (false) NOT VALID")
+        .execute(&journal).await.unwrap();
+    let rejected = pay(&b, 33).send().await.unwrap();
+    assert_eq!(rejected.status(), 402);
+    let state: String =
+        sqlx::query_scalar("SELECT state FROM kite_x402_settlement_v1 WHERE nonce = $1")
+            .bind(format!("0x{:064x}", 33))
+            .fetch_one(&journal)
+            .await
+            .unwrap();
+    assert_eq!(state, "settling");
+    let event_count: i64 = sqlx::query_scalar("SELECT count(*) FROM kite_x402_webhook_event_v1")
+        .fetch_one(&journal)
+        .await
+        .unwrap();
+    assert_eq!(event_count, 2);
+    assert_eq!(
+        mocks.timeline(),
+        [
+            "verify", "upstream", "settle", "verify", "upstream", "settle", "verify", "upstream",
+            "settle"
+        ]
+    );
+
+    drop(b);
     journal.close().await;
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
         .execute(&admin)

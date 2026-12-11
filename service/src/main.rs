@@ -44,6 +44,7 @@ mod route_prices;
 mod settlement_query;
 #[cfg(test)]
 mod test_util;
+mod webhook_outbox;
 mod webhooks;
 use cors::{cors_middleware, CorsConfig};
 use health::ReadinessState;
@@ -236,6 +237,23 @@ async fn run_service() {
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let settlement_port =
         settlement_query::configured_port(port).unwrap_or_else(|err| panic!("{err}"));
+    let webhook_settings = webhooks::WebhookSettings::from_lookup(|key| env::var(key).ok())
+        .unwrap_or_else(|message| panic!("{message}"));
+    let webhook_config = webhook_settings.map(|settings| {
+        if settings.insecure_targets() > 0 {
+            tracing::warn!(
+                count = settings.insecure_targets(),
+                "WEBHOOK_URLS has plain-http targets on non-loopback hosts; \
+                 payment events (payer address, amount) will cross the network unencrypted"
+            );
+        }
+        if settings.secret.is_none() {
+            tracing::warn!("WEBHOOK_SECRET is not set; webhook deliveries are not signed");
+        }
+        tracing::info!(targets = settings.urls.len(), "Webhook delivery enabled");
+        settings.into_config()
+    });
+
     let durable_store = if env_or("SETTLEMENT_DATABASE_URL", "").is_empty() {
         None
     } else {
@@ -245,11 +263,12 @@ async fn run_service() {
         )
         .unwrap_or_else(|error| panic!("Invalid settlement RPC configuration: {error}"));
         let database_url = env_or("SETTLEMENT_DATABASE_URL", "");
-        let store = durable_settlement::DurableStore::connect(&database_url, rpc)
-            .await
-            .unwrap_or_else(|_| {
-                panic!("Could not connect to or initialize the settlement database")
-            });
+        let store =
+            durable_settlement::DurableStore::connect(&database_url, rpc, webhook_config.clone())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("Could not connect to or initialize the settlement database")
+                });
         tracing::info!("Using shared PostgreSQL settlement journal");
         Some(Arc::new(store))
     };
@@ -282,24 +301,16 @@ async fn run_service() {
     }
 
     let health = health_info(chain, &price_usd);
-    let webhook_settings = webhooks::WebhookSettings::from_lookup(|key| env::var(key).ok())
-        .unwrap_or_else(|message| panic!("{message}"));
-    let webhook_dispatcher = webhook_settings.map(|settings| {
-        if settings.insecure_targets() > 0 {
-            tracing::warn!(
-                count = settings.insecure_targets(),
-                "WEBHOOK_URLS has plain-http targets on non-loopback hosts; \
-                 payment events (payer address, amount) will cross the network unencrypted"
-            );
-        }
-        if settings.secret.is_none() {
-            tracing::warn!("WEBHOOK_SECRET is not set; webhook deliveries are not signed");
-        }
-        tracing::info!(targets = settings.urls.len(), "Webhook delivery enabled");
-        Arc::new(kite_x402_axum::WebhookDispatcher::new(
-            settings.into_config(),
-        ))
-    });
+    let outbox = durable_store.as_ref().and_then(|store| store.outbox());
+    let webhook_dispatcher = if durable_store.is_none() {
+        webhook_config.map(|config| Arc::new(WebhookDispatcher::new(config)))
+    } else {
+        None
+    };
+    let webhook_metrics = outbox.as_ref().map_or_else(
+        || webhook_dispatcher.clone().map(WebhookMetrics::Memory),
+        |outbox| Some(WebhookMetrics::Postgres(outbox.clone())),
+    );
 
     let payment_cfg = Arc::new(PaymentConfig {
         pay_to,
@@ -390,16 +401,24 @@ async fn run_service() {
         ));
 
     let (webhook_drain_tx, webhook_drain_rx) = tokio::sync::watch::channel(false);
-    let webhook_worker = webhook_dispatcher.as_ref().map(|dispatcher| {
+    let webhook_worker = async move {
+        if outbox.is_none() && webhook_dispatcher.is_none() {
+            return;
+        }
         let client = kite_x402_axum::webhook::delivery_client()
             .expect("failed to build the webhook HTTP client");
-        kite_x402_axum::webhook::run_draining_delivery_worker(
-            (**dispatcher).clone(),
-            client,
-            Duration::from_millis(500),
-            webhook_drain_rx,
-        )
-    });
+        if let Some(outbox) = outbox {
+            outbox.run(client, webhook_drain_rx).await;
+        } else if let Some(dispatcher) = webhook_dispatcher {
+            kite_x402_axum::webhook::run_draining_delivery_worker(
+                (*dispatcher).clone(),
+                client,
+                Duration::from_millis(500),
+                webhook_drain_rx,
+            )
+            .await;
+        }
+    };
     let readyz_state = Arc::new(ReadyzState {
         payment_cfg,
         networks: advertised_networks,
@@ -430,7 +449,7 @@ async fn run_service() {
 
     let metrics_state = Arc::new(MetricsEndpointState {
         service: Arc::clone(&service_metrics),
-        webhooks: webhook_dispatcher.clone(),
+        webhooks: webhook_metrics.clone(),
     });
     let diag_router = Router::new()
         .route(
@@ -452,7 +471,7 @@ async fn run_service() {
             payments: Arc::clone(&metrics),
             route_prices: Arc::clone(&route_prices),
             durable_store,
-            webhooks: webhook_dispatcher,
+            webhooks: webhook_metrics,
         });
 
     let security_enabled = match env::var("SECURITY_HEADERS_ENABLED") {
@@ -559,9 +578,7 @@ async fn run_service() {
         Ok::<(), std::io::Error>(())
     };
     let webhook_worker = async move {
-        if let Some(worker) = webhook_worker {
-            worker.await;
-        }
+        webhook_worker.await;
         Ok(())
     };
 
@@ -639,9 +656,24 @@ async fn metrics_x402_handler(
 }
 
 #[derive(Clone)]
+enum WebhookMetrics {
+    Memory(Arc<WebhookDispatcher>),
+    Postgres(Arc<webhook_outbox::Outbox>),
+}
+
+impl WebhookMetrics {
+    fn metrics_snapshot(&self) -> kite_x402_axum::webhook::WebhookMetricsSnapshot {
+        match self {
+            Self::Memory(dispatcher) => dispatcher.metrics_snapshot(),
+            Self::Postgres(outbox) => outbox.metrics_snapshot(),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct MetricsEndpointState {
     service: Arc<ServiceMetrics>,
-    webhooks: Option<Arc<WebhookDispatcher>>,
+    webhooks: Option<WebhookMetrics>,
 }
 
 /// Process-wide request counters exposed on the metrics endpoint.
@@ -927,7 +959,7 @@ struct PrometheusState {
     payments: Arc<PaymentMetrics>,
     route_prices: Arc<RoutePrices>,
     durable_store: Option<Arc<durable_settlement::DurableStore>>,
-    webhooks: Option<Arc<WebhookDispatcher>>,
+    webhooks: Option<WebhookMetrics>,
 }
 
 async fn metrics_prometheus_endpoint(State(state): State<PrometheusState>) -> Response {
@@ -979,13 +1011,13 @@ async fn metrics_prometheus_endpoint(State(state): State<PrometheusState>) -> Re
         metric(
             "kite_x402_webhook_queued",
             "gauge",
-            "Webhook deliveries waiting in this replica's queue, including retries awaiting backoff.",
+            "Webhook deliveries waiting, including retries awaiting backoff (shared across replicas in PostgreSQL mode).",
             &webhooks.queued,
         );
         metric(
             "kite_x402_webhook_in_flight",
             "gauge",
-            "Webhook deliveries currently being sent by this replica.",
+            "Webhook deliveries in flight (shared leases in PostgreSQL mode).",
             &webhooks.in_flight,
         );
         metric(
@@ -1895,7 +1927,7 @@ mod tests {
         );
         let enabled = metrics_endpoint(State(Arc::new(MetricsEndpointState {
             service,
-            webhooks: Some(dispatcher),
+            webhooks: Some(WebhookMetrics::Memory(dispatcher)),
         })))
         .await
         .0;
