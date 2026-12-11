@@ -82,6 +82,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `service`: a blank `UPSTREAM_URL`, or one without `http`/`https`, now
+  stops startup instead of failing every paid request later.
 - The service keeps delivering settlement webhooks as HTTP requests drain on
   shutdown. Active and due deliveries can finish within the existing shutdown
   deadline.
@@ -92,6 +94,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `X-RateLimit-Limit`. The header now reports the bucket capacity
   (`RATE_LIMIT_BURST`), which is the number `remaining` counts down from, on both
   admitted and `429` responses.
+- `service`: route prices were looked up by the raw request path, so with
+  `ROUTE_PRICES_REQUIRE_MATCH=false` (the default) a priced route could be called at
+  the default price through a spelling the upstream treats as the same resource, for
+  example `/v1/%70remium`, `/v1//premium` or `/v1/premium/` instead of `/v1/premium`.
+  Price lookup now canonicalizes the path (decodes escapes of unreserved characters,
+  upper-cases other escape hex digits, merges repeated slashes, ignores a trailing
+  slash); rule paths are canonicalized the same way. The path forwarded to the
+  upstream is unchanged. Case-sensitivity and encoded separators are unchanged.
 - `kite-x402-axum`: `SlidingWindowLimiter` panicked ("overflow when adding duration to
   instant") on the first rejected request when `window_duration` was large enough to
   overflow an `Instant` (for example `Duration::MAX`). The retry hint is now computed as

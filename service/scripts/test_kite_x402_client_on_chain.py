@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import sys
 import unittest
@@ -17,10 +18,10 @@ from test_kite_x402_client_http_status import (
 
 
 class ClientOnChainVerificationTests(unittest.TestCase):
-    def run_client(self, *, args=(), proof=None, proof_error=None, option=OPTION, rpc_url=None, payment=PAYMENT):
+    def run_client(self, *, args=(), proof=None, proof_error=None, options=(OPTION,), rpc_url=None, payment=PAYMENT):
         challenge = response(402, None)
         challenge.headers["PAYMENT-REQUIRED"] = client.b64_encode_json({
-            "x402Version": 2, "accepts": [option],
+            "x402Version": 2, "accepts": options,
         })
         settled = response(200)
         output, errors = io.StringIO(), io.StringIO()
@@ -81,6 +82,44 @@ class ClientOnChainVerificationTests(unittest.TestCase):
                 self.assertEqual(build.call_count, 1)
                 self.assertEqual(len(signed), 1)
 
+    def test_asset_selection_and_chain_verification_gate_json_output(self):
+        other = {**OPTION, "asset": "0x" + "55" * 20}
+        selected = {**OPTION, "amount": "2000", "payTo": "0x" + "66" * 20}
+        authorization = AUTHORIZATION | {"value": selected["amount"], "to": selected["payTo"]}
+        payment = client.b64_encode_json({
+            "accepted": selected, "payload": {"authorization": authorization},
+        })
+        for proof in (
+            {"status": "confirmed", "transaction": TRANSACTION},
+            {"status": "consumed_unverified"},
+        ):
+            with self.subTest(proof=proof["status"]):
+                status, output, errors, verify, build, signed = self.run_client(
+                    args=("--network", NETWORK, "--asset", ASSET, "--verify-on-chain", "--payment-json"),
+                    options=(other, selected),
+                    payment=payment,
+                    proof=proof,
+                )
+                build.assert_called_once_with("synthetic-not-a-key", PAYER, selected, resource=None)
+                self.assertEqual(len(signed), 1)
+                self.assertEqual(signed[0].kwargs["headers"]["PAYMENT-SIGNATURE"], payment)
+                verify.assert_called_once()
+                rpc = verify.call_args.args[1]
+                self.assertEqual(
+                    (rpc.network, rpc.asset, rpc.payer, rpc.pay_to, rpc.nonce, rpc.amount, rpc.transaction),
+                    (NETWORK, ASSET, PAYER, selected["payTo"], authorization["nonce"], 2000, TRANSACTION),
+                )
+                if proof["status"] == "confirmed":
+                    self.assertEqual(status, 0)
+                    self.assertEqual(json.loads(output), {
+                        "httpStatus": 200, "transaction": TRANSACTION, "network": NETWORK,
+                        "asset": ASSET, "amount": "2000", "payTo": selected["payTo"],
+                    })
+                else:
+                    self.assertEqual((status, output), (1, ""))
+                    self.assertIn(authorization["nonce"], errors)
+                    self.assertIn("Reconcile the original payment before retrying", errors)
+
     def test_normalizes_checksum_addresses_before_chain_log_matching(self):
         authorization = AUTHORIZATION | {
             "from": "0x" + AUTHORIZATION["from"][2:].upper(),
@@ -98,10 +137,10 @@ class ClientOnChainVerificationTests(unittest.TestCase):
     def test_rpc_failures_remain_unknown_and_do_not_retry_the_paid_request(self):
         for error in (QueryError("RPC unavailable"), requests.Timeout()):
             with self.subTest(error=type(error).__name__):
-                status, _, errors, _, build, signed = self.run_client(
-                    args=("--verify-on-chain",), proof_error=error,
+                status, output, errors, _, build, signed = self.run_client(
+                    args=("--verify-on-chain", "--payment-json"), proof_error=error,
                 )
-                self.assertEqual(status, 1)
+                self.assertEqual((status, output), (1, ""))
                 self.assertIn("on-chain payment verification failed", errors)
                 self.assertIn("Reconcile the original payment before retrying", errors)
                 self.assertEqual(build.call_count, 1)
