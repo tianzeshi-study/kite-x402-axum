@@ -386,7 +386,7 @@ sum by (method, route) (
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PAY_TO` | Required | Receiving wallet address on Kite (`0x` plus 40 hex characters). |
-| `UPSTREAM_URL` | Required | Protected upstream origin URL. |
+| `UPSTREAM_URL` | Required | Protected upstream `http` or `https` URL; other values stop startup. |
 | `KITE_NETWORK` | `mainnet` | `mainnet` or `testnet`. |
 | `PRICE_USD` | `0.001` | Default price per call in USD, e.g. `0.001` or `$0.001`. It may use at most the asset's decimals and must be an amount a uint256 can hold. |
 | `ROUTE_PRICES_USD` | Empty | Optional JSON array of [route price overrides](#pricing-by-route). |
