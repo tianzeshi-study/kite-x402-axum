@@ -114,6 +114,7 @@ class ClientOnChainVerificationTests(unittest.TestCase):
                     self.assertEqual(json.loads(output), {
                         "httpStatus": 200, "transaction": TRANSACTION, "network": NETWORK,
                         "asset": ASSET, "amount": "2000", "payTo": selected["payTo"],
+                        "payer": authorization["from"], "nonce": authorization["nonce"],
                     })
                 else:
                     self.assertEqual((status, output), (1, ""))
