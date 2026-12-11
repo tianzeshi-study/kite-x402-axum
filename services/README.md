@@ -16,9 +16,9 @@ credentials and deployment secrets out of the example configuration.
 route, the checker sends an unpaid request using its method, path and example
 query. It compares the `402` challenge's payment options in order, including
 scheme, network, asset address, atomic amount and recipient. Example headers
-and body are documentation. The checker also expects HTTP 404 for an
-undeclared method and for an undeclared path under each distinct method in the
-manifest. It uses loopback and makes no payment.
+and body are documentation. The checker also expects HTTP 404 for ordinary
+`OPTIONS` requests to each distinct example target and for an undeclared path
+under each distinct method in the manifest. It uses loopback and makes no payment.
 
 Quote addresses and USD prices in YAML. For Axum routes with additional payment
 choices, list their effective alternatives in `extra_payment_options`, in quote

@@ -249,9 +249,10 @@ def validate_service(path, validator, binary):
             except (ValueError, OSError, HTTPException) as error:
                 raise ManifestError(f"{method} {target}: {error}") from error
             print(f"{path.parent.name}: {method} {target} — HTTP 402, {len(expected)} payment option(s) match")
-        status, _ = request(port, "OPTIONS", probes[0][1])
-        if status != 404:
-            raise ManifestError(f"undeclared method OPTIONS must return HTTP 404, got {status}")
+        for target in dict.fromkeys(target for _, target, _ in probes):
+            status, _ = request(port, "OPTIONS", target)
+            if status != 404:
+                raise ManifestError(f"undeclared method OPTIONS {target} must return HTTP 404, got {status}")
 
         # A template can match any single segment, but never a different depth.
         depth = max(path.count("/") for _, path in routes)
