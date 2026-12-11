@@ -325,4 +325,127 @@ mod tests {
         assert!(guard.validate(0, u64::MAX, 0).is_ok());
         assert!(guard.validate(0, 0, u64::MAX).is_err());
     }
+
+    // ---- randomized tests ---------------------------------------------------
+
+    use crate::test_util::Rng;
+
+    /// Reference verdict in 128-bit arithmetic, where nothing can saturate or
+    /// overflow, with the documented order of checks.
+    fn reference(
+        config: ExpirationGuardConfig,
+        valid_after: u64,
+        valid_before: u64,
+        now: u64,
+    ) -> Result<(), ExpirationError> {
+        let (after, before, now_w) = (
+            i128::from(valid_after),
+            i128::from(valid_before),
+            i128::from(now),
+        );
+        let drift = i128::from(config.max_drift_seconds);
+        if after > before {
+            return Err(ExpirationError::InvertedWindow {
+                valid_after,
+                valid_before,
+            });
+        }
+        if after > now_w + drift {
+            return Err(ExpirationError::NotYetValid { valid_after, now });
+        }
+        if before < now_w - drift {
+            return Err(ExpirationError::Expired { valid_before, now });
+        }
+        let remaining = (before - now_w).max(0);
+        if remaining < i128::from(config.min_remaining_validity_seconds) {
+            return Err(ExpirationError::InsufficientRemainingValidity {
+                remaining: remaining as u64,
+                min_required: config.min_remaining_validity_seconds,
+            });
+        }
+        Ok(())
+    }
+
+    fn interesting(rng: &mut Rng, now: u64) -> u64 {
+        match rng.below(8) {
+            0 => 0,
+            1 => 1,
+            2 => u64::MAX,
+            3 => u64::MAX - rng.below(100),
+            4 => now.saturating_add(rng.below(200)).saturating_sub(100),
+            5 => now,
+            6 => rng.next_u64(),
+            _ => rng.below(4_000_000_000),
+        }
+    }
+
+    #[test]
+    fn validation_matches_a_128_bit_reference_including_extreme_values() {
+        let mut rng = Rng::new(0xE791);
+        let mut verdicts = std::collections::BTreeMap::<String, u32>::new();
+        for round in 0..200_000 {
+            let now = interesting(&mut rng, 1_700_000_000);
+            let config = ExpirationGuardConfig::new(
+                [0, 1, 30, 3600, u64::MAX][rng.index(5)],
+                [0, 1, 5, 3600, u64::MAX][rng.index(5)],
+            );
+            let valid_after = interesting(&mut rng, now);
+            let valid_before = interesting(&mut rng, now);
+            let got = config.validate(valid_after, valid_before, now);
+            let expected = reference(config, valid_after, valid_before, now);
+            assert_eq!(
+                got, expected,
+                "round {round}: {config:?} after={valid_after} before={valid_before} now={now}"
+            );
+            let label = match &got {
+                Ok(()) => "ok".to_owned(),
+                Err(error) => format!("{error:?}")
+                    .split(|c: char| !c.is_alphanumeric())
+                    .next()
+                    .unwrap()
+                    .to_owned(),
+            };
+            *verdicts.entry(label).or_default() += 1;
+        }
+        // The generator must reach every outcome, or the comparison proves little.
+        for outcome in [
+            "ok",
+            "InvertedWindow",
+            "NotYetValid",
+            "Expired",
+            "InsufficientRemainingValidity",
+        ] {
+            assert!(
+                verdicts.get(outcome).copied().unwrap_or(0) > 100,
+                "{outcome} rarely hit: {verdicts:?}"
+            );
+        }
+    }
+
+    /// Time can only help a window that has already started: moving `now`
+    /// forward never turns "expired" back into "valid", and moving it back never
+    /// turns "not yet valid" into "valid".
+    #[test]
+    fn validity_is_monotonic_in_time() {
+        let mut rng = Rng::new(0x71BE);
+        for _ in 0..50_000 {
+            let config = ExpirationGuardConfig::new(rng.below(100), rng.below(20));
+            let valid_after = rng.below(10_000);
+            let valid_before = valid_after + rng.below(10_000);
+            let now = rng.below(30_000);
+            let later = now + 1 + rng.below(100);
+            if matches!(
+                config.validate(valid_after, valid_before, now),
+                Err(ExpirationError::Expired { .. })
+            ) {
+                assert!(config.validate(valid_after, valid_before, later).is_err());
+            }
+            if matches!(
+                config.validate(valid_after, valid_before, later),
+                Err(ExpirationError::NotYetValid { .. })
+            ) {
+                assert!(config.validate(valid_after, valid_before, now).is_err());
+            }
+        }
+    }
 }
