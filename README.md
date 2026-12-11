@@ -1117,9 +1117,13 @@ python service/scripts/kite_x402_client.py --payment-json --expect-quote quote.j
 ```
 
 On exit code zero, stdout contains one JSON object with `httpStatus` (an
-integer), `transaction` (the reported transaction hash), and the selected
+integer), `transaction` (the reported transaction hash), the selected
 terms `network`, `asset`, `amount` (a decimal string in atomic token units),
-and `payTo`. This mode omits the business response body and raw payment headers.
+and the authorization identity `payer`, `payTo`, `nonce`. Together with
+`network`, `asset` and `amount` these are exactly the arguments of the
+reconciliation command printed on stderr, so a caller that keeps this file can
+rebuild that command without re-parsing progress output.
+This mode omits the business response body and raw payment headers.
 The summary requires HTTP 2xx and a matching settlement receipt reported by
 the service. Combine it with `--verify-on-chain` to emit the summary only
 after the Kite RPC check confirms the transfer.
