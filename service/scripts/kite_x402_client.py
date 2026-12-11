@@ -467,6 +467,11 @@ def main() -> int:
         help="sign only if the selected quote matches this JSON file",
     )
     parser.add_argument(
+        "--payment-json",
+        action="store_true",
+        help="write only the successful payment summary JSON to stdout",
+    )
+    parser.add_argument(
         "--private-key",
         default=os.environ.get("X402_PRIVATE_KEY"),
         help="0x-prefixed testnet private key. Or set X402_PRIVATE_KEY instead.",
@@ -507,6 +512,9 @@ def main() -> int:
             parser.error("--asset requires --network to avoid cross-network ambiguity")
         if re.fullmatch(r"0x[0-9a-fA-F]{40}", args.asset) is None:
             parser.error("--asset must be a 20-byte EVM contract address")
+    if args.payment_json and (args.quote_only or args.quote_json or args.read_only_quote):
+        parser.error("--payment-json requires a signed payment and cannot be used with a quote-only mode")
+    progress = sys.stderr if args.payment_json else sys.stdout
 
     if args.read_only_quote:
         if args.body is not None:
@@ -562,7 +570,7 @@ def main() -> int:
         except ValueError:
             print("error: invalid private key supplied via --private-key or X402_PRIVATE_KEY", file=sys.stderr)
             return 2
-        print(f"payer address: {account.address}")
+        print(f"payer address: {account.address}", file=progress)
 
     headers = {}
     request_body = {"json": body}
@@ -571,7 +579,9 @@ def main() -> int:
         request_body = {"data": b"null"}
         headers["Content-Type"] = "application/json"
 
-    if not args.quote_json:
+    if args.payment_json:
+        print("\n--- 1) requesting a payment challenge", file=progress)
+    elif not args.quote_json:
         print(f"\n--- 1) unauthenticated {args.method} {args.url}")
     try:
         first = requests.request(
@@ -584,7 +594,7 @@ def main() -> int:
         )
         return 1
     if not args.quote_json:
-        print(f"HTTP {first.status_code}")
+        print(f"HTTP {first.status_code}", file=progress)
 
     if 300 <= first.status_code < 400:
         print(
@@ -595,7 +605,7 @@ def main() -> int:
         return 1
 
     if first.status_code != 402:
-        if args.quote_json:
+        if args.quote_json or args.payment_json:
             print(f"error: expected HTTP 402, received {first.status_code}", file=sys.stderr)
         else:
             print("Expected 402 Payment Required. Response body:")
@@ -612,7 +622,7 @@ def main() -> int:
     except (ValueError, RecursionError):
         print("error: invalid PAYMENT-REQUIRED header", file=sys.stderr)
         return 1
-    if not args.quote_only:
+    if not args.quote_only and not args.payment_json:
         print("\npayment required:")
         print(pretty(challenge))
 
@@ -681,7 +691,8 @@ def main() -> int:
         return 1
     print(
         f"\npayment option: network={requirements.get('network')} "
-        f"amount={requirements.get('amount')} (cap ${args.max_usd})"
+        f"amount={requirements.get('amount')} (cap ${args.max_usd})",
+        file=progress,
     )
     resource = challenge.get("resource")
     if resource is not None and (
@@ -692,7 +703,7 @@ def main() -> int:
         print("error: 402 challenge has an invalid `resource`", file=sys.stderr)
         return 1
 
-    print("\n--- 2) signing EIP-3009 TransferWithAuthorization")
+    print("\n--- 2) signing EIP-3009 TransferWithAuthorization", file=progress)
     try:
         payment_header = build_payment_header(
             args.private_key, account.address, requirements, resource=resource
@@ -713,7 +724,10 @@ def main() -> int:
     ]
     print(f"To reconcile this authorization: {shlex.join(reconcile_command)}", file=sys.stderr, flush=True)
 
-    print(f"\n--- 3) retrying {args.method} {args.url} with PAYMENT-SIGNATURE")
+    if args.payment_json:
+        print("\n--- 3) sending the signed request", file=progress)
+    else:
+        print(f"\n--- 3) retrying {args.method} {args.url} with PAYMENT-SIGNATURE")
     try:
         second = requests.request(
             args.method,
@@ -729,7 +743,7 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
-    print(f"HTTP {second.status_code}")
+    print(f"HTTP {second.status_code}", file=progress)
 
     if 300 <= second.status_code < 400:
         print(
@@ -747,11 +761,11 @@ def main() -> int:
             settlement = b64_decode_json(settle_header)
         except (ValueError, RecursionError):
             print("error: invalid PAYMENT-RESPONSE header", file=sys.stderr)
-        else:
+        if settlement is not None and not args.payment_json:
             print("\nsettlement (PAYMENT-RESPONSE):")
             print(pretty(settlement))
 
-    if second.status_code == 402 and not settle_header:
+    if not args.payment_json and second.status_code == 402 and not settle_header:
         # 验签被拒绝时，服务可能返回新的支付挑战。
         retry_challenge = second.headers.get("PAYMENT-REQUIRED")
         if retry_challenge:
@@ -763,11 +777,12 @@ def main() -> int:
                 print("\npayment rejected:")
                 print(pretty(rejection))
 
-    print("\nresponse body:")
-    try:
-        print(pretty(second.json()))
-    except (ValueError, RecursionError):
-        print(second.text)
+    if not args.payment_json:
+        print("\nresponse body:")
+        try:
+            print(pretty(second.json()))
+        except (ValueError, RecursionError):
+            print(second.text)
 
     # 结算回报不能证明 HTTP 操作成功；Requests 也可能直接返回 103 等信息响应。
     if not 200 <= second.status_code < 300:
@@ -793,6 +808,15 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    if args.payment_json:
+        print(json.dumps({
+            "httpStatus": second.status_code,
+            "transaction": transaction,
+            "network": requirements["network"],
+            "asset": requirements["asset"],
+            "amount": str(authorization["value"]),
+            "payTo": authorization["to"],
+        }))
     return 0
 
 
