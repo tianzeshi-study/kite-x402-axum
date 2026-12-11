@@ -29,13 +29,16 @@ class ServiceManifestTests(unittest.TestCase):
         self.manifest = yaml.safe_load(SAMPLE.read_text())
         self.endpoint = self.manifest["endpoints"][0]
 
-    def run_generate_env(self, root):
+    def write_catalog(self, root):
         sample = root / "services" / self.manifest["name"]
         sample.mkdir(parents=True)
         (sample / "service.yaml").write_text(yaml.safe_dump(self.manifest), encoding="utf-8")
         schema = root / "schema"
         schema.mkdir()
         (schema / "service.schema.json").write_text(json.dumps(VALIDATOR.schema), encoding="utf-8")
+
+    def run_generate_env(self, root):
+        self.write_catalog(root)
         output, errors = StringIO(), StringIO()
         with (
             patch.object(catalog, "ROOT", root),
@@ -153,6 +156,35 @@ class ServiceManifestTests(unittest.TestCase):
         self.assertTrue(path.startswith("/v1/"))
         self.assertGreater(path.count("/"), max(route.count("/") for _, route in routes))
 
+    def test_binary_checks_unlisted_path_for_each_distinct_declared_method(self):
+        expected = catalog.expected_options(self.manifest, self.endpoint)
+        probes = [
+            ("GET", "/v1/forecast", expected),
+            ("GET", "/v1/elevation", expected),
+            ("POST", "/v1/report", expected),
+        ]
+        routes = {(method, target) for method, target, _ in probes}
+        unknown_requests = []
+
+        def respond(port, method, path):
+            if (method, path) in routes:
+                return 402, encode_challenge(expected)
+            if method == "OPTIONS":
+                return 404, None
+            unknown_requests.append((method, path))
+            return (405 if method == "POST" else 404), None
+
+        with (
+            patch.object(catalog, "load_manifest", return_value=(self.manifest, routes, probes)),
+            patch.object(catalog, "load_pricing", return_value={}),
+            patch.object(catalog, "running_service", return_value=nullcontext(8402)),
+            patch.object(catalog, "request", side_effect=respond),
+            self.assertRaisesRegex(catalog.ManifestError, r"undeclared path POST .*HTTP 404, got 405"),
+        ):
+            catalog.validate_service(SAMPLE, VALIDATOR, Path("unused"))
+        self.assertEqual([method for method, _ in unknown_requests], ["GET", "POST"])
+        self.assertEqual(unknown_requests[0][1], unknown_requests[1][1])
+
     def test_deployed_cli_compares_the_public_quote_without_invoking_the_route(self):
         self.manifest.update(status="testnet", base_url="https://catalog.example:8443")
         self.endpoint.update(path="/v1/reports/{id}", method="POST", example_request={
@@ -172,12 +204,7 @@ class ServiceManifestTests(unittest.TestCase):
         ]:
             with self.subTest(status=status, message=message), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
-                sample = root / "services" / self.manifest["name"]
-                sample.mkdir(parents=True)
-                (sample / "service.yaml").write_text(yaml.safe_dump(self.manifest), encoding="utf-8")
-                schema = root / "schema"
-                schema.mkdir()
-                (schema / "service.schema.json").write_text(json.dumps(VALIDATOR.schema), encoding="utf-8")
+                self.write_catalog(root)
                 errors, output = StringIO(), StringIO()
                 with (
                     patch.object(catalog, "ROOT", root),
@@ -203,6 +230,64 @@ class ServiceManifestTests(unittest.TestCase):
                     self.assertIn(message, errors.getvalue())
                 else:
                     self.assertIn("deployed quote matches", output.getvalue())
+
+    def test_deployed_cli_can_require_catalog_examples_in_public_discovery(self):
+        self.manifest.update(status="testnet", base_url="https://catalog.example:8443")
+        self.endpoint.update(method="POST", path="/v1/reports/{id}", example_request={
+            "path_params": {"id": "some report"}, "query": {"fields": "summary"},
+        })
+        report = {"method": "POST", "path": "/v1/reports/some%20report"}
+        elevation = {"method": "GET", "path": "/v1/elevation"}
+        quotes = [
+            {"x402Version": 2, **target, "accepts": catalog.expected_options(self.manifest, endpoint)}
+            for target, endpoint in zip((report, elevation), self.manifest["endpoints"])
+        ]
+        for status, payload, message in (
+            (200, {"routes": [elevation, report, {"method": "GET", "path": "/v1/other"}]}, ""),
+            (200, {"routes": [elevation, {**report, "method": "GET"}]}, "missing routes in public discovery: POST /v1/reports/some%20report"),
+            (200, {}, "missing routes in public discovery: GET /v1/elevation, POST /v1/reports/some%20report"),
+            (200, {"routes": [None]}, "discovery route 1 must contain a string method and path"),
+            (302, {}, "discovery endpoint returned HTTP 302"),
+        ):
+            with self.subTest(status=status, message=message), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                self.write_catalog(root)
+                errors, output = StringIO(), StringIO()
+                with (
+                    patch.object(catalog, "ROOT", root),
+                    patch.object(sys, "argv", ["catalog", "--deployed", self.manifest["name"], "--require-discovery"]),
+                    patch.object(catalog, "HTTPSConnection") as connect,
+                    redirect_stderr(errors),
+                    redirect_stdout(output),
+                ):
+                    connection = connect.return_value
+                    response = connection.getresponse.return_value
+                    response.status = status
+                    response.read.side_effect = [json.dumps(body).encode() for body in [payload, *quotes]]
+                    self.assertEqual(catalog.main(), 1 if message else 0)
+                requests = [call.args for call in connection.request.call_args_list]
+                self.assertEqual(requests[0], ("GET", "/.well-known/x402"))
+                if message:
+                    self.assertIn(f"/.well-known/x402: {message}", errors.getvalue())
+                    self.assertEqual(len(requests), 1)
+                else:
+                    self.assertIn("public discovery includes all 2 catalog route(s)", output.getvalue())
+                    self.assertEqual(len(requests), 3)
+                    for (method, target), route in zip(requests[1:], (report, elevation)):
+                        self.assertEqual(method, "GET")
+                        self.assertEqual(urlsplit(target).path, "/.well-known/x402/quote")
+                        self.assertEqual(parse_qs(urlsplit(target).query), {key: [value] for key, value in route.items()})
+
+    def test_require_discovery_uses_deployed_mode_only(self):
+        errors = StringIO()
+        with (
+            patch.object(sys, "argv", ["catalog", "--service-bin", "unused", "--require-discovery"]),
+            redirect_stderr(errors),
+            self.assertRaises(SystemExit) as error,
+        ):
+            catalog.main()
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--require-discovery requires --deployed", errors.getvalue())
 
     def test_deployed_check_does_not_probe_draft_services(self):
         with (
