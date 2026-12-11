@@ -37,6 +37,60 @@ class ServiceManifestTests(unittest.TestCase):
         schema.mkdir()
         (schema / "service.schema.json").write_text(json.dumps(VALIDATOR.schema), encoding="utf-8")
 
+    def run_generate_env(self, root):
+        self.write_catalog(root)
+        output, errors = StringIO(), StringIO()
+        with (
+            patch.object(catalog, "ROOT", root),
+            patch.object(sys, "argv", ["catalog", "--generate-env", self.manifest["name"]]),
+            redirect_stdout(output),
+            redirect_stderr(errors),
+        ):
+            status = catalog.main()
+        return status, output.getvalue(), errors.getvalue()
+
+    def test_generate_env_preserves_templates_and_effective_options(self):
+        self.endpoint.update(
+            method="POST",
+            path="/v1/team's-reports/{id}",
+            example_request={"path_params": {"id": "sample report"}, "query": {"format": "short"}},
+            extra_payment_options=[
+                {"network": "eip155:2366", "price_usd": "0.002"},
+                {"network": "eip155:2368", "price_usd": "0.004"},
+            ],
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            status, output, errors = self.run_generate_env(root)
+            self.assertEqual(status, 0, errors)
+            self.assertEqual(errors, "")
+            config = root / "payment.env"
+            config.write_text(output, encoding="utf-8")
+            pricing = catalog.load_pricing(config, {("POST", self.endpoint["path"]), ("GET", "/v1/elevation")})
+
+        self.assertEqual(set(pricing), {line.split("=", 1)[0] for line in output.splitlines()})
+        self.assertEqual(json.loads(pricing.pop("ROUTE_PRICES_USD")), [
+            {
+                "method": "POST", "path": "/v1/team's-reports/{id}", "price": "0.001",
+                "extra_payment_options": [
+                    {"network": "mainnet", "price": "0.002"}, {"network": "testnet", "price": "0.004"},
+                ],
+            },
+            {"method": "GET", "path": "/v1/elevation", "price": "0.002", "extra_payment_options": []},
+        ])
+        self.assertEqual(pricing, {
+            "PAY_TO": self.manifest["pay_to"], "KITE_NETWORK": "testnet", "ROUTE_PRICES_REQUIRE_MATCH": "true",
+        })
+
+    def test_generate_env_fails_without_emitting_config_for_an_invalid_price(self):
+        self.manifest["endpoints"][1]["price_usd"] = "0"
+        with tempfile.TemporaryDirectory() as directory:
+            status, output, errors = self.run_generate_env(Path(directory))
+        self.assertEqual(status, 1)
+        self.assertEqual(output, "")
+        self.assertIn("GET /v1/elevation", errors)
+        self.assertIn("outside the positive uint256 range", errors)
+
     def test_converts_both_networks_in_quote_order(self):
         self.endpoint["extra_payment_options"] = [{"network": "eip155:2366", "price_usd": "0.002"}]
         expected = catalog.expected_options(self.manifest, self.endpoint)
