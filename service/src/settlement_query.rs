@@ -162,6 +162,8 @@ async fn summary(State(source): State<Source>) -> Result<Json<QuerySummary>, Sta
                     unconfirmed: totals.failed_count,
                     ..StatusCounts::default()
                 },
+                reported_success_volumes: totals.volumes.clone(),
+                confirmed_volumes: Vec::new(),
                 totals,
             }))
         }

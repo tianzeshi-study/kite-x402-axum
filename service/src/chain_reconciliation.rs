@@ -159,6 +159,55 @@ impl ChainRpc {
         quantity(&head).ok_or_else(|| error("Reconciliation RPC returned an invalid block height"))
     }
 
+    pub(crate) async fn check_reported(
+        &self,
+        payment: &SettlementReconciliation,
+        transaction: &str,
+    ) -> Result<Option<&'static str>, SettlementStorageError> {
+        let through = self.head(&payment.network).await? - CONFIRMATIONS;
+        let receipt = self
+            .call(
+                &payment.network,
+                "eth_getTransactionReceipt",
+                json!([transaction]),
+            )
+            .await?;
+        if receipt.is_null() {
+            return Ok(None);
+        }
+        let block = quantity(&receipt["blockNumber"])
+            .ok_or_else(|| error("Reported receipt has an invalid block height"))?;
+        let hash = hex_field(&receipt["blockHash"], 32)
+            .ok_or_else(|| error("Reported receipt has an invalid block hash"))?;
+        if hex_field(&receipt["transactionHash"], 32).as_deref() != Some(transaction) {
+            return Err(error("Receipt did not match the reported transaction hash"));
+        }
+        if block > through {
+            return Ok(None);
+        }
+        // A stale receipt from a fork is not evidence for or against the payment.
+        let canonical = self
+            .call(
+                &payment.network,
+                "eth_getBlockByNumber",
+                json!([format!("0x{block:x}"), false]),
+            )
+            .await?;
+        if quantity(&canonical["number"]) != Some(block)
+            || hex_field(&canonical["hash"], 32).as_deref() != Some(hash.as_str())
+        {
+            return Err(error(
+                "Reported receipt block is not canonical according to the RPC",
+            ));
+        }
+        let state = match quantity(&receipt["status"]) {
+            Some(1) => receipt_state(&receipt, payment, None)?,
+            Some(0) if receipt["logs"].as_array().is_some_and(Vec::is_empty) => "transfer_mismatch",
+            _ => return Err(error("Invalid status or logs in reported receipt")),
+        };
+        Ok(Some(state))
+    }
+
     pub(crate) async fn scan(
         &self,
         payment: &SettlementReconciliation,
@@ -221,7 +270,7 @@ impl ChainRpc {
         {
             return Err(error("Authorization receipt did not match the event"));
         }
-        let state = receipt_state(&receipt, payment, &used, &canceled, index, is_canceled)?;
+        let state = receipt_state(&receipt, payment, Some((index, is_canceled)))?;
         Ok(ScanResult::Resolved { state, transaction })
     }
 }
@@ -229,10 +278,7 @@ impl ChainRpc {
 fn receipt_state(
     receipt: &Value,
     payment: &SettlementReconciliation,
-    used: &[&str],
-    canceled: &[&str],
-    index: i64,
-    is_canceled: bool,
+    scanned_event: Option<(i64, bool)>,
 ) -> Result<&'static str, SettlementStorageError> {
     let logs = receipt["logs"]
         .as_array()
@@ -245,6 +291,16 @@ fn receipt_state(
     let receipt_block_hash = hex_field(&receipt["blockHash"], 32);
     let receipt_block = quantity(&receipt["blockNumber"]);
     for log in logs {
+        if hex_field(&log["address"], 20).is_none()
+            || log["topics"]
+                .as_array()
+                .is_none_or(|topics| topics.iter().any(|topic| hex_field(topic, 32).is_none()))
+            || log
+                .get("removed")
+                .is_some_and(|removed| removed.as_bool() != Some(false))
+        {
+            return Err(error("Invalid log in settlement receipt"));
+        }
         // 旧 RPC 可省略索引；已提供的索引必须是有效数量，不能用数组位置替代链上证据。
         if log
             .get("logIndex")
@@ -270,16 +326,26 @@ fn receipt_state(
             }
         }
     }
+    let payer = padded_address(&payment.payer);
+    let used = [USED, payer.as_str(), payment.nonce.as_str()];
+    let canceled = [CANCELED, payer.as_str(), payment.nonce.as_str()];
     let mut matching = logs.iter().enumerate().filter(|(_, log)| {
-        matches_event(log, &payment.asset, used) || matches_event(log, &payment.asset, canceled)
+        matches_event(log, &payment.asset, &used) || matches_event(log, &payment.asset, &canceled)
     });
     let Some((position, log)) = matching.next() else {
-        return Err(error("Receipt is missing the authorization event"));
+        return if scanned_event.is_some() {
+            Err(error("Receipt is missing the authorization event"))
+        } else {
+            Ok("transfer_mismatch")
+        };
     };
-    let expected = if is_canceled { canceled } else { used };
+    let index = quantity(&log["logIndex"]);
+    let is_canceled = matches_event(log, &payment.asset, &canceled);
     if matching.next().is_some()
-        || quantity(&log["logIndex"]) != Some(index)
-        || !matches_event(log, &payment.asset, expected)
+        || index.is_none()
+        || scanned_event.is_some_and(|(expected_index, expected_canceled)| {
+            index != Some(expected_index) || is_canceled != expected_canceled
+        })
     {
         return Err(error("Inconsistent authorization event in receipt"));
     }
@@ -294,21 +360,27 @@ fn receipt_state(
     let pay_to = padded_address(&payment.pay_to);
     let transfer = [TRANSFER, used[1], pay_to.as_str()];
     // In Kite's EIP-3009 tokens the transfer follows its authorization event.
-    if let Some(next) = logs.get(position + 1).filter(|next| {
-        matches_event(next, &payment.asset, &transfer)
-            && hex_field(&next["data"], 32).as_ref() == Some(&data)
-    }) {
-        // 授权索引已绑定eth_getLogs；数组相邻不能掩盖转账索引的重复、跳跃或溢出。
+    if let Some(next) = logs
+        .get(position + 1)
+        .filter(|next| matches_event(next, &payment.asset, &transfer))
+    {
+        // Array adjacency cannot override contradictory on-chain log indices.
         if next.get("logIndex").is_some_and(|value| {
             index
-                .checked_add(1)
+                .and_then(|index| index.checked_add(1))
                 .is_none_or(|expected| quantity(value) != Some(expected))
         }) {
             return Err(error(
                 "Receipt transfer log index is not adjacent to its authorization",
             ));
         }
-        Ok("confirmed")
+        let actual = hex_field(&next["data"], 32)
+            .ok_or_else(|| error("Receipt transfer has an invalid amount"))?;
+        Ok(if actual == data {
+            "confirmed"
+        } else {
+            "transfer_mismatch"
+        })
     } else {
         Ok("transfer_mismatch")
     }
@@ -387,6 +459,15 @@ mod tests {
     }
 
     async fn mock_rpc_payloads(events: Value, receipt: Value) -> String {
+        mock_rpc_with_block(Some(events), receipt, "0x130", Value::Null).await
+    }
+
+    async fn mock_rpc_with_block(
+        events: Option<Value>,
+        receipt: Value,
+        head: &'static str,
+        canonical: Value,
+    ) -> String {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let router = Router::new().route(
@@ -394,12 +475,14 @@ mod tests {
             post(move |Json(req): Json<Value>| {
                 let events = events.clone();
                 let receipt = receipt.clone();
+                let canonical = canonical.clone();
                 async move {
                     let result = match req["method"].as_str().unwrap() {
                         "eth_chainId" => json!("0x940"),
-                        "eth_blockNumber" => json!("0x130"),
-                        "eth_getLogs" => events,
+                        "eth_blockNumber" => json!(head),
+                        "eth_getLogs" => events.expect("reported receipts must be checked by hash"),
                         "eth_getTransactionReceipt" => receipt,
+                        "eth_getBlockByNumber" => canonical,
                         other => panic!("unexpected RPC method: {other}"),
                     };
                     Json(json!({"jsonrpc": "2.0", "id": req["id"], "result": result}))
@@ -408,6 +491,73 @@ mod tests {
         );
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         url
+    }
+
+    #[tokio::test]
+    async fn reported_receipts_wait_for_twelve_blocks_and_resolve_only_with_consistent_proof() {
+        let (_, matching) = payloads(false);
+        let tx = matching["transactionHash"].as_str().unwrap().to_owned();
+        let canonical = json!({ "number": "0x111", "hash": matching["blockHash"] });
+        let mut wrong_hash = matching.clone();
+        wrong_hash["transactionHash"] = json!(format!("0x{:064x}", 0x77));
+        let mut wrong_amount = matching.clone();
+        wrong_amount["logs"][1]["data"] = json!(format!("0x{:064x}", 1));
+        let mut unrelated = matching.clone();
+        unrelated["logs"].as_array_mut().unwrap().remove(0);
+        let mut reverted = matching.clone();
+        reverted["status"] = json!("0x0");
+        reverted["logs"] = json!([]);
+        let mut canceled = matching.clone();
+        canceled["logs"][0]["topics"][0] = json!(CANCELED);
+        canceled["logs"].as_array_mut().unwrap().pop();
+        let mut removed = matching.clone();
+        removed["logs"][0]["removed"] = json!(true);
+
+        for (receipt, head, block, expected) in [
+            (Value::Null, "0x11d", canonical.clone(), Ok(None)),
+            (matching.clone(), "0x11c", canonical.clone(), Ok(None)),
+            (
+                matching.clone(),
+                "0x11d",
+                canonical.clone(),
+                Ok(Some("confirmed")),
+            ),
+            (
+                matching,
+                "0x11d",
+                json!({"number": "0x111", "hash": format!("0x{:064x}", 0x77)}),
+                Err(()),
+            ),
+            (wrong_hash, "0x11d", canonical.clone(), Err(())),
+            (payloads(true).1, "0x11d", canonical.clone(), Err(())),
+            (
+                wrong_amount,
+                "0x11d",
+                canonical.clone(),
+                Ok(Some("transfer_mismatch")),
+            ),
+            (
+                unrelated,
+                "0x11d",
+                canonical.clone(),
+                Ok(Some("transfer_mismatch")),
+            ),
+            (
+                reverted,
+                "0x11d",
+                canonical.clone(),
+                Ok(Some("transfer_mismatch")),
+            ),
+            (canceled, "0x11d", canonical.clone(), Ok(Some("canceled"))),
+            (removed, "0x11d", canonical, Err(())),
+        ] {
+            let url = mock_rpc_with_block(None, receipt, head, block).await;
+            let rpc = ChainRpc::new(&url, &url).unwrap();
+            assert_eq!(
+                rpc.check_reported(&payment(), &tx).await.map_err(|_| ()),
+                expected
+            );
+        }
     }
 
     #[tokio::test]
@@ -454,10 +604,7 @@ mod tests {
         index: i64,
     ) -> Result<&'static str, SettlementStorageError> {
         let payment = payment();
-        let payer = padded_address(&payment.payer);
-        let used = [USED, payer.as_str(), payment.nonce.as_str()];
-        let canceled = [CANCELED, payer.as_str(), payment.nonce.as_str()];
-        receipt_state(receipt, &payment, &used, &canceled, index, false)
+        receipt_state(receipt, &payment, Some((index, false)))
     }
 
     #[test]
