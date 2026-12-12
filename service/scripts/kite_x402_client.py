@@ -341,6 +341,19 @@ def print_quote(version, requirements: dict, *, json_only=False) -> int:
     return 0
 
 
+def _url_for_log(value: str) -> str:
+    """Keep endpoint diagnostics without userinfo, query values or fragments."""
+    try:
+        target = urlsplit(value)
+        if target.scheme not in ("http", "https") or not target.hostname:
+            return "[invalid URL]"
+        # 端口/IPv6 等解析失败时也不能回显原值；实际 HTTP 请求仍使用未经修改的 URL。
+        _ = target.port
+        return urlunsplit((target.scheme, target.netloc.rsplit("@", 1)[-1], target.path, "", ""))
+    except (TypeError, ValueError):
+        return "[invalid URL]"
+
+
 def read_only_quote(
     url: str, method: str, network: Optional[str], asset: Optional[str] = None
 ) -> int:
@@ -610,10 +623,11 @@ def main() -> int:
         request_body = {"data": b"null"}
         headers["Content-Type"] = "application/json"
 
+    # JSON付款进度保留stderr；普通模式仅展示脱敏副本，实际HTTP目标仍使用原URL。
     if args.payment_json:
         print("\n--- 1) requesting a payment challenge", file=progress)
     elif not args.quote_json:
-        print(f"\n--- 1) unauthenticated {args.method} {args.url}")
+        print(f"\n--- 1) unauthenticated {args.method} {_url_for_log(args.url)}")
     try:
         first = requests.request(
             args.method, args.url, **request_body, headers=headers, timeout=30, allow_redirects=False,
@@ -768,7 +782,7 @@ def main() -> int:
     if args.payment_json:
         print("\n--- 3) sending the signed request", file=progress)
     else:
-        print(f"\n--- 3) retrying {args.method} {args.url} with PAYMENT-SIGNATURE")
+        print(f"\n--- 3) retrying {args.method} {_url_for_log(args.url)} with PAYMENT-SIGNATURE")
     try:
         second = requests.request(
             args.method,
