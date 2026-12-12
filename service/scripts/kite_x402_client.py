@@ -763,7 +763,17 @@ def main() -> int:
         "--amount", str(int(authorization["value"])),
         "--nonce", authorization["nonce"],
     ]
-    print(f"To reconcile this authorization: {shlex.join(reconcile_command)}", file=sys.stderr, flush=True)
+    if sys.platform == "win32":
+        # PowerShell须显式调用带空格的解释器；路径中的单引号按字面量转义。
+        quoted = (
+            argument if re.fullmatch(r"[A-Za-z0-9_./:\\-]+", argument)
+            else "'" + argument.replace("'", "''") + "'"
+            for argument in reconcile_command
+        )
+        reconcile_hint = "& " + " ".join(quoted)
+    else:
+        reconcile_hint = shlex.join(reconcile_command)
+    print(f"To reconcile this authorization: {reconcile_hint}", file=sys.stderr, flush=True)
 
     if args.payment_json:
         print("\n--- 3) sending the signed request", file=progress)
