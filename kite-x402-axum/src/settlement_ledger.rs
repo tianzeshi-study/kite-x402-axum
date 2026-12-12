@@ -90,8 +90,16 @@ pub(crate) fn decimal_uint256(value: &str) -> Option<String> {
 }
 
 #[derive(Debug)]
+struct StoredRecord {
+    sequence: u64,
+    record: SettlementRecord,
+    reconciliation: Option<SettlementReconciliation>,
+}
+
+#[derive(Debug)]
 struct Inner {
-    records: VecDeque<(SettlementRecord, Option<SettlementReconciliation>)>,
+    records: VecDeque<StoredRecord>,
+    last_sequence: u64,
     by_tx: HashMap<(String, String), SettlementRecord>,
     by_payer: HashMap<String, Vec<SettlementRecord>>,
     max_records: usize,
@@ -137,6 +145,7 @@ impl SettlementLedger {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 records: VecDeque::new(),
+                last_sequence: 0,
                 by_tx: HashMap::new(),
                 by_payer: HashMap::new(),
                 max_records: max_records.max(100),
@@ -178,7 +187,11 @@ impl SettlementLedger {
                 if previous.success {
                     return;
                 }
-                if let Some(index) = inner.records.iter().position(|(item, _)| item == &previous) {
+                if let Some(index) = inner
+                    .records
+                    .iter()
+                    .position(|item| item.record == previous)
+                {
                     inner.records.remove(index);
                 }
                 inner.remove_indexes(&previous);
@@ -187,8 +200,8 @@ impl SettlementLedger {
 
         // Enforce capacity limit
         if inner.records.len() >= inner.max_records {
-            if let Some((evicted, _)) = inner.records.pop_front() {
-                inner.remove_indexes(&evicted);
+            if let Some(evicted) = inner.records.pop_front() {
+                inner.remove_indexes(&evicted.record);
             }
         }
 
@@ -201,7 +214,16 @@ impl SettlementLedger {
             .entry(payer)
             .or_default()
             .push(record.clone());
-        inner.records.push_back((record, reconciliation));
+        inner.last_sequence = inner
+            .last_sequence
+            .checked_add(1)
+            .expect("ledger sequence exhausted");
+        let sequence = inner.last_sequence;
+        inner.records.push_back(StoredRecord {
+            sequence,
+            record,
+            reconciliation,
+        });
     }
 
     /// Retrieves a transaction only when its hash identifies one retained network.
@@ -243,7 +265,8 @@ impl SettlementLedger {
         let mut totals = BTreeMap::<(String, String), BigUint>::new();
         let mut successful_count = 0;
         let mut failed_count = 0;
-        for (record, _) in &inner.records {
+        for item in &inner.records {
+            let record = &item.record;
             if record.success {
                 successful_count += 1;
                 if let Some(amount) = record.amount.as_deref().and_then(decimal_uint256) {
@@ -281,7 +304,7 @@ impl SettlementLedger {
             .iter()
             .rev()
             .take(limit)
-            .map(|(record, _)| record.clone())
+            .map(|item| item.record.clone())
             .collect()
     }
 
@@ -303,15 +326,41 @@ impl SettlementLedger {
         limit: usize,
         matches: impl FnMut(&SettlementRecord) -> bool,
     ) -> Vec<(SettlementRecord, Option<SettlementReconciliation>)> {
+        self.recent_with_sequence(limit, None, matches)
+            .into_iter()
+            .map(|(_, record, reconciliation)| (record, reconciliation))
+            .collect()
+    }
+
+    /// Returns up to `limit` matching records and their insertion sequence,
+    /// newest first. Pass the last sequence from a page as `before_sequence`
+    /// to continue from that position, even if that entry has been replaced.
+    /// Sequences are scoped to this ledger instance. The predicate runs under
+    /// the ledger lock and must not access the ledger itself.
+    #[must_use]
+    pub fn recent_with_sequence(
+        &self,
+        limit: usize,
+        before_sequence: Option<u64>,
+        mut matches: impl FnMut(&SettlementRecord) -> bool,
+    ) -> Vec<(u64, SettlementRecord, Option<SettlementReconciliation>)> {
         let inner = self.inner.lock().expect("settlement ledger mutex poisoned");
-        let mut matches = matches;
+        let end = before_sequence.map_or(inner.records.len(), |before| {
+            inner.records.partition_point(|item| item.sequence < before)
+        });
         inner
             .records
-            .iter()
+            .range(..end)
             .rev()
-            .filter(|(record, _)| matches(record))
+            .filter(|item| matches(&item.record))
             .take(limit)
-            .cloned()
+            .map(|item| {
+                (
+                    item.sequence,
+                    item.record.clone(),
+                    item.reconciliation.clone(),
+                )
+            })
             .collect()
     }
 

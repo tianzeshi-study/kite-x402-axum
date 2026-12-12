@@ -351,7 +351,10 @@ The service exposes endpoints outside `/v1/*` that are unmetered (free) and neve
   - `uptime_seconds`: Seconds elapsed since service startup.
   - `webhooks`: Aggregate webhook delivery metrics. `enabled` indicates whether
     `WEBHOOK_URLS` is configured; `queued` counts waiting deliveries, including
-    retries; `in_flight` counts active HTTP attempts; `attempts_total`,
+    retries; `in_flight` counts active HTTP attempts (unexpired delivery leases
+    in PostgreSQL mode). In PostgreSQL mode both gauges describe the shared
+    outbox and refresh every five seconds; do not sum them across replicas.
+    `attempts_total`,
     `delivered_total`, `failed_attempts_total`, and `abandoned_total` are
     process-local cumulative counters. Failed attempts include attempts later
     abandoned. Abandoned deliveries include retry exhaustion, queue drops and
@@ -598,9 +601,9 @@ The service exposes lightweight Kubernetes-compatible health endpoints outside t
 
 ## Payment webhooks
 
-Set `WEBHOOK_URLS` to be notified of every settle attempt. After each attempt
-the service queues one event per URL and a single background worker delivers
-it with a `POST` of a JSON body:
+Set `WEBHOOK_URLS` to receive settlement notifications. The service queues one
+event with a separate delivery per configured URL. Background workers send it
+as a `POST` with a JSON body:
 
 ```json
 {"event_id": "evt_...", "event_type": "payment_settled", "timestamp_ms": 1700000000000,
@@ -646,7 +649,8 @@ request's signing timestamp is still captured before sending. The explicit-clock
 `deliver_next_at` API keeps the supplied time for scheduling, signing and result
 records to support deterministic tests.
 
-The queue lives in memory, and a full queue drops its oldest entries. During
+**Memory mode** (no `SETTLEMENT_DATABASE_URL`): the queue lives in memory,
+and a full queue drops its oldest entries. During
 [graceful shutdown](#bounded-graceful-shutdown), the service finishes active and
 due webhook deliveries within the shutdown window. Pending deliveries are lost
 when the process exits.
@@ -657,6 +661,42 @@ are recorded as abandoned. A replacement worker using the same dispatcher can re
 queued work with its original delivery/event IDs. Cancellation cannot undo a request
 already received, so receivers must still deduplicate. This does not persist the queue
 across process exits or change the graceful worker's shutdown deadline.
+
+**PostgreSQL mode** (`SETTLEMENT_DATABASE_URL` and `WEBHOOK_URLS` are both
+set; requires PostgreSQL 13+): the service commits the facilitator outcome
+and one outbox delivery per configured target in the same database transaction.
+If that commit fails, it does not return payment success or fall back to the
+in-memory queue. `payment_settled` still means the facilitator reported a
+valid success; it does not wait for chain confirmation. Background
+reconciliation does not emit a second event,
+and existing journal rows are not backfilled. If a process dies before it
+commits a facilitator outcome, there is no event for that outcome.
+
+Replicas claim pending deliveries with a 30-second database lease, then POST
+without holding a transaction open. If a process dies before recording the
+result, another replica can retry the same body and IDs after the lease expires.
+Only completed and recorded attempts count towards the persisted retry budget.
+A receiver can still see a duplicate if it accepted a POST before the worker
+died or lost the database connection. During graceful shutdown the worker
+finishes active attempts within the service deadline and leaves pending work
+in PostgreSQL. There is no ordering guarantee across replicas.
+
+Use the same `WEBHOOK_URLS` and signing configuration on all replicas sharing
+a settlement schema. PostgreSQL stores a SHA-256 fingerprint of each target,
+not its URL or signing secret. Removing or changing a URL leaves its old deliveries
+pending until a replica with the original URL drains them. New URLs receive new
+events only. The retry limit is captured when the event is queued; each attempt
+uses the signing secret configured on its worker at send time. Roll out receiver
+support for a rotated secret before changing the sender. An older binary still
+uses the memory queue for requests it serves, so complete the rollout to get
+transactional delivery for all new outcomes.
+
+The outbox retains delivered and abandoned rows for audit; it has no automatic
+retention or queue-size cap. Monitor database growth and archive or delete
+completed events according to your retention policy. Only remove an event whose
+deliveries are all terminal (`outcome` is `delivered` or `abandoned` and
+`finished_at` is set); deleting the event from `kite_x402_webhook_event_v1`
+cascades to its deliveries without deleting the settlement journal entry.
 
 Run `cargo test -p kite-x402-axum --locked --test webhook_interruption` for the
 localhost HTTP regression scenarios, alongside the normal workspace checks. They
@@ -834,6 +874,26 @@ PostgreSQL mode this is the last status update time. In memory it is the
 time the outcome was recorded. Memory mode lists `reported_success` and
 `unconfirmed`. PostgreSQL mode lists the statuses in the table below.
 
+When more matching records are available, the response includes an
+`X-Next-Cursor` header. Pass its value as the `cursor` query parameter on the
+same endpoint with the same `status`, `since`, and `before` filters. `limit`
+may change between requests. The header is absent on the final or empty page.
+Treat the cursor as an opaque value. Malformed cursors and cursors from a
+different storage mode return `400`.
+
+```sh
+curl --fail-with-body -i 'http://127.0.0.1:8412/settlements?limit=20&status=reported_success'
+# Set NEXT_CURSOR to the X-Next-Cursor value returned above.
+curl --fail-with-body -G 'http://127.0.0.1:8412/settlements' \
+  --data-urlencode "cursor=$NEXT_CURSOR" --data-urlencode 'status=reported_success' \
+  --data-urlencode 'limit=20'
+```
+
+Each page reflects the ledger when queried. Status updates can move entries
+above the cursor before you reach them. In-memory entries can also be evicted
+between pages, and in-memory cursors apply only to the running instance that
+issued them.
+
 `GET /settlements/{network}/{transaction}` returns one record for an `eip155`
 chain ID and a 32-byte `0x` transaction hash. With PostgreSQL,
 `GET /settlements/id/{id}` looks up the stable numeric ID returned by the list,
@@ -948,7 +1008,7 @@ separate schema and mock upstream, facilitator, and RPC endpoints:
 
 ```sh
 SETTLEMENT_TEST_DATABASE_URL=postgres://kite:password@127.0.0.1:5432/kite \
-  cargo test -p kite-x402-service --locked --test e2e durable_settlement -- --ignored
+  cargo test -p kite-x402-service --locked --test e2e durable_settlement -- --ignored --test-threads=1
 ```
 
 ### Reconciliation alerts
@@ -966,8 +1026,8 @@ every five seconds in the background. The scrape reads the cached sample.
 | `kite_x402_reconciliation_oldest_pending_age_seconds` | Seconds since the oldest pending attempt entered `settling`, or zero when the queue is empty. Records created before this metric use their last status update as an estimate. |
 | `kite_x402_reconciliation_snapshot_up` | `1` after a successful database sample and `0` before the first sample or after a collection failure. The pending count and age are omitted when this is `0`. |
 | `kite_x402_reconciliation_rpc_errors_total` | Process-local counter of background reconciliation scans that failed to query or validate chain RPC data. |
-| `kite_x402_webhook_queued` | Gauge: deliveries waiting in this replica's queue, including retries that are waiting out their backoff. Exposed when `WEBHOOK_URLS` is configured. |
-| `kite_x402_webhook_in_flight` | Gauge: deliveries being sent right now. |
+| `kite_x402_webhook_queued` | Gauge: deliveries awaiting a send or retry (shared across replicas in PostgreSQL mode). Exposed when `WEBHOOK_URLS` is configured. |
+| `kite_x402_webhook_in_flight` | Gauge: deliveries being sent (shared leases in PostgreSQL mode). |
 | `kite_x402_webhook_attempts_total` | Process-local counter of completed HTTP delivery attempts. |
 | `kite_x402_webhook_delivered_total` | Process-local counter of deliveries the receiver accepted with a 2xx response. |
 | `kite_x402_webhook_failed_attempts_total` | Process-local counter of failed attempts, including attempts that were later abandoned. |

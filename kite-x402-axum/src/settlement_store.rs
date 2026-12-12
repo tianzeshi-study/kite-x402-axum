@@ -1,6 +1,7 @@
 //! Durable authorization fencing and settlement journal interface.
 
 use crate::settlement_ledger::{SettlementReconciliation, SettlementRecord};
+use crate::webhook::PaymentEvent;
 use async_trait::async_trait;
 
 /// A durable storage operation failed. Details are available to the server logs.
@@ -45,4 +46,17 @@ pub trait SettlementStore: std::fmt::Debug + Send + Sync {
         id: i64,
         record: &SettlementRecord,
     ) -> Result<bool, SettlementStorageError>;
+
+    /// Persist the facilitator outcome and, if supported, its webhook event in
+    /// the same transaction. The event describes the proposed outcome; if the
+    /// store rejects a reported success, it must persist a failure event instead.
+    /// Existing stores may ignore the event and keep their original behavior.
+    async fn finish_settlement_with_event(
+        &self,
+        id: i64,
+        record: &SettlementRecord,
+        _event: &PaymentEvent,
+    ) -> Result<bool, SettlementStorageError> {
+        self.finish_settlement(id, record).await
+    }
 }

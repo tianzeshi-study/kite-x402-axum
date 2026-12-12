@@ -3,6 +3,7 @@
 use std::{
     fmt,
     sync::atomic::{AtomicU64, Ordering},
+    sync::Arc,
     time::Duration,
 };
 
@@ -12,19 +13,25 @@ use kite_x402_axum::{
         LedgerSummary, SettlementReconciliation, SettlementRecord, SettlementVolume,
     },
     settlement_store::{SettlementStorageError, SettlementStore},
+    webhook::{PaymentEvent, WebhookConfig},
 };
 use serde::Serialize;
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
-    ConnectOptions, PgPool, Row,
+    types::chrono::{DateTime, Utc},
+    ConnectOptions, PgPool, Postgres, QueryBuilder, Row,
 };
 use tokio::sync::watch;
 
-use crate::chain_reconciliation::{normalized_hex, ChainRpc, ScanResult};
+use crate::{
+    chain_reconciliation::{normalized_hex, ChainRpc, ScanResult},
+    webhook_outbox::Outbox,
+};
 
 pub(crate) struct DurableStore {
     pool: PgPool,
     rpc: ChainRpc,
+    outbox: Option<Arc<Outbox>>,
     pending_metrics: watch::Sender<Option<PendingMetrics>>,
     rpc_scan_errors: AtomicU64,
 }
@@ -47,12 +54,12 @@ pub(crate) struct Attempt {
     pub(crate) payment: SettlementReconciliation,
     pub(crate) transaction: Option<String>,
     pub(crate) state: String,
-    pub(crate) timestamp_secs: i64,
+    pub(crate) updated_at: DateTime<Utc>,
     scan_from: Option<i64>,
 }
 
 const COLUMNS: &str = "id, network, asset, payer, pay_to, nonce, amount_atomic::text AS amount, \
-                      state, transaction_hash, FLOOR(EXTRACT(EPOCH FROM updated_at))::bigint AS timestamp, scan_from";
+                      state, transaction_hash, updated_at, scan_from";
 
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct StatusCounts {
@@ -89,14 +96,18 @@ impl Attempt {
             },
             transaction: row.try_get("transaction_hash")?,
             state: row.try_get("state")?,
-            timestamp_secs: row.try_get("timestamp")?,
+            updated_at: row.try_get("updated_at")?,
             scan_from: row.try_get("scan_from")?,
         })
     }
 }
 
 impl DurableStore {
-    pub(crate) async fn connect(url: &str, rpc: ChainRpc) -> Result<Self, sqlx::Error> {
+    pub(crate) async fn connect(
+        url: &str,
+        rpc: ChainRpc,
+        webhooks: Option<WebhookConfig>,
+    ) -> Result<Self, sqlx::Error> {
         let options = url
             .parse::<PgConnectOptions>()?
             .options([("statement_timeout", "5000"), ("synchronous_commit", "on")])
@@ -121,11 +132,56 @@ impl DurableStore {
             .await?;
         tx.commit().await?;
         Ok(Self {
+            outbox: webhooks.map(|config| Arc::new(Outbox::new(pool.clone(), config))),
             pool,
             rpc,
             pending_metrics: watch::channel(None).0,
             rpc_scan_errors: AtomicU64::new(0),
         })
+    }
+
+    pub(crate) fn outbox(&self) -> Option<Arc<Outbox>> {
+        self.outbox.clone()
+    }
+
+    async fn persist_outcome(
+        &self,
+        id: i64,
+        record: &SettlementRecord,
+        event: Option<&PaymentEvent>,
+    ) -> Result<bool, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let hash = normalized_hex(&record.tx_hash, 32);
+        let updated = sqlx::query(
+            "UPDATE kite_x402_settlement_v1 SET state = CASE WHEN $2 THEN 'reported_success' ELSE state END, \
+             transaction_hash = $3, updated_at = NOW(), \
+             next_check_at = NOW() WHERE id = $1 AND state = 'settling'",
+        ).bind(id).bind(record.success).bind(&hash).execute(&mut *tx).await?;
+        let accepted = if updated.rows_affected() == 1 {
+            true
+        } else {
+            // The read-only worker can resolve an attempt before /settle returns.
+            // Lock the extant row so the decision and the event commit together.
+            let agrees: Option<(bool,)> = sqlx::query_as(
+                "SELECT COALESCE(state = 'confirmed' AND transaction_hash = $2, false)
+                 FROM kite_x402_settlement_v1 WHERE id = $1 FOR UPDATE",
+            )
+            .bind(id)
+            .bind(hash)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((agrees,)) = agrees else {
+                return Ok(false);
+            };
+            !record.success || agrees
+        };
+        if let Some((outbox, event)) = self.outbox.as_ref().zip(event) {
+            outbox
+                .enqueue(&mut tx, id, event, record.success && accepted)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(accepted)
     }
 
     pub(crate) fn metrics(&self) -> (Option<PendingMetrics>, u64) {
@@ -182,19 +238,38 @@ impl DurableStore {
         status: Option<&str>,
         since: Option<i64>,
         before: Option<i64>,
+        cursor: Option<(DateTime<Utc>, i64)>,
     ) -> Result<Vec<Attempt>, sqlx::Error> {
-        let sql = format!(
-            "SELECT {COLUMNS} FROM kite_x402_settlement_v1 WHERE state <> 'verifying'
-             AND ($2::text IS NULL OR state = $2)
-             AND ($3::bigint IS NULL OR updated_at >= to_timestamp($3::bigint::double precision))
-             AND ($4::bigint IS NULL OR updated_at < to_timestamp($4::bigint::double precision))
-             ORDER BY updated_at DESC, id DESC LIMIT $1"
-        );
-        let rows = sqlx::query(&sql)
-            .bind(limit)
-            .bind(status)
-            .bind(since)
-            .bind(before)
+        let mut query = QueryBuilder::<Postgres>::new(format!(
+            "SELECT {COLUMNS} FROM kite_x402_settlement_v1 WHERE state <> 'verifying'"
+        ));
+        if let Some(status) = status {
+            query.push(" AND state = ").push_bind(status);
+        }
+        if let Some(since) = since {
+            query
+                .push(" AND updated_at >= to_timestamp(")
+                .push_bind(since)
+                .push("::bigint::double precision)");
+        }
+        if let Some(before) = before {
+            query
+                .push(" AND updated_at < to_timestamp(")
+                .push_bind(before)
+                .push("::bigint::double precision)");
+        }
+        if let Some((updated_at, id)) = cursor {
+            query
+                .push(" AND (updated_at, id) < (")
+                .push_bind(updated_at)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        let rows = query
+            .push(" ORDER BY updated_at DESC, id DESC LIMIT ")
+            .push_bind(limit)
+            .build()
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(Attempt::from_row).collect()
@@ -488,21 +563,19 @@ impl SettlementStore for DurableStore {
         id: i64,
         record: &SettlementRecord,
     ) -> Result<bool, SettlementStorageError> {
-        let tx = normalized_hex(&record.tx_hash, 32);
-        let updated = sqlx::query(
-            "UPDATE kite_x402_settlement_v1 SET state = CASE WHEN $2 THEN 'reported_success' ELSE state END, \
-             transaction_hash = $3, updated_at = NOW(), \
-             next_check_at = NOW() WHERE id = $1 AND state = 'settling'",
-        ).bind(id).bind(record.success).bind(&tx)
-            .execute(&self.pool).await.map_err(storage_error)?;
-        if updated.rows_affected() == 1 || !record.success {
-            return Ok(true);
-        }
-        // The read-only worker can resolve the attempt while /settle is in flight.
-        // A purported success may only be returned if the proof agrees with it.
-        let agrees: Option<bool> = sqlx::query_scalar(
-            "SELECT state = 'confirmed' AND transaction_hash = $2 FROM kite_x402_settlement_v1 WHERE id = $1",
-        ).bind(id).bind(tx).fetch_optional(&self.pool).await.map_err(storage_error)?;
-        Ok(agrees.unwrap_or(false))
+        self.persist_outcome(id, record, None)
+            .await
+            .map_err(storage_error)
+    }
+
+    async fn finish_settlement_with_event(
+        &self,
+        id: i64,
+        record: &SettlementRecord,
+        event: &PaymentEvent,
+    ) -> Result<bool, SettlementStorageError> {
+        self.persist_outcome(id, record, Some(event))
+            .await
+            .map_err(storage_error)
     }
 }
