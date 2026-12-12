@@ -198,3 +198,18 @@ base-10 atomic amount. Each record carries the token contract as `asset`.
 `LedgerSummary::volumes` groups successful volume by `network` and `asset`.
 Use `SettlementLedger::with_store` to supply the optional durable payment
 store. Database-backed reads are provided by the backend implementation.
+
+### Payer history retention
+
+The in-memory ledger retains each payer's history in insertion order and returns
+an owned `Vec<SettlementRecord>` snapshot from `find_by_payer`. Its internal queue
+avoids shifting all later records when global capacity evicts that payer's oldest
+entry. Replacing an older failed transaction still requires a linear search;
+transaction identity, capacity, reconciliation and durable storage are unchanged.
+
+Run the bounded local benchmark with
+`cargo run -p kite-x402-axum --release --locked --example payer_retention_bench`.
+It times 20,000 writes after filling each capacity (100, 1,000 and 10,000), with
+three samples per capacity, and verifies the retained results outside the timing.
+Compare the same machine and build profile; the timings are not a CI threshold.
+The fixtures are unconfirmed local attempts, without RPC or payment operations.
