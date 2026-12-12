@@ -18,7 +18,8 @@ use kite_x402_axum::{
 use serde::Serialize;
 use sqlx::{
     postgres::{PgConnectOptions, PgPoolOptions},
-    ConnectOptions, PgPool, Row,
+    types::chrono::{DateTime, Utc},
+    ConnectOptions, PgPool, Postgres, QueryBuilder, Row,
 };
 use tokio::sync::watch;
 
@@ -53,12 +54,12 @@ pub(crate) struct Attempt {
     pub(crate) payment: SettlementReconciliation,
     pub(crate) transaction: Option<String>,
     pub(crate) state: String,
-    pub(crate) timestamp_secs: i64,
+    pub(crate) updated_at: DateTime<Utc>,
     scan_from: Option<i64>,
 }
 
 const COLUMNS: &str = "id, network, asset, payer, pay_to, nonce, amount_atomic::text AS amount, \
-                      state, transaction_hash, FLOOR(EXTRACT(EPOCH FROM updated_at))::bigint AS timestamp, scan_from";
+                      state, transaction_hash, updated_at, scan_from";
 
 #[derive(Debug, Default, Serialize)]
 pub(crate) struct StatusCounts {
@@ -95,7 +96,7 @@ impl Attempt {
             },
             transaction: row.try_get("transaction_hash")?,
             state: row.try_get("state")?,
-            timestamp_secs: row.try_get("timestamp")?,
+            updated_at: row.try_get("updated_at")?,
             scan_from: row.try_get("scan_from")?,
         })
     }
@@ -237,19 +238,38 @@ impl DurableStore {
         status: Option<&str>,
         since: Option<i64>,
         before: Option<i64>,
+        cursor: Option<(DateTime<Utc>, i64)>,
     ) -> Result<Vec<Attempt>, sqlx::Error> {
-        let sql = format!(
-            "SELECT {COLUMNS} FROM kite_x402_settlement_v1 WHERE state <> 'verifying'
-             AND ($2::text IS NULL OR state = $2)
-             AND ($3::bigint IS NULL OR updated_at >= to_timestamp($3::bigint::double precision))
-             AND ($4::bigint IS NULL OR updated_at < to_timestamp($4::bigint::double precision))
-             ORDER BY updated_at DESC, id DESC LIMIT $1"
-        );
-        let rows = sqlx::query(&sql)
-            .bind(limit)
-            .bind(status)
-            .bind(since)
-            .bind(before)
+        let mut query = QueryBuilder::<Postgres>::new(format!(
+            "SELECT {COLUMNS} FROM kite_x402_settlement_v1 WHERE state <> 'verifying'"
+        ));
+        if let Some(status) = status {
+            query.push(" AND state = ").push_bind(status);
+        }
+        if let Some(since) = since {
+            query
+                .push(" AND updated_at >= to_timestamp(")
+                .push_bind(since)
+                .push("::bigint::double precision)");
+        }
+        if let Some(before) = before {
+            query
+                .push(" AND updated_at < to_timestamp(")
+                .push_bind(before)
+                .push("::bigint::double precision)");
+        }
+        if let Some((updated_at, id)) = cursor {
+            query
+                .push(" AND (updated_at, id) < (")
+                .push_bind(updated_at)
+                .push(", ")
+                .push_bind(id)
+                .push(")");
+        }
+        let rows = query
+            .push(" ORDER BY updated_at DESC, id DESC LIMIT ")
+            .push_bind(limit)
+            .build()
             .fetch_all(&self.pool)
             .await?;
         rows.iter().map(Attempt::from_row).collect()

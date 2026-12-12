@@ -1446,6 +1446,95 @@ async fn isolated_settlement_database() -> (sqlx::PgPool, reqwest::Url, String) 
 
 #[tokio::test]
 #[ignore = "requires an isolated PostgreSQL server; see SETTLEMENT_TEST_DATABASE_URL"]
+async fn durable_settlement_cursor_preserves_microseconds_and_breaks_timestamp_ties() {
+    let (admin, db_url, schema) = isolated_settlement_database().await;
+    let mocks = Mocks::start().await;
+    let query_port = free_port();
+    let mut port = free_port();
+    while port == query_port {
+        port = free_port();
+    }
+    let mut env = Service::base_env(&mocks, port);
+    env.extend([
+        ("SETTLEMENT_DATABASE_URL".into(), db_url.to_string()),
+        ("SETTLEMENT_QUERY_PORT".into(), query_port.to_string()),
+    ]);
+    let svc = Service::start(env).await;
+    let journal = sqlx::PgPool::connect(db_url.as_str()).await.unwrap();
+    sqlx::query(
+        "INSERT INTO kite_x402_settlement_v1
+            (id, network, asset, payer, pay_to, nonce, amount_atomic, state, lease_until, updated_at)
+         SELECT id, 'eip155:2368', 'token', 'payer', 'recipient', id::text, 7, state,
+            NOW() + INTERVAL '1 hour', TIMESTAMPTZ '2023-11-14 22:13:20+00' + age
+         FROM (VALUES
+            (1, 'confirmed', INTERVAL '3 microseconds'),
+            (2, 'confirmed', INTERVAL '2 microseconds'),
+            (3, 'confirmed', INTERVAL '2 microseconds'),
+            (4, 'confirmed', INTERVAL '1 microsecond'),
+            (5, 'upstream_failed', INTERVAL '4 microseconds'),
+            (6, 'confirmed', INTERVAL '1 second'),
+            (7, 'confirmed', INTERVAL '-1 microsecond')
+         ) AS fixture(id, state, age)",
+    )
+    .execute(&journal)
+    .await
+    .unwrap();
+
+    let url = format!("http://127.0.0.1:{query_port}/settlements");
+    let filters = "status=confirmed&since=1700000000&before=1700000001";
+    let mut cursor = None;
+    for (limit, expected, has_more) in [
+        (1, &[1][..], true),
+        (2, &[3, 2][..], true),
+        (2, &[4][..], false),
+    ] {
+        let mut request_url = format!("{url}?{filters}&limit={limit}");
+        if let Some(position) = &cursor {
+            request_url.push_str(&format!("&cursor={position}"));
+        }
+        let page = svc.http.get(request_url).send().await.unwrap();
+        assert_eq!(page.status(), 200);
+        cursor = page
+            .headers()
+            .get("x-next-cursor")
+            .map(|next| next.to_str().unwrap().to_owned());
+        assert_eq!(cursor.is_some(), has_more);
+        let entries = page.json::<Vec<Value>>().await.unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry["id"].as_i64().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(entries
+            .iter()
+            .all(|entry| entry["timestamp_secs"] == 1700000000));
+    }
+    for cursor in [
+        "v1.m.1",
+        "v1.p.1700000000000000.0",
+        "v1.p.9223372036854775807.1",
+    ] {
+        let invalid = svc
+            .http
+            .get(format!("{url}?cursor={cursor}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), 400, "{cursor}");
+    }
+
+    drop(svc);
+    journal.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated PostgreSQL server; see SETTLEMENT_TEST_DATABASE_URL"]
 async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
     use axum::{extract::State, routing::post, Json, Router};
     use std::sync::{

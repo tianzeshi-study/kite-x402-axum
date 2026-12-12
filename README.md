@@ -874,6 +874,26 @@ PostgreSQL mode this is the last status update time. In memory it is the
 time the outcome was recorded. Memory mode lists `reported_success` and
 `unconfirmed`. PostgreSQL mode lists the statuses in the table below.
 
+When more matching records are available, the response includes an
+`X-Next-Cursor` header. Pass its value as the `cursor` query parameter on the
+same endpoint with the same `status`, `since`, and `before` filters. `limit`
+may change between requests. The header is absent on the final or empty page.
+Treat the cursor as an opaque value. Malformed cursors and cursors from a
+different storage mode return `400`.
+
+```sh
+curl --fail-with-body -i 'http://127.0.0.1:8412/settlements?limit=20&status=reported_success'
+# Set NEXT_CURSOR to the X-Next-Cursor value returned above.
+curl --fail-with-body -G 'http://127.0.0.1:8412/settlements' \
+  --data-urlencode "cursor=$NEXT_CURSOR" --data-urlencode 'status=reported_success' \
+  --data-urlencode 'limit=20'
+```
+
+Each page reflects the ledger when queried. Status updates can move entries
+above the cursor before you reach them. In-memory entries can also be evicted
+between pages, and in-memory cursors apply only to the running instance that
+issued them.
+
 `GET /settlements/{network}/{transaction}` returns one record for an `eip155`
 chain ID and a 32-byte `0x` transaction hash. With PostgreSQL,
 `GET /settlements/id/{id}` looks up the stable numeric ID returned by the list,
