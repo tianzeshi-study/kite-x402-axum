@@ -839,6 +839,63 @@ async fn debug_header_logs_omit_repeated_and_non_utf8_values() {
 // the happy path, end to end
 // ===========================================================================
 
+// 探测状态由当前请求呈现；服务器内部的后台探测缓存不属于HTTP缓存。
+fn assert_probe_not_cached(response: &reqwest::Response, path: &str) {
+    assert_eq!(
+        response
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store"),
+        "health_probe_cache_control: {path} must not be stored by HTTP caches"
+    );
+}
+
+#[tokio::test]
+async fn health_probe_liveness_responses_are_not_stored() {
+    let mocks = Mocks::start().await;
+    for security_enabled in ["true", "false"] {
+        let env = env_with(
+            Service::base_env(&mocks, free_port()),
+            "SECURITY_HEADERS_ENABLED",
+            security_enabled,
+        );
+        let svc = Service::start(env).await;
+        for path in [
+            "/healthz",
+            "/healthz?probe=cache",
+            "/livez",
+            "/livez?probe=cache",
+        ] {
+            let response = svc.get(path).await;
+            assert_eq!(response.status(), 200);
+            assert_probe_not_cached(&response, path);
+            assert_eq!(
+                response.headers().contains_key("x-content-type-options"),
+                security_enabled == "true"
+            );
+            let body = response.json::<Value>().await.unwrap();
+            if path.starts_with("/healthz") {
+                assert_eq!(
+                    body,
+                    json!({"ok": true, "network": "eip155:2368", "asset": "pieUSD", "price": "$0.001"})
+                );
+            } else {
+                assert_eq!(body["status"], "ok");
+                assert!(body["uptime_seconds"].is_u64());
+            }
+            let response = svc.http.head(svc.url(path)).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert_probe_not_cached(&response, path);
+            assert!(response.bytes().await.unwrap().is_empty());
+        }
+    }
+    assert!(
+        mocks.timeline().is_empty(),
+        "liveness must not invoke facilitator or upstream work"
+    );
+}
+
 #[tokio::test]
 async fn healthz_is_free_and_never_contacts_the_backends() {
     let mocks = Mocks::start().await;
@@ -1019,11 +1076,16 @@ async fn readyz_probes_facilitator_and_returns_status() {
 
     let resp = svc.get("/readyz").await;
     assert_eq!(resp.status(), 200);
+    assert_probe_not_cached(&resp, "/readyz");
     let body = resp.json::<Value>().await.unwrap();
     assert_eq!(body["status"], "ready");
     assert_eq!(body["facilitator"], "ok");
     assert_eq!(body["network"], "eip155:2368");
     assert_eq!(body["networks"], json!(["eip155:2368"]));
+    let head = svc.http.head(svc.url("/readyz")).send().await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert_probe_not_cached(&head, "/readyz");
+    assert!(head.bytes().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1123,10 +1185,15 @@ async fn readyz_returns_503_when_facilitator_is_down_while_healthz_stays_200() {
 
     let readyz = svc.get("/readyz").await;
     assert_eq!(readyz.status(), 503);
+    assert_probe_not_cached(&readyz, "/readyz");
     let body = readyz.json::<Value>().await.unwrap();
     assert_eq!(body["status"], "not_ready");
     assert_eq!(body["facilitator"], "unreachable");
     assert!(body["error"].as_str().is_some());
+    let head = svc.http.head(svc.url("/readyz")).send().await.unwrap();
+    assert_eq!(head.status(), 503);
+    assert_probe_not_cached(&head, "/readyz");
+    assert!(head.bytes().await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -4956,6 +5023,7 @@ async fn background_probe_startup_does_not_fall_back_to_live_requests() {
             .await
             .expect("readiness must not wait for the initial facilitator probe");
         assert_eq!(resp.status(), 503);
+        assert_probe_not_cached(&resp, "/readyz");
         let body = resp.json::<Value>().await.unwrap();
         assert_eq!(body["status"], "not_ready");
         assert_eq!(body["facilitator"], "pending");
@@ -4968,6 +5036,7 @@ async fn background_probe_startup_does_not_fall_back_to_live_requests() {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let resp = svc.get("/readyz").await;
+        assert_probe_not_cached(&resp, "/readyz");
         if resp.status() == 200 {
             let body = resp.json::<Value>().await.unwrap();
             assert_eq!(body["facilitator"], "ok");
@@ -4975,6 +5044,7 @@ async fn background_probe_startup_does_not_fall_back_to_live_requests() {
             break;
         }
         assert_eq!(resp.status(), 503);
+        assert_probe_not_cached(&resp, "/readyz");
         assert!(
             Instant::now() < deadline,
             "initial result never reached the cache"
@@ -5018,10 +5088,15 @@ async fn background_probe_serves_readyz_from_cache_instead_of_probing_per_reques
     for _ in 0..10 {
         let resp = svc.get("/readyz").await;
         assert_eq!(resp.status(), 200);
+        assert_probe_not_cached(&resp, "/readyz");
         let body = resp.json::<Value>().await.unwrap();
         assert_eq!(body["status"], "ready");
         assert!(body["checked_at"].as_u64().unwrap() > 0);
     }
+    let head = svc.http.head(svc.url("/readyz")).send().await.unwrap();
+    assert_eq!(head.status(), 200);
+    assert_probe_not_cached(&head, "/readyz");
+    assert!(head.bytes().await.unwrap().is_empty());
     assert_eq!(
         hits.load(Ordering::SeqCst),
         before,
@@ -5086,6 +5161,7 @@ async fn background_probe_reports_an_unreachable_facilitator_as_503_with_check_t
     loop {
         let resp = svc.get("/readyz").await;
         assert_eq!(resp.status(), 503);
+        assert_probe_not_cached(&resp, "/readyz");
         let body = resp.json::<Value>().await.unwrap();
         assert_eq!(body["status"], "not_ready");
         if body.get("checked_at").is_some() {
