@@ -111,9 +111,11 @@ class ClientOnChainVerificationTests(unittest.TestCase):
                 )
                 if proof["status"] == "confirmed":
                     self.assertEqual(status, 0)
+                    # 与 `test_kite_x402_client_payment_json.py` 同一份契约：摘要同时携带授权身份。
                     self.assertEqual(json.loads(output), {
                         "httpStatus": 200, "transaction": TRANSACTION, "network": NETWORK,
-                        "asset": ASSET, "amount": "2000", "payTo": selected["payTo"],
+                        "asset": ASSET, "amount": "2000", "payer": PAYER,
+                        "payTo": selected["payTo"], "nonce": authorization["nonce"],
                     })
                 else:
                     self.assertEqual((status, output), (1, ""))
