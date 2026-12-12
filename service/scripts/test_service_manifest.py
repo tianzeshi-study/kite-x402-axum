@@ -3,11 +3,12 @@ from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from jsonschema import Draft202012Validator
@@ -380,6 +381,78 @@ class ServiceManifestTests(unittest.TestCase):
         endpoint["example_request"]["path_params"] = {}
         with self.assertRaisesRegex(catalog.ManifestError, r"path_params\.id"):
             catalog.example_target(endpoint)
+
+
+class ManifestEnvironmentTests(unittest.TestCase):
+    def capture_launch(self, platform, host):
+        pricing = {"PAY_TO": "catalog-recipient", "PRICE_USD": "0.001"}
+        child = MagicMock()
+        child.poll.return_value = None
+        process = MagicMock()
+        process.__enter__.return_value = child
+        listener = MagicMock()
+        listener.__enter__.return_value.getsockname.return_value = ("0.0.0.0", 43210)
+        with (
+            patch.object(catalog.sys, "platform", platform),
+            patch.dict(os.environ, host, clear=True),
+            patch.object(catalog.socket, "socket", return_value=listener),
+            patch.object(catalog.subprocess, "Popen", return_value=process) as launch,
+            patch.object(catalog, "request", return_value=(200, None)) as health,
+        ):
+            with catalog.running_service("unused-service-binary", pricing) as port:
+                self.assertEqual(port, 43210)
+                options = launch.call_args.kwargs
+                # 空dotenv文件必须在子进程启动时已经存在，隔离父目录中的真实配置。
+                directory = Path(options["cwd"])
+                self.assertEqual((directory / ".env").read_bytes(), b"")
+                health.assert_called_once_with(43210, "GET", "/healthz")
+                env = dict(options["env"])
+            child.terminate.assert_called_once_with()
+            child.wait.assert_called_once_with(timeout=3)
+            self.assertFalse(directory.exists())
+        return env
+
+    def test_windows_retains_exact_system_root_without_other_host_settings(self):
+        root = "C:\\系统目录\\Windows"
+        env = self.capture_launch("win32", {
+            "SystemRoot": root,
+            "PAY_TO": "host-recipient",
+            "UPSTREAM_URL": "https://host.invalid",
+            "SETTLEMENT_DATABASE_URL": "host-database-setting",
+            "WEBHOOK_SECRET": "host-only-test-setting",
+            "PATH": "host-path-setting",
+        })
+        self.assertEqual(env, {
+            "PAY_TO": "catalog-recipient",
+            "PRICE_USD": "0.001",
+            "PORT": "43210",
+            "UPSTREAM_URL": "http://127.0.0.1:0",
+            "FACILITATOR_URL": "http://127.0.0.1:0",
+            "RUST_LOG": "warn",
+            "SystemRoot": root,
+        })
+
+    def test_non_windows_does_not_inherit_a_host_system_root_variable(self):
+        env = self.capture_launch("linux", {"SystemRoot": "host-only-setting"})
+        self.assertNotIn("SystemRoot", env)
+
+    def test_missing_windows_system_root_is_not_invented(self):
+        env = self.capture_launch("win32", {})
+        self.assertNotIn("SystemRoot", env)
+
+    def test_controlled_listener_and_loopback_settings_ignore_parent_overrides(self):
+        env = self.capture_launch("linux", {
+            "PORT": "8402",
+            "UPSTREAM_URL": "https://parent.invalid",
+            "FACILITATOR_URL": "https://parent.invalid",
+            "RUST_LOG": "trace",
+            "KITE_NETWORK": "parent-only-setting",
+        })
+        self.assertEqual(env["PORT"], "43210")
+        self.assertEqual(env["UPSTREAM_URL"], "http://127.0.0.1:0")
+        self.assertEqual(env["FACILITATOR_URL"], "http://127.0.0.1:0")
+        self.assertEqual(env["RUST_LOG"], "warn")
+        self.assertNotIn("KITE_NETWORK", env)
 
 
 if __name__ == "__main__":

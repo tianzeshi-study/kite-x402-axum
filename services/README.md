@@ -55,6 +55,11 @@ cargo build -p kite-x402-service --locked
 python service/scripts/kite_x402_manifest.py --service-bin target/debug/kite-x402-service
 ```
 
+The local checker isolates the child service from the parent environment. On
+Windows it retains `SystemRoot` for socket initialization; merchant credentials,
+database settings and other host overrides are not inherited. The child still
+uses the catalog pricing and loopback-only upstream/facilitator addresses.
+
 After deploying a `testnet` or `live` service, compare the manifest with the
 quotes returned by its HTTPS `base_url`.
 
