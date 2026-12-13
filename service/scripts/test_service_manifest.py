@@ -345,6 +345,26 @@ class ServiceManifestTests(unittest.TestCase):
                     with self.assertRaisesRegex(catalog.ManifestError, f"duplicate {key} assignment at line {line}"):
                         catalog.load_pricing(path, routes)
 
+    def test_pricing_rejects_malformed_dotenv_lines(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            routes = {("GET", "/v1/forecast")}
+            config = (
+                "# Pricing example\n"
+                "ROUTE_PRICES_REQUIRE_MATCH=true\n"
+                "ROUTE_PRICES_USD='[{\"method\": \"GET\", \"path\": \"/v1/forecast\"}]'\n"
+                "UNRELATED='valid\nmultiline value'\n"
+            )
+            path.write_text(config, encoding="utf-8")
+            self.assertNotIn("UNRELATED", catalog.load_pricing(path, routes))
+            for assignment in ("PRICE_USD='typo", "UNRELATED='typo"):
+                with self.subTest(assignment=assignment):
+                    path.write_text(config + f"\n  {assignment}\n", encoding="utf-8")
+                    with self.assertRaisesRegex(
+                        catalog.ManifestError, r"^invalid dotenv syntax at line 7 in \.env\.example$"
+                    ):
+                        catalog.load_pricing(path, routes)
+
     def test_pricing_rejects_duplicate_method_and_path(self):
         for route in ("/v1/forecast", "/v1/reports/{id}"):
             with self.subTest(route=route), tempfile.TemporaryDirectory() as directory:

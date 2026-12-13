@@ -150,6 +150,12 @@ def generate_payment_env(path, validator):
     ))
 
 
+def dotenv_line(original):
+    # The parser includes preceding blank lines in each binding's source span.
+    leading = len(original.string) - len(original.string.lstrip())
+    return original.line + original.string.count("\n", 0, leading)
+
+
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
@@ -158,12 +164,13 @@ def load_pricing(path, manifest_routes):
     # validator must not use a different value than the service's dotenv loader.
     with path.open(encoding="utf-8") as stream:
         for binding in parse_stream(stream):
+            if binding.error:
+                line = dotenv_line(binding.original)
+                raise ManifestError(f"invalid dotenv syntax at line {line} in {path.name}")
             if binding.key not in PRICING_ENV or binding.value is None:
                 continue
             if binding.key in env:
-                original = binding.original
-                leading = len(original.string) - len(original.string.lstrip())
-                line = original.line + original.string.count("\n", 0, leading)
+                line = dotenv_line(binding.original)
                 raise ManifestError(f"duplicate {binding.key} assignment at line {line} in {path.name}")
             env[binding.key] = binding.value
     if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
