@@ -551,4 +551,51 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn complete_for_an_unknown_key_never_evicts_a_live_lease() {
+        // The randomized test above reaches this branch only by luck; pin it.
+        // Every slot holds a live execution lease, so a response for a key that
+        // never acquired one has no slot: it must be dropped, not bought by
+        // evicting a lease (which would let the same payment run twice).
+        let cache = IdempotencyCache::with_config(IdempotencyConfig {
+            max_entries: 2,
+            ..IdempotencyConfig::default()
+        });
+        assert_eq!(cache.acquire("a"), AcquireResult::Acquired);
+        assert_eq!(cache.acquire("b"), AcquireResult::Acquired);
+
+        cache.complete("never-acquired", 200, Vec::new(), b"x".to_vec());
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.acquire("a"), AcquireResult::InProgress);
+        assert_eq!(cache.acquire("b"), AcquireResult::InProgress);
+    }
+
+    #[test]
+    fn complete_for_an_unknown_key_evicts_the_oldest_cached_response() {
+        // The other branch of the same call: a slot can be bought from a live
+        // `Completed` entry, and only from the oldest one. The lease is never
+        // the thing evicted, and the response that pays for the slot is then
+        // served for its own key.
+        let cache = IdempotencyCache::with_config(IdempotencyConfig {
+            max_entries: 2,
+            ..IdempotencyConfig::default()
+        });
+        assert_eq!(cache.acquire("a"), AcquireResult::Acquired);
+        cache.complete("a", 200, Vec::new(), b"a".to_vec());
+        assert_eq!(cache.acquire("b"), AcquireResult::Acquired);
+
+        cache.complete("c", 201, Vec::new(), b"c".to_vec());
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.acquire("b"), AcquireResult::InProgress);
+        match cache.acquire("c") {
+            AcquireResult::Cached(response) => {
+                assert_eq!(response.status, 201);
+                assert_eq!(response.body, b"c".to_vec());
+            }
+            other => panic!("the freshly completed response was not cached: {other:?}"),
+        }
+    }
 }
