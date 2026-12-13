@@ -1131,8 +1131,27 @@ after the Kite RPC check confirms the transfer.
 On a payment failure, stdout is empty and diagnostics go to stderr. If the
 signed request was attempted, use the reconciliation command printed on
 stderr before trying again. An empty result does not mean you were not charged.
-The client sends no additional paid request in this mode. Omit
-`--payment-json` to see the usual human-readable output and response body.
+The client sends no additional paid request in this mode.
+
+To keep both the receipt and the data from that same paid request, use
+`--response-output` with a new file path:
+
+```bash
+python service/scripts/kite_x402_client.py --payment-json --expect-quote quote.json \
+  --url "$TARGET" --network eip155:2368 --max-usd 0.01 \
+  --response-output forecast.json > payment.json
+```
+
+The client checks the destination before sending a request. Its parent
+directory must exist and support hard links, and the destination must not
+already exist. The file appears only after the HTTP and settlement checks
+pass, including on-chain verification if requested. It contains the body
+bytes after HTTP content decoding, with no JSON parsing or text conversion.
+If saving fails after payment, the client reports the transaction on stderr,
+exits nonzero, and sends no new paid request. Reconcile the original payment
+before retrying. Without `--payment-json`, the usual human-readable payment
+output remains available and the body goes to the file when `--response-output`
+is set.
 
 ### Passport testnet release acceptance
 

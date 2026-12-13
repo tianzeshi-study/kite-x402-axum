@@ -3,6 +3,7 @@ import json
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from errno import ENOSPC
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -24,11 +25,12 @@ class ClientPaymentJsonTests(unittest.TestCase):
             "x402Version": 2, "accepts": [OPTION], "description": "raw-challenge-marker",
         })
 
-    def invoke(self, *replies, args=(), expected_exit=None, payment=PAYMENT, selected_option=None):
+    def invoke(self, *replies, args=(), expected_exit=None, payment=PAYMENT, selected_option=None, payment_json=True):
         output, errors = io.StringIO(), io.StringIO()
         with (
             patch.object(sys, "argv", [
-                "kite_x402_client.py", "--payment-json", "--private-key", "synthetic-not-a-key",
+                "kite_x402_client.py", *(["--payment-json"] if payment_json else []),
+                "--private-key", "synthetic-not-a-key",
                 "--url", "http://localhost/v1/fixture?key=query-marker", *args,
             ]),
             patch.object(Account, "from_key", return_value=SimpleNamespace(address=PAYER)) as load,
@@ -135,6 +137,146 @@ class ClientPaymentJsonTests(unittest.TestCase):
                 _, out, err = self.invoke(args=(flag,), expected_exit=2)
                 self.assertEqual(out, "")
                 self.assertIn("--payment-json requires a signed payment", err)
+
+    def test_response_output_saves_exact_bytes_without_changing_the_summary(self):
+        for body in (b"\x00\xffbusiness-response\r\n", b""):
+            with self.subTest(body=body), TemporaryDirectory() as directory:
+                destination = Path(directory) / "paid-response"
+                status_code = 200 if body else 204
+                reply = response(status_code)
+                reply._content = body
+                status, out, err = self.invoke(
+                    self.challenge, reply, args=("--response-output", str(destination)),
+                )
+                self.assertEqual(status, 0)
+                self.assertEqual(json.loads(out), {
+                    "httpStatus": status_code, "transaction": TRANSACTION, "network": NETWORK,
+                    "asset": ASSET, "amount": "1000", "payer": PAYER, "payTo": RECIPIENT,
+                    "nonce": NONCE,
+                })
+                self.assertEqual(destination.read_bytes(), body)
+                self.assertNotIn("business-response", out + err)
+                self.assertEqual(list(Path(directory).iterdir()), [destination])
+
+    def test_invalid_response_output_is_rejected_before_any_request(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            existing = root / "existing"
+            existing.write_bytes(b"leave unchanged")
+            dangling = root / "dangling"
+            dangling.symlink_to(root / "missing")
+            for destination in (root, existing, dangling, root / "missing" / "output", existing / "output"):
+                with self.subTest(destination=destination):
+                    status, out, err = self.invoke(args=("--response-output", str(destination)))
+                    self.assertEqual((status, out), (2, ""))
+                    self.assertIn("No payment was signed", err)
+            self.assertEqual(existing.read_bytes(), b"leave unchanged")
+            self.assertTrue(dangling.is_symlink())
+
+    def test_response_output_rejects_quote_modes_before_io(self):
+        with TemporaryDirectory() as directory:
+            destination = Path(directory) / "paid-response"
+            for flag in ("--quote-only", "--quote-json", "--read-only-quote"):
+                with self.subTest(flag=flag):
+                    _, out, err = self.invoke(
+                        args=("--response-output", str(destination), flag), expected_exit=2, payment_json=False,
+                    )
+                    self.assertEqual(out, "")
+                    self.assertIn("--response-output requires a signed payment", err)
+            self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_response_output_also_works_with_human_readable_payment_output(self):
+        with TemporaryDirectory() as directory:
+            destination = Path(directory) / "paid-response"
+            reply = response(200)
+            reply._content = b"business response"
+            status, out, _ = self.invoke(
+                self.challenge, reply, args=("--response-output", str(destination)), payment_json=False,
+            )
+            self.assertEqual(status, 0)
+            self.assertIn(TRANSACTION, out)
+            self.assertNotIn("business response", out)
+            self.assertEqual(destination.read_bytes(), b"business response")
+
+    def test_failed_payment_or_chain_verification_leaves_no_response_file(self):
+        for reply, verify in (
+            (response(500), False),
+            (response(200, None), False),
+            (requests.ReadTimeout(), False),
+            (response(200), True),
+        ):
+            with self.subTest(reply=reply, verify=verify), TemporaryDirectory() as directory:
+                destination = Path(directory) / "paid-response"
+                args = ["--response-output", str(destination)]
+                if verify:
+                    args.append("--verify-on-chain")
+                with patch.object(client, "reconcile", return_value={"status": "not_observed"}) as rpc:
+                    status, out, err = self.invoke(self.challenge, reply, args=args)
+                self.assertEqual(rpc.call_count, int(verify))
+                self.assertEqual((status, out), (1, ""))
+                self.assertIn("Reconcile the original payment before retrying", err)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_paid_response_is_not_published_until_chain_verification_succeeds(self):
+        with TemporaryDirectory() as directory:
+            destination = Path(directory) / "paid-response"
+            reply = response(200)
+            reply._content = b"business response"
+
+            def verify(*args, **kwargs):
+                self.assertFalse(destination.exists())
+                return {"status": "confirmed", "transaction": TRANSACTION}
+
+            with patch.object(client, "reconcile", side_effect=verify) as rpc:
+                status, out, _ = self.invoke(
+                    self.challenge, reply, args=("--response-output", str(destination), "--verify-on-chain"),
+                )
+            rpc.assert_called_once()
+            self.assertEqual(status, 0)
+            self.assertEqual(json.loads(out)["transaction"], TRANSACTION)
+            self.assertEqual(destination.read_bytes(), b"business response")
+
+    def test_destination_created_after_preflight_is_not_overwritten_or_retried(self):
+        with TemporaryDirectory() as directory:
+            destination = Path(directory) / "paid-response"
+            reply = response(200)
+            reply._content = b"business response"
+
+            def verify(*args, **kwargs):
+                with destination.open("xb") as competing:
+                    competing.write(b"leave unchanged")
+                return {"status": "confirmed", "transaction": TRANSACTION}
+
+            with patch.object(client, "reconcile", side_effect=verify) as rpc:
+                status, out, err = self.invoke(
+                    self.challenge, reply, args=("--response-output", str(destination), "--verify-on-chain"),
+                )
+            rpc.assert_called_once()
+            self.assertEqual((status, out), (1, ""))
+            self.assertIn(TRANSACTION, err)
+            self.assertIn("Reconcile the original payment before retrying", err)
+            self.assertEqual(destination.read_bytes(), b"leave unchanged")
+            self.assertEqual(list(Path(directory).iterdir()), [destination])
+
+    def test_disk_write_failure_keeps_recovery_and_leaves_no_partial_output(self):
+        with TemporaryDirectory() as directory:
+            destination = Path(directory) / "paid-response"
+            reply = response(200)
+            reply._content = b"business response"
+
+            def partial_write(path, content):
+                with path.open("wb") as output:
+                    output.write(content[:1])
+                raise OSError(ENOSPC, "No space left on device")
+
+            with patch.object(Path, "write_bytes", autospec=True, side_effect=partial_write):
+                status, out, err = self.invoke(
+                    self.challenge, reply, args=("--response-output", str(destination)),
+                )
+            self.assertEqual((status, out), (1, ""))
+            self.assertIn(TRANSACTION, err)
+            self.assertIn("Reconcile the original payment before retrying", err)
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
     def test_summary_carries_the_identity_the_reconcile_command_needs(self):
         # stdout 必须足以重建 stderr 上打印的对账命令，否则自动化路径只能反解进度日志。
