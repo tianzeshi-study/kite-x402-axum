@@ -79,7 +79,9 @@ fn canonical_ip(ip: IpAddr) -> IpAddr {
 pub struct IpFirewallConfig {
     /// Default action when an IP matches neither allowlist nor denylist.
     pub default_action: IpFilterAction,
-    /// Allow rules. Takes precedence over denylist when present.
+    /// Allow rules. A deny rule still wins over this list: matching an allow
+    /// rule cannot re-admit an address the denylist blocks. Once this list is
+    /// non-empty, an address matching none of its rules is denied.
     pub allow_rules: Vec<FirewallRule>,
     /// Deny rules.
     pub deny_rules: Vec<FirewallRule>,
