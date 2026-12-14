@@ -400,6 +400,14 @@ class ServiceManifestTests(unittest.TestCase):
         endpoint["example_request"]["path_params"] = {}
         with self.assertRaisesRegex(catalog.ManifestError, r"path_params\.id"):
             catalog.example_target(endpoint)
+        # An empty value would be dropped by the service's path canonicalization
+        # (`/v1/reports/` becomes `/v1/reports`), so the probe would ask about
+        # another route and fail as a quote mismatch instead of a manifest typo.
+        for unusable in ("", ".", "..", "a/b", "a\\b"):
+            with self.subTest(value=unusable):
+                endpoint["example_request"]["path_params"] = {"id": unusable}
+                with self.assertRaisesRegex(catalog.ManifestError, r"path_params\.id"):
+                    catalog.example_target(endpoint)
 
 
 if __name__ == "__main__":
