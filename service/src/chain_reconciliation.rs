@@ -724,7 +724,7 @@ mod tests {
         let used = [USED, payer.as_str(), payment.nonce.as_str()];
         let canceled = [CANCELED, payer.as_str(), payment.nonce.as_str()];
         let (_, valid) = payloads(false);
-        let check = |receipt: &Value| receipt_state(receipt, &payment, &used, &canceled, 1, false);
+        let check = |receipt: &Value| receipt_state(receipt, &payment, Some(1, false));
         assert_eq!(check(&valid).unwrap(), "confirmed");
 
         let mut rng = crate::test_util::Rng::new(0x4ece);
