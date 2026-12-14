@@ -4,6 +4,7 @@ from copy import deepcopy
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -400,6 +401,146 @@ class ServiceManifestTests(unittest.TestCase):
         endpoint["example_request"]["path_params"] = {}
         with self.assertRaisesRegex(catalog.ManifestError, r"path_params\.id"):
             catalog.example_target(endpoint)
+
+
+class ManifestGenerateCliTests(unittest.TestCase):
+    """实际子进程只生成配置；不启动服务、不做网络检查或签名付款。"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="kite-manifest-cli-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "catalog 工具"
+        self.cwd = Path(temporary.name) / "unrelated directory"
+        self.cwd.mkdir()
+        self.script = self.root / "service/scripts/kite_x402_manifest.py"
+        self.script.parent.mkdir(parents=True)
+        # 子进程执行原工具的完整字节，目录层级保留 __file__ 推导 ROOT 的合同。
+        self.script.write_bytes(Path(catalog.__file__).read_bytes())
+        self.schema = self.root / "schema/service.schema.json"
+        self.schema.parent.mkdir()
+        self.schema.write_bytes((catalog.ROOT / "schema/service.schema.json").read_bytes())
+        self.manifest = yaml.safe_load(SAMPLE.read_text(encoding="utf-8"))
+        self.manifest["name"] = "cli-fixture"
+        self.manifest["pay_to"] = "0x0000000000000000000000000000000000000001"
+        self.path = self.root / "services/cli-fixture/service.yaml"
+        self.path.parent.mkdir(parents=True)
+        self.write_manifest()
+
+    def write_manifest(self):
+        self.path.write_bytes(yaml.safe_dump(self.manifest).encode("utf-8"))
+
+    def snapshot(self):
+        return {
+            path.relative_to(self.root).as_posix(): path.read_bytes()
+            for path in self.root.rglob("*") if path.is_file()
+        }
+
+    def run_cli(self, *arguments):
+        before = self.snapshot()
+        result = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(self.script), *arguments],
+            cwd=self.cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+            check=False,
+        )
+        # 成功、参数错误和输入错误都不能改写目录内容或生成副作用文件。
+        self.assertEqual(self.snapshot(), before)
+        self.assertNotIn(b"Traceback", result.stderr)
+        return result.returncode, result.stdout.decode("utf-8"), result.stderr.decode("utf-8")
+
+    def parse_env(self, output):
+        from dotenv import dotenv_values
+        values = dotenv_values(stream=StringIO(output), interpolate=False)
+        self.assertEqual(set(values), {
+            "PAY_TO", "KITE_NETWORK", "ROUTE_PRICES_REQUIRE_MATCH", "ROUTE_PRICES_USD",
+        })
+        self.assertTrue(output.endswith("\n"))
+        self.assertEqual(len(output.splitlines()), 4)
+        self.assertEqual(values["PAY_TO"], self.manifest["pay_to"])
+        self.assertEqual(values["ROUTE_PRICES_REQUIRE_MATCH"], "true")
+        return values
+
+    def test_real_generate_cli_uses_catalog_root_and_both_network_aliases(self):
+        for network, alias in [("eip155:2368", "testnet"), ("eip155:2366", "mainnet")]:
+            with self.subTest(network=network):
+                self.manifest["network"] = network
+                self.write_manifest()
+                status, output, errors = self.run_cli("--generate-env", "cli-fixture")
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(errors, "")
+                values = self.parse_env(output)
+                self.assertEqual(values["KITE_NETWORK"], alias)
+                self.assertEqual(json.loads(values["ROUTE_PRICES_USD"]), [
+                    {"method": "GET", "path": "/v1/forecast", "price": "0.001", "extra_payment_options": []},
+                    {"method": "GET", "path": "/v1/elevation", "price": "0.002", "extra_payment_options": []},
+                ])
+
+    def test_real_generate_cli_preserves_routes_templates_and_option_order(self):
+        self.manifest["endpoints"][0].update(
+            method="POST", path="/v1/reports/{id}",
+            example_request={"path_params": {"id": "report-42"}, "query": {"format": "short"}},
+            extra_payment_options=[
+                {"network": "eip155:2366", "price_usd": "0.0032"},
+                {"network": "eip155:2368", "price_usd": "0.0044"},
+            ],
+        )
+        self.write_manifest()
+        status, output, errors = self.run_cli("--generate-env", "cli-fixture")
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(errors, "")
+        values = self.parse_env(output)
+        self.assertEqual(values["KITE_NETWORK"], "testnet")
+        self.assertEqual(json.loads(values["ROUTE_PRICES_USD"]), [
+            {
+                "method": "POST", "path": "/v1/reports/{id}", "price": "0.001",
+                "extra_payment_options": [
+                    {"network": "mainnet", "price": "0.0032"},
+                    {"network": "testnet", "price": "0.0044"},
+                ],
+            },
+            {"method": "GET", "path": "/v1/elevation", "price": "0.002", "extra_payment_options": []},
+        ])
+
+    def test_real_generate_cli_returns_failure_without_partial_configuration(self):
+        self.manifest["endpoints"][1]["price_usd"] = "0"
+        self.write_manifest()
+        status, output, errors = self.run_cli("--generate-env", "cli-fixture")
+        self.assertEqual(status, 1)
+        self.assertEqual(output, "")
+        self.assertIn("GET /v1/elevation", errors)
+        self.assertIn("outside the positive uint256 range", errors)
+
+    def test_real_generate_cli_handles_missing_and_malformed_catalog_inputs(self):
+        for kind in ["missing", "malformed"]:
+            with self.subTest(kind=kind):
+                if kind == "missing":
+                    self.path.unlink()
+                else:
+                    self.path.write_bytes(b"endpoints: [unfinished\n")
+                status, output, errors = self.run_cli("--generate-env", "cli-fixture")
+                self.assertEqual(status, 1)
+                self.assertEqual(output, "")
+                self.assertIn("services/cli-fixture/service.yaml:", errors.replace("\\", "/"))
+
+    def test_real_generate_cli_help_and_mode_validation_need_no_catalog_files(self):
+        self.schema.unlink()
+        self.path.unlink()
+        status, output, errors = self.run_cli("--help")
+        self.assertEqual(status, 0, errors)
+        self.assertIn("--generate-env", output)
+        self.assertEqual(errors, "")
+        for arguments, diagnostic in [
+            (["--generate-env", "cli-fixture", "--deployed", "cli-fixture"], "not allowed with argument"),
+            (["--generate-env", "cli-fixture", "--require-discovery"], "--require-discovery requires --deployed"),
+        ]:
+            with self.subTest(arguments=arguments):
+                status, output, errors = self.run_cli(*arguments)
+                self.assertEqual(status, 2)
+                self.assertEqual(output, "")
+                self.assertIn(diagnostic, errors)
 
 
 if __name__ == "__main__":
