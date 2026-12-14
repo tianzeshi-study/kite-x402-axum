@@ -87,7 +87,11 @@ def example_target(endpoint):
             name = placeholder[1]
             names.add(name)
             value = params.get(name)
-            if value is None or value in {".", ".."} or "/" in value or "\\" in value:
+            # An empty or whitespace-only value is not usable: the price lookup
+            # canonicalizes the probe path by dropping empty segments, so
+            # `/v1/reports/` would be priced as `/v1/reports`, a different route,
+            # and the probe would blame the service for a bad example.
+            if value is None or not value.strip() or value in {".", ".."} or "/" in value or "\\" in value:
                 raise ManifestError(f"{path} needs a usable example_request.path_params.{name}")
             segment = quote(value, safe="")
         elif "{" in segment or "}" in segment:
