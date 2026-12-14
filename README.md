@@ -1102,9 +1102,32 @@ python service/scripts/kite_x402_client.py --expect-quote quote.json \
 
 `--quote-json` writes one JSON object to stdout on success. With
 `--expect-quote`, the client requests a fresh quote and stops before signing
-if any of the four fields differ. The USD cap still applies. The file contains
-only the payment terms, so supply the intended request separately and use a
-quote file you have reviewed.
+if any of the four fields differ. The USD cap still applies. By default, the
+file contains only the payment terms. Supply the intended request separately
+and use a quote file you have reviewed.
+
+When a quote is approved for a specific request, add `--bind-request` to
+both the export and payment commands:
+
+```bash
+python service/scripts/kite_x402_client.py --quote-json --bind-request \
+  --url "$TARGET" --network eip155:2368 > quote.json
+python service/scripts/kite_x402_client.py --expect-quote quote.json --bind-request \
+  --url "$TARGET" --network eip155:2368 --max-usd 0.01
+```
+
+The exported `requestSha256` fingerprint covers the prepared HTTP method,
+URL including its query but excluding any fragment, and serialized body.
+An omitted body differs from explicit JSON `null`. To bind a quote without
+contacting the business endpoint, use `--read-only-quote --bind-request`
+and supply the intended `--method` and `--body`. The quote endpoint still
+receives only the method and route path.
+
+`--expect-quote` always checks the fingerprint when present and stops before
+HTTP or signing if it differs. Use `--bind-request` with it to also reject
+files without a fingerprint. Use trusted quote files, as the fingerprint is
+a consistency check, not a signature. The fresh payment terms and USD cap
+are still checked before signing.
 
 ### Read a payment result in automation
 
