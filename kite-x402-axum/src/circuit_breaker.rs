@@ -279,4 +279,68 @@ mod tests {
         let second = breaker.snapshot();
         assert_eq!(first, second, "reading metrics must not itself cause churn");
     }
+
+    /// Compare with a tiny reference machine. The recovery timeout is either
+    /// zero or effectively infinite, so no step depends on the wall clock.
+    #[test]
+    fn random_outcomes_follow_the_reference_state_machine() {
+        let mut rng = crate::test_util::Rng::new(0xb4ea);
+        for round in 0..400 {
+            let instant_recovery = rng.chance(2);
+            let config = CircuitBreakerConfig {
+                failure_threshold: rng.below(4) as u32,
+                recovery_timeout: if instant_recovery {
+                    Duration::ZERO
+                } else {
+                    Duration::MAX
+                },
+                half_open_success_threshold: rng.below(4) as u32,
+            };
+            let breaker = CircuitBreaker::with_config(config);
+            let (mut state, mut failures, mut successes) = (CircuitState::Closed, 0u32, 0u32);
+            let settle = |state: &mut CircuitState, successes: &mut u32| {
+                if instant_recovery && *state == CircuitState::Open {
+                    *state = CircuitState::HalfOpen;
+                    *successes = 0;
+                }
+            };
+            for step in 0..200 {
+                match rng.below(3) {
+                    0 => {
+                        breaker.record_success();
+                        failures = 0;
+                        if state == CircuitState::HalfOpen {
+                            successes += 1;
+                            if successes >= config.half_open_success_threshold {
+                                state = CircuitState::Closed;
+                                successes = 0;
+                            }
+                        }
+                    }
+                    1 => {
+                        breaker.record_failure();
+                        failures += 1;
+                        successes = 0;
+                        if state == CircuitState::HalfOpen
+                            || (state == CircuitState::Closed
+                                && failures >= config.failure_threshold)
+                        {
+                            state = CircuitState::Open;
+                        }
+                    }
+                    _ => {
+                        settle(&mut state, &mut successes);
+                        assert_eq!(
+                            breaker.can_execute().is_ok(),
+                            state != CircuitState::Open,
+                            "round {round} step {step}"
+                        );
+                    }
+                }
+                // `state()` also applies a due recovery.
+                settle(&mut state, &mut successes);
+                assert_eq!(breaker.state(), state, "round {round} step {step}");
+            }
+        }
+    }
 }

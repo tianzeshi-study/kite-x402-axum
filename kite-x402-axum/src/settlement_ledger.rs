@@ -529,4 +529,70 @@ mod tests {
         assert_eq!(ledger.summary().failed_count, 2);
         assert!(ledger.get_by_tx("").is_none());
     }
+
+    /// The three views (queue, transaction index, payer index) must agree after
+    /// any mix of duplicates, retries after failure and evictions.
+    #[test]
+    fn random_records_keep_every_index_consistent() {
+        let mut rng = crate::test_util::Rng::new(0x1ed9e4);
+        let ledger = SettlementLedger::new(100);
+        // Newest last, mirroring the documented behaviour.
+        let mut model: Vec<SettlementRecord> = Vec::new();
+        let payers = ["0xAa", "0xaa", "0xBb"];
+        for step in 0..4000 {
+            let tx = if rng.chance(8) {
+                String::new()
+            } else {
+                format!("0x{:x}", rng.below(160))
+            };
+            let record = SettlementRecord {
+                tx_hash: if rng.chance(2) { tx.to_uppercase() } else { tx },
+                payer: payers[rng.index(payers.len())].to_owned(),
+                pay_to: "0xpayee".to_owned(),
+                amount: Some(rng.below(1000).to_string()),
+                asset: "0xasset".to_owned(),
+                network: format!("eip155:{}", rng.below(2)),
+                timestamp_secs: step,
+                success: rng.chance(2),
+                error_reason: None,
+            };
+            ledger.record(record.clone());
+
+            let same_tx = |other: &SettlementRecord| {
+                !record.tx_hash.is_empty()
+                    && other.network == record.network
+                    && other.tx_hash.eq_ignore_ascii_case(&record.tx_hash)
+            };
+            let existing = model.iter().position(same_tx);
+            if !existing.is_some_and(|at| model[at].success) {
+                if let Some(at) = existing {
+                    model.remove(at);
+                }
+                if model.len() == 100 {
+                    model.remove(0);
+                }
+                model.push(record.clone());
+            }
+
+            let newest_first: Vec<_> = model.iter().rev().cloned().collect();
+            assert_eq!(ledger.recent(usize::MAX), newest_first, "step {step}");
+            let by_payer: Vec<_> = model
+                .iter()
+                .filter(|r| r.payer.eq_ignore_ascii_case(&record.payer))
+                .cloned()
+                .collect();
+            assert_eq!(ledger.find_by_payer(&record.payer), by_payer, "step {step}");
+            if !record.tx_hash.is_empty() {
+                assert_eq!(
+                    ledger.get_by_network_tx(&record.network, &record.tx_hash),
+                    model.iter().find(|r| same_tx(r)).cloned(),
+                    "step {step}"
+                );
+            }
+        }
+        let summary = ledger.summary();
+        let successes = model.iter().filter(|r| r.success).count() as u64;
+        assert_eq!(summary.successful_count, successes);
+        assert_eq!(summary.failed_count, model.len() as u64 - successes);
+    }
 }

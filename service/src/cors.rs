@@ -61,7 +61,9 @@ impl CorsConfig {
             Self::Wildcard => Some("*".to_owned()),
             Self::Origins(allowed) => {
                 let trimmed = origin.trim_end_matches('/');
-                if allowed.iter().any(|o| o == trimmed) {
+                // Browsers send the scheme and host in lowercase, whatever the
+                // operator typed. An origin has no case-sensitive component.
+                if allowed.iter().any(|o| o.eq_ignore_ascii_case(trimmed)) {
                     Some(origin.to_owned())
                 } else {
                     None
@@ -519,6 +521,25 @@ mod tests {
                     StatusCode::ACCEPTED
                 }
             );
+        }
+    }
+
+    #[test]
+    fn configured_origins_match_regardless_of_letter_case() {
+        let cors = CorsConfig::from_env(Some("HTTPS://App.Example.COM/, http://localhost:3000"));
+        assert_eq!(
+            cors.match_origin("https://app.example.com"),
+            Some("https://app.example.com".to_owned())
+        );
+        // Folding case must not widen the allowlist in any other way.
+        for other in [
+            "http://app.example.com",
+            "https://app.example.com:444",
+            "https://app.example.com.evil.test",
+            "https://evil.app.example.com",
+            "null",
+        ] {
+            assert_eq!(cors.match_origin(other), None, "{other}");
         }
     }
 }

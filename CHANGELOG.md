@@ -82,6 +82,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `IdempotencyCache::complete` no longer grows the cache past `max_entries`
+  when called for a key that holds no slot.
+- `service`: `CORS_ORIGIN` entries written with capital letters now match;
+  browsers always send the scheme and host in lowercase.
 - `service`: a blank `UPSTREAM_URL`, or one without `http`/`https`, now
   stops startup instead of failing every paid request later.
 - The service keeps delivering settlement webhooks as HTTP requests drain on

@@ -62,6 +62,7 @@ Choosing what to pay:
 
 import argparse
 import base64
+import hashlib
 import json
 import math
 import os
@@ -76,7 +77,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-from kite_x402_reconcile import NETWORKS, hex_field
+from kite_x402_reconcile import NETWORKS, QueryError, hex_field, reconcile
 
 # EIP-712 type definition for EIP-3009's transferWithAuthorization, exactly
 # as the official @x402/evm SDK's `constants.ts` defines it (field names,
@@ -108,6 +109,7 @@ DEFAULT_MAX_USD = "1"
 
 DEFAULT_PAYMENT_READ_TIMEOUT = 75
 QUOTE_FIELDS = ("network", "asset", "amount", "payTo")
+QUOTE_REQUEST_FIELD = "requestSha256"
 MAX_QUOTE_FILE_BYTES = 4096
 MAX_QUOTE_RESPONSE_BYTES = 256 * 1024
 QUOTE_ENDPOINT = "/.well-known/x402/quote"
@@ -328,7 +330,26 @@ def _validate_payment_option(version, requirements: dict, *, allow_integer_amoun
             raise ValueError(f"quoted `{field}` must be an EVM address")
 
 
-def print_quote(version, requirements: dict, *, json_only=False) -> int:
+def request_fingerprint(method: str, url: str, body_args: dict) -> str:
+    prepared = requests.Request(method, url, **body_args).prepare()
+    target = urlsplit(prepared.url)
+    if (
+        target.scheme not in ("http", "https")
+        or not target.hostname
+        or target.port == 0
+        or target.username is not None
+        or target.password is not None
+        or re.fullmatch(r"[A-Z0-9!#$%&'*+.^_`|~-]+", prepared.method) is None
+    ):
+        raise ValueError("invalid request target")
+    # Use the prepared URL and body so the fingerprint follows the request sent by Requests.
+    target_url = prepared.url.partition("#")[0]
+    body_digest = hashlib.sha256(prepared.body).hexdigest() if prepared.body is not None else None
+    identity = json.dumps([prepared.method, target_url, body_digest], separators=(",", ":"))
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
+
+
+def print_quote(version, requirements: dict, *, json_only=False, request_sha256: Optional[str] = None) -> int:
     try:
         _validate_payment_option(version, requirements)
     except ValueError as error:
@@ -337,7 +358,10 @@ def print_quote(version, requirements: dict, *, json_only=False) -> int:
 
     if not json_only:
         print("\npayment quote (amount in atomic units):")
-    print(pretty({field: requirements[field] for field in QUOTE_FIELDS}))
+    quote = {field: requirements[field] for field in QUOTE_FIELDS}
+    if request_sha256 is not None:
+        quote[QUOTE_REQUEST_FIELD] = request_sha256
+    print(pretty(quote))
     return 0
 
 
@@ -355,7 +379,8 @@ def _url_for_log(value: str) -> str:
 
 
 def read_only_quote(
-    url: str, method: str, network: Optional[str], asset: Optional[str] = None
+    url: str, method: str, network: Optional[str], asset: Optional[str] = None,
+    *, request_sha256: Optional[str] = None,
 ) -> int:
     if method == "*" or not re.fullmatch(r"[A-Z0-9!#$%&'*+.^_`|~-]+", method):
         print("error: --read-only-quote requires an uppercase HTTP method", file=sys.stderr)
@@ -418,7 +443,9 @@ def read_only_quote(
         target_description = "the requested network and asset" if asset else "the requested network"
         print(f"error: quote response has no payment option for {target_description}", file=sys.stderr)
         return 1
-    return print_quote(quote.get("x402Version"), requirements, json_only=True)
+    return print_quote(
+        quote.get("x402Version"), requirements, json_only=True, request_sha256=request_sha256,
+    )
 
 
 def load_expected_quote(path: Path) -> dict:
@@ -436,8 +463,12 @@ def load_expected_quote(path: Path) -> dict:
         quote = json.loads(data, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
         raise ValueError("expected a valid JSON object with unique keys") from None
-    if not isinstance(quote, dict) or quote.keys() != set(QUOTE_FIELDS):
-        raise ValueError("expected exactly network, asset, amount and payTo")
+    if not isinstance(quote, dict) or quote.keys() - {QUOTE_REQUEST_FIELD} != set(QUOTE_FIELDS):
+        raise ValueError("expected network, asset, amount and payTo, with optional requestSha256")
+    if QUOTE_REQUEST_FIELD in quote:
+        digest = quote[QUOTE_REQUEST_FIELD]
+        if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise ValueError("requestSha256 must contain 64 lowercase hexadecimal digits")
     _validate_payment_option(2, {**quote, "scheme": "exact"})
     return quote
 
@@ -480,6 +511,11 @@ def main() -> int:
         help="sign only if the selected quote matches this JSON file",
     )
     parser.add_argument(
+        "--bind-request",
+        action="store_true",
+        help="bind an exported quote to the method, URL and body, or require that binding with --expect-quote",
+    )
+    parser.add_argument(
         "--payment-json",
         action="store_true",
         help="write only the successful payment summary JSON to stdout",
@@ -517,6 +553,16 @@ def main() -> int:
         default=DEFAULT_PAYMENT_READ_TIMEOUT,
         help="signed request read timeout in seconds (1–3600, default %(default)s)",
     )
+    parser.add_argument(
+        "--verify-on-chain",
+        action="store_true",
+        help="require Kite RPC to confirm the exact authorization transfer before exiting successfully",
+    )
+    parser.add_argument("--rpc-url", help="override the Kite RPC URL used by --verify-on-chain")
+    parser.add_argument(
+        "--rpc-timeout", type=int, default=10,
+        help="RPC connect and read timeout in seconds (1–300, default %(default)s)",
+    )
     args = parser.parse_args()
     if not 1 <= args.payment_timeout <= 3600:
         parser.error("--payment-timeout must be between 1 and 3600 seconds")
@@ -527,12 +573,33 @@ def main() -> int:
             parser.error("--asset must be a 20-byte EVM contract address")
     if args.payment_json and (args.quote_only or args.quote_json or args.read_only_quote):
         parser.error("--payment-json requires a signed payment and cannot be used with a quote-only mode")
+    if args.bind_request and not (args.quote_json or args.read_only_quote or args.expect_quote is not None):
+        parser.error("--bind-request requires --quote-json, --read-only-quote, or --expect-quote")
     progress = sys.stderr if args.payment_json else sys.stdout
 
-    if args.read_only_quote:
-        if args.body is not None:
-            parser.error("--read-only-quote does not accept --body")
-        return read_only_quote(args.url, args.method, args.network, args.asset)
+    if not 1 <= args.rpc_timeout <= 300:
+        parser.error("--rpc-timeout must be between 1 and 300 seconds")
+    if args.rpc_url is not None:
+        try:
+            if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in args.rpc_url):
+                raise ValueError
+            raw_rpc_url = urlsplit(args.rpc_url)
+            if (
+                raw_rpc_url.scheme not in ("http", "https")
+                or not raw_rpc_url.hostname
+                or raw_rpc_url.port == 0
+            ):
+                raise ValueError
+            rpc_url = args.rpc_url
+        except (ValueError, requests.RequestException):
+            parser.error("--rpc-url must be a valid HTTP or HTTPS URL")
+    else:
+        rpc_url = None
+
+    if args.verify_on_chain and (args.read_only_quote or args.quote_only or args.quote_json):
+        parser.error("--verify-on-chain requires a signed payment")
+    if args.read_only_quote and args.body is not None and not args.bind_request:
+        parser.error("--read-only-quote does not accept --body without --bind-request")
 
     if args.quote_json:
         args.quote_only = True
@@ -547,10 +614,6 @@ def main() -> int:
             print(f"error: invalid --expect-quote file ({error})", file=sys.stderr)
             return 2
 
-    if not args.quote_only and not args.private_key:
-        print("error: missing --private-key (or set X402_PRIVATE_KEY)", file=sys.stderr)
-        return 2
-
     try:
         body = json.loads(args.body) if args.body is not None else None
         if args.body is not None:
@@ -560,7 +623,37 @@ def main() -> int:
         print("error: --body must be valid JSON", file=sys.stderr)
         return 2
 
+    headers = {}
+    request_body = {"json": body}
+    if args.body is not None and body is None:
+        # Requests 将 json=None 当作无请求体；显式 JSON null 在两次请求中都必须保留。
+        request_body = {"data": b"null"}
+        headers["Content-Type"] = "application/json"
+
+    expected_request = expected_quote.get(QUOTE_REQUEST_FIELD) if expected_quote is not None else None
+    if args.bind_request and expected_quote is not None and expected_request is None:
+        print("error: --bind-request requires a requestSha256 field in the approved quote", file=sys.stderr)
+        return 2
+    request_sha256 = None
+    if args.bind_request or expected_request is not None:
+        try:
+            request_sha256 = request_fingerprint(args.method, args.url, request_body)
+        except (ValueError, requests.RequestException):
+            print(
+                "error: request binding requires a valid HTTP method and HTTP(S) URL without credentials",
+                file=sys.stderr,
+            )
+            return 2
+        if expected_request is not None and expected_request != request_sha256:
+            print("error: request does not match --expect-quote. No request was sent", file=sys.stderr)
+            return 2
+    if args.read_only_quote:
+        return read_only_quote(args.url, args.method, args.network, args.asset, request_sha256=request_sha256)
+
     if not args.quote_only:
+        if not args.private_key:
+            print("error: missing --private-key (or set X402_PRIVATE_KEY)", file=sys.stderr)
+            return 2
         try:
             cap_micro_usd = usd_to_micro(args.max_usd)
         except ValueError:
@@ -584,13 +677,6 @@ def main() -> int:
             print("error: invalid private key supplied via --private-key or X402_PRIVATE_KEY", file=sys.stderr)
             return 2
         print(f"payer address: {account.address}", file=progress)
-
-    headers = {}
-    request_body = {"json": body}
-    if args.body is not None and body is None:
-        # Requests 将 json=None 当作无请求体；显式 JSON null 在两次请求中都必须保留。
-        request_body = {"data": b"null"}
-        headers["Content-Type"] = "application/json"
 
     # JSON付款进度保留stderr；普通模式仅展示脱敏副本，实际HTTP目标仍使用原URL。
     if args.payment_json:
@@ -675,7 +761,9 @@ def main() -> int:
         return 1
 
     if args.quote_only:
-        return print_quote(challenge.get("x402Version"), requirements, json_only=args.quote_json)
+        return print_quote(
+            challenge.get("x402Version"), requirements, json_only=args.quote_json, request_sha256=request_sha256,
+        )
 
     try:
         if expected_quote is not None:
@@ -703,6 +791,16 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    if args.verify_on_chain:
+        network = requirements.get("network")
+        asset = requirements.get("asset")
+        if network not in NETWORKS or hex_field(asset, 20) != NETWORKS[network][0]:
+            print(
+                "error: --verify-on-chain supports only configured Kite networks and token contracts; "
+                "no payment was signed",
+                file=sys.stderr,
+            )
+            return 1
     print(
         f"\npayment option: network={requirements.get('network')} "
         f"amount={requirements.get('amount')} (cap ${args.max_usd})",
@@ -822,6 +920,39 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    if args.verify_on_chain:
+        rpc_args = argparse.Namespace(
+            network=requirements["network"],
+            asset=NETWORKS[requirements["network"]][0],
+            payer=authorization["from"].lower(),
+            pay_to=authorization["to"].lower(),
+            nonce=authorization["nonce"].lower(),
+            amount=int(authorization["value"]),
+            transaction=transaction.lower(),
+            rpc_url=rpc_url or NETWORKS[requirements["network"]][1],
+            blocks=1000,
+        )
+        try:
+            with requests.Session() as http:
+                proof = reconcile(http, rpc_args, rpc_timeout=args.rpc_timeout)
+        except (QueryError, requests.RequestException) as error:
+            print(
+                f"error: on-chain payment verification failed ({type(error).__name__}). "
+                "Reconcile the original payment before retrying",
+                file=sys.stderr,
+            )
+            return 1
+        if proof.get("status") != "confirmed":
+            print(
+                f"error: payment is not yet confirmed on-chain (status: {proof.get('status')}). "
+                "Reconcile the original payment before retrying",
+                file=sys.stderr,
+            )
+            return 1
+        print(
+            f"on-chain payment confirmed: {proof['transaction']}",
+            file=sys.stderr,
+        )
     if args.payment_json:
         print(json.dumps({
             "httpStatus": second.status_code,
@@ -829,7 +960,10 @@ def main() -> int:
             "network": requirements["network"],
             "asset": requirements["asset"],
             "amount": str(authorization["value"]),
+            "payer": authorization["from"],
             "payTo": authorization["to"],
+            # 授权身份随摘要一起输出，调用方才能重建 stderr 上打印的对账命令。
+            "nonce": authorization["nonce"],
         }))
     return 0
 

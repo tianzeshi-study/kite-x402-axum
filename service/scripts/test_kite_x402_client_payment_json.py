@@ -75,7 +75,8 @@ class ClientPaymentJsonTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(json.loads(out), {
             "httpStatus": 201, "transaction": TRANSACTION, "network": NETWORK,
-            "asset": ASSET, "amount": "1000", "payTo": RECIPIENT,
+            "asset": ASSET, "amount": "1000", "payer": PAYER, "payTo": RECIPIENT,
+            "nonce": NONCE,
         })
         self.assertIn("HTTP 201", err)
         self.assertIn(NONCE, err)
@@ -99,7 +100,8 @@ class ClientPaymentJsonTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(json.loads(out), {
             "httpStatus": 200, "transaction": TRANSACTION, "network": NETWORK,
-            "asset": ASSET, "amount": "2000", "payTo": selected["payTo"],
+            "asset": ASSET, "amount": "2000", "payer": PAYER, "payTo": selected["payTo"],
+            "nonce": NONCE,
         })
 
     def test_failures_after_signing_leave_stdout_empty_and_keep_recovery(self):
@@ -133,3 +135,16 @@ class ClientPaymentJsonTests(unittest.TestCase):
                 _, out, err = self.invoke(args=(flag,), expected_exit=2)
                 self.assertEqual(out, "")
                 self.assertIn("--payment-json requires a signed payment", err)
+
+    def test_summary_carries_the_identity_the_reconcile_command_needs(self):
+        # stdout 必须足以重建 stderr 上打印的对账命令，否则自动化路径只能反解进度日志。
+        status, out, err = self.invoke(self.challenge, response(200, RECEIPT))
+        self.assertEqual(status, 0)
+        summary = json.loads(out)
+        command = next(
+            line for line in err.splitlines() if "To reconcile this authorization:" in line
+        )
+        self.assertIn(f"--payer {summary['payer']}", command)
+        self.assertIn(f"--pay-to {summary['payTo']}", command)
+        self.assertIn(f"--amount {summary['amount']}", command)
+        self.assertIn(f"--nonce {summary['nonce']}", command)
