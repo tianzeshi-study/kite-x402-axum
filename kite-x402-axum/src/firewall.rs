@@ -162,3 +162,45 @@ impl Default for IpFirewall {
         Self::new(IpFirewallConfig::default())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::test_util::Rng;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    /// Bit-by-bit reference for subnet membership.
+    fn shares_prefix(a: Ipv4Addr, b: Ipv4Addr, prefix: u8) -> bool {
+        (0..u32::from(prefix.min(32)))
+            .all(|bit| (u32::from(a) >> (31 - bit)) & 1 == (u32::from(b) >> (31 - bit)) & 1)
+    }
+
+    #[test]
+    fn random_rules_agree_with_a_bitwise_reference() {
+        let mut rng = Rng::new(0xf1e);
+        for _ in 0..20_000 {
+            let network = Ipv4Addr::from(rng.next_u64() as u32);
+            // Flip at most one bit so that both verdicts are common.
+            let client = if rng.chance(4) {
+                network
+            } else {
+                Ipv4Addr::from(u32::from(network) ^ (1 << rng.below(32)))
+            };
+            // Built directly so that out-of-range prefixes are covered too.
+            let prefix = rng.below(41) as u8;
+            let rule = FirewallRule::SubnetV4 { network, prefix };
+            let expected = shares_prefix(network, client, prefix);
+            for ip in [IpAddr::V4(client), IpAddr::V6(client.to_ipv6_mapped())] {
+                assert_eq!(rule.matches(&ip), expected, "{network}/{prefix} {ip}");
+
+                // A deny rule wins over an allow rule for the same address.
+                let firewall = IpFirewall::default();
+                firewall.allow(FirewallRule::Exact(ip));
+                assert!(firewall.is_allowed(&ip));
+                firewall.deny(rule.clone());
+                assert_eq!(firewall.is_allowed(&ip), !expected);
+            }
+        }
+    }
+}
