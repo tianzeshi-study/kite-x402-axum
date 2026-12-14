@@ -175,13 +175,21 @@ def load_pricing(path, manifest_routes):
             env[binding.key] = binding.value
     if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
         raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
-    rules = json.loads(env.get("ROUTE_PRICES_USD", "[]"))
+    try:
+        rules = json.loads(env.get("ROUTE_PRICES_USD", "[]"))
+    except json.JSONDecodeError as error:
+        raise ManifestError(
+            f"ROUTE_PRICES_USD contains invalid JSON at line {error.lineno}, column {error.colno}"
+        ) from None
     if not isinstance(rules, list):
         raise ManifestError("ROUTE_PRICES_USD must be a JSON array")
     configured_routes = set()
     for index, rule in enumerate(rules, start=1):
-        if not isinstance(rule, dict) or not all(isinstance(rule.get(key), str) for key in ("method", "path")):
-            raise ManifestError("each ROUTE_PRICES_USD rule needs a method and path")
+        if not isinstance(rule, dict):
+            raise ManifestError(f"ROUTE_PRICES_USD rule {index} must be an object")
+        for key in ("method", "path"):
+            if not isinstance(rule.get(key), str):
+                raise ManifestError(f"ROUTE_PRICES_USD rule {index} needs a string {key}")
         route = (rule["method"], rule["path"])
         if route in configured_routes:
             raise ManifestError(f"ROUTE_PRICES_USD rule {index} duplicates {route[0]} {route[1]}")

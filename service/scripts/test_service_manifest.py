@@ -365,6 +365,27 @@ class ServiceManifestTests(unittest.TestCase):
                     ):
                         catalog.load_pricing(path, routes)
 
+    def test_pricing_identifies_invalid_json_and_rule_fields(self):
+        routes = {("GET", "/v1/forecast")}
+        valid_rule = '{"method":"GET","path":"/v1/forecast","price":"0.001"}'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for value, message in (
+                ("[invalid-token]", "ROUTE_PRICES_USD contains invalid JSON at line 1, column 2"),
+                ("{}", "ROUTE_PRICES_USD must be a JSON array"),
+                (f"[{valid_rule}, null]", "ROUTE_PRICES_USD rule 2 must be an object"),
+                (f'[{valid_rule}, {{"method":"POST"}}]', "ROUTE_PRICES_USD rule 2 needs a string path"),
+                ('[{"method":1,"path":"/v1/forecast"}]', "ROUTE_PRICES_USD rule 1 needs a string method"),
+            ):
+                with self.subTest(value=value):
+                    path.write_text(
+                        f"ROUTE_PRICES_REQUIRE_MATCH=true\nROUTE_PRICES_USD='{value}'\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(catalog.ManifestError) as error:
+                        catalog.load_pricing(path, routes)
+                    self.assertEqual(str(error.exception), message)
+
     def test_pricing_rejects_duplicate_method_and_path(self):
         for route in ("/v1/forecast", "/v1/reports/{id}"):
             with self.subTest(route=route), tempfile.TemporaryDirectory() as directory:
