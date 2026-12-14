@@ -397,6 +397,13 @@ class ServiceManifestTests(unittest.TestCase):
             "path_params": {"id": "some report"}, "query": {"fields": ["a", "b"]},
         }}
         self.assertEqual(catalog.example_target(endpoint), "/v1/reports/some%20report?fields=a&fields=b")
+        # A value that only needs percent-encoding still passes; one that leaves
+        # the segment empty, navigates, or carries a separator does not.
+        for unusable in ("", " ", "\t", "\u3000", ".", "..", "a/b", "a\\b"):
+            with self.subTest(value=unusable):
+                endpoint["example_request"]["path_params"] = {"id": unusable}
+                with self.assertRaisesRegex(catalog.ManifestError, r"path_params\.id"):
+                    catalog.example_target(endpoint)
         endpoint["example_request"]["path_params"] = {}
         with self.assertRaisesRegex(catalog.ManifestError, r"path_params\.id"):
             catalog.example_target(endpoint)
