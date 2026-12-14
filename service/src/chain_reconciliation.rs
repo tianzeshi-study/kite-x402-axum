@@ -720,7 +720,6 @@ mod tests {
     #[test]
     fn damaged_receipts_never_confirm_a_different_transfer() {
         let payment = payment();
-        let payer = padded_address(&payment.payer);
         let (_, valid) = payloads(false);
         let check = |receipt: &Value| receipt_state(receipt, &payment, Some((1, false)));
         assert_eq!(check(&valid).unwrap(), "confirmed");
