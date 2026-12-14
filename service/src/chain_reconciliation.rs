@@ -702,4 +702,56 @@ mod tests {
             "overflowing adjacent log index confirmed: {result:?}"
         );
     }
+
+    fn random_json(rng: &mut crate::test_util::Rng) -> Value {
+        match rng.below(7) {
+            0 => Value::Null,
+            1 => json!(rng.chance(2)),
+            2 => json!(rng.next_u64()),
+            3 => json!(format!("0x{:x}", rng.next_u64())),
+            4 => json!(rng.hostile_string(80)),
+            5 => json!([]),
+            _ => json!({}),
+        }
+    }
+
+    /// Damage one field of a valid receipt at a time: parsing must never
+    /// panic, and "confirmed" must keep requiring the exact transfer.
+    #[test]
+    fn damaged_receipts_never_confirm_a_different_transfer() {
+        let payment = payment();
+        let payer = padded_address(&payment.payer);
+        let used = [USED, payer.as_str(), payment.nonce.as_str()];
+        let canceled = [CANCELED, payer.as_str(), payment.nonce.as_str()];
+        let (_, valid) = payloads(false);
+        let check = |receipt: &Value| receipt_state(receipt, &payment, &used, &canceled, 1, false);
+        assert_eq!(check(&valid).unwrap(), "confirmed");
+
+        let mut rng = crate::test_util::Rng::new(0x4ece);
+        const FIELDS: [&str; 7] = [
+            "address",
+            "topics",
+            "data",
+            "removed",
+            "logIndex",
+            "blockHash",
+            "transactionHash",
+        ];
+        for _ in 0..20_000 {
+            let mut receipt = valid.clone();
+            let log = rng.index(2);
+            let field = FIELDS[rng.index(FIELDS.len())];
+            receipt["logs"][log][field] = random_json(&mut rng);
+            let verdict = check(&receipt);
+            // These fields identify the money movement: no other value passes.
+            if log == 1 && ["address", "topics", "data"].contains(&field) {
+                assert_ne!(verdict.ok(), Some("confirmed"), "{field}: {receipt}");
+            }
+        }
+        for _ in 0..2000 {
+            let mut receipt = valid.clone();
+            receipt["logs"] = random_json(&mut rng);
+            assert!(check(&receipt).is_err(), "{receipt}");
+        }
+    }
 }
