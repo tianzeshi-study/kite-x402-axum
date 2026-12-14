@@ -127,3 +127,104 @@ class ClientQuoteLockTests(unittest.TestCase):
                 self.assertIn("error:", errors)
                 self.load_key.assert_not_called()
                 self.sign.assert_not_called()
+
+    def test_bound_quote_checks_the_request_before_loading_a_key_or_sending_http(self):
+        target = "http://localhost/v1/report?query=private-query"
+        body = '{"name":"private-body"}'
+        request = ["--url", target, "--method", "POST", "--body", body]
+        status, output, errors, send = self.invoke(["--quote-json", "--bind-request", *request], self.challenge())
+        self.assertEqual(status, 0, errors)
+        send.assert_called_once()
+        self.load_key.assert_not_called()
+        self.sign.assert_not_called()
+        bound = json.loads(output)
+        self.assertRegex(bound.pop("requestSha256"), r"^[0-9a-f]{64}$")
+        self.assertEqual(bound, self.quote)
+        self.assertNotIn("private-query", output)
+        self.assertNotIn("private-body", output)
+        self.quote_file.write_text(output, encoding="utf-8")
+
+        for changed in (
+            ["--method", "PUT"],
+            ["--url", target.replace("localhost", "example.test")],
+            ["--url", target.replace("/report", "/other")],
+            ["--url", target.replace("private-query", "another-query")],
+            ["--body", '{"name":"another-body"}'],
+        ):
+            with self.subTest(changed=changed):
+                status, output, errors, send = self.invoke([*self.payment_args, *request, *changed])
+                self.assertEqual((status, output), (2, ""))
+                self.assertIn("request does not match --expect-quote", errors)
+                self.assertNotIn("private-query", errors)
+                self.assertNotIn("private-body", errors)
+                self.load_key.assert_not_called()
+                self.sign.assert_not_called()
+                send.assert_not_called()
+
+        status, _, errors, send = self.invoke(
+            [*self.payment_args, *request], self.challenge(amount="2000000000000000"),
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("quote differs from --expect-quote in amount", errors)
+        send.assert_called_once()
+        self.sign.assert_not_called()
+
+        authorization = {
+            "from": self.payer, "to": self.quote["payTo"], "value": self.quote["amount"],
+            "nonce": "0x" + "34" * 32,
+        }
+        self.sign.return_value = encode_header({"payload": {"authorization": authorization}})
+        receipt = {"success": True, "network": NETWORK, "transaction": "0x" + "42" * 32}
+        status, _, errors, send = self.invoke(
+            [*self.payment_args, "--bind-request", *request, "--url", target + "#local-fragment",
+             "--body", '{ "name": "private-body" }'],
+            self.challenge(),
+            response(200, **{"Payment-Response": encode_header(receipt)}),
+        )
+        self.assertEqual(status, 0, errors)
+        self.sign.assert_called_once()
+        self.assertEqual(send.call_count, 2)
+        self.assertNotIn("PAYMENT-SIGNATURE", send.call_args_list[0].kwargs["headers"])
+        self.assertEqual(send.call_args_list[1].kwargs["headers"]["PAYMENT-SIGNATURE"], self.sign.return_value)
+        self.assertEqual(send.call_args_list[0].kwargs["json"], {"name": "private-body"})
+        self.assertEqual(send.call_args_list[1].kwargs["json"], {"name": "private-body"})
+
+    def test_bound_quote_distinguishes_serialized_bodies_including_null_and_no_body(self):
+        digests = {}
+        for body_args in ((), ("--body", "null"), ("--body", "false"), ("--body", '""'), ("--body", "0")):
+            with self.subTest(body_args=body_args):
+                status, output, errors, send = self.invoke(
+                    ["--quote-json", "--bind-request", *body_args], self.challenge(),
+                )
+                self.assertEqual(status, 0, errors)
+                digests[body_args] = json.loads(output)["requestSha256"]
+                if body_args == ("--body", "null"):
+                    self.assertEqual(send.call_args.kwargs["data"], b"null")
+        self.assertEqual(len(set(digests.values())), len(digests))
+        self.load_key.assert_not_called()
+        self.sign.assert_not_called()
+
+    def test_malformed_or_missing_required_binding_stops_before_http(self):
+        for quote, message in (
+            (self.quote, "requires a requestSha256 field"),
+            (self.quote | {"requestSha256": None}, "must contain 64 lowercase hexadecimal digits"),
+            (self.quote | {"requestSha256": "z" * 64}, "must contain 64 lowercase hexadecimal digits"),
+            (self.quote | {"requestSha256": "0" * 63}, "must contain 64 lowercase hexadecimal digits"),
+        ):
+            with self.subTest(quote=quote):
+                self.quote_file.write_text(json.dumps(quote), encoding="utf-8")
+                status, output, errors, send = self.invoke([*self.payment_args, "--bind-request"])
+                self.assertEqual((status, output), (2, ""))
+                self.assertIn(message, errors)
+                self.load_key.assert_not_called()
+                self.sign.assert_not_called()
+                send.assert_not_called()
+
+    def test_quote_binding_rejects_url_credentials_without_echoing_them(self):
+        status, output, errors, send = self.invoke([
+            "--quote-json", "--bind-request", "--url", "http://user:private-secret@localhost/v1/report",
+        ])
+        self.assertEqual((status, output), (2, ""))
+        self.assertIn("without credentials", errors)
+        self.assertNotIn("private-secret", errors)
+        send.assert_not_called()
