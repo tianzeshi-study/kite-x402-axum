@@ -508,6 +508,11 @@ def main() -> int:
         help="write only the successful payment summary JSON to stdout",
     )
     parser.add_argument(
+        "--payment-events-json",
+        action="store_true",
+        help="write JSON lines for the prepared authorization and successful payment to stdout",
+    )
+    parser.add_argument(
         "--private-key",
         default=os.environ.get("X402_PRIVATE_KEY"),
         help="0x-prefixed testnet private key. Or set X402_PRIVATE_KEY instead.",
@@ -560,9 +565,12 @@ def main() -> int:
             parser.error("--asset must be a 20-byte EVM contract address")
     if args.payment_json and (args.quote_only or args.quote_json or args.read_only_quote):
         parser.error("--payment-json requires a signed payment and cannot be used with a quote-only mode")
+    if args.payment_events_json and (args.payment_json or args.quote_only or args.quote_json or args.read_only_quote):
+        parser.error("--payment-events-json requires a signed payment and cannot be combined with --payment-json")
     if args.bind_request and not (args.quote_json or args.read_only_quote or args.expect_quote is not None):
         parser.error("--bind-request requires --quote-json, --read-only-quote, or --expect-quote")
-    progress = sys.stderr if args.payment_json else sys.stdout
+    machine_output = args.payment_json or args.payment_events_json
+    progress = sys.stderr if machine_output else sys.stdout
 
     if not 1 <= args.rpc_timeout <= 300:
         parser.error("--rpc-timeout must be between 1 and 300 seconds")
@@ -665,7 +673,7 @@ def main() -> int:
             return 2
         print(f"payer address: {account.address}", file=progress)
 
-    if args.payment_json:
+    if machine_output:
         print("\n--- 1) requesting a payment challenge", file=progress)
     elif not args.quote_json:
         print(f"\n--- 1) unauthenticated {args.method} {args.url}")
@@ -691,7 +699,7 @@ def main() -> int:
         return 1
 
     if first.status_code != 402:
-        if args.quote_json or args.payment_json:
+        if args.quote_json or machine_output:
             print(f"error: expected HTTP 402, received {first.status_code}", file=sys.stderr)
         else:
             print("Expected 402 Payment Required. Response body:")
@@ -708,7 +716,7 @@ def main() -> int:
     except (ValueError, RecursionError):
         print("error: invalid PAYMENT-REQUIRED header", file=sys.stderr)
         return 1
-    if not args.quote_only and not args.payment_json:
+    if not args.quote_only and not machine_output:
         print("\npayment required:")
         print(pretty(challenge))
 
@@ -810,19 +818,33 @@ def main() -> int:
         print(f"error: {error}; no payment was signed", file=sys.stderr)
         return 1
     authorization = b64_decode_json(payment_header)["payload"]["authorization"]
+    payment_identity = {
+        "network": requirements["network"],
+        "asset": requirements["asset"],
+        "amount": str(authorization["value"]),
+        "payer": authorization["from"],
+        "payTo": authorization["to"],
+        "nonce": authorization["nonce"],
+    }
+    if args.payment_events_json:
+        try:
+            print(json.dumps({"event": "authorization_prepared", **payment_identity}), flush=True)
+        except OSError:
+            print("error: could not write the authorization event; no signed request was sent", file=sys.stderr)
+            return 1
     reconcile_command = [
         sys.executable,
         str(Path(__file__).resolve().with_name("kite_x402_reconcile.py")),
-        "--network", requirements["network"],
-        "--asset", requirements["asset"],
-        "--payer", authorization["from"],
-        "--pay-to", authorization["to"],
-        "--amount", str(int(authorization["value"])),
-        "--nonce", authorization["nonce"],
+        "--network", payment_identity["network"],
+        "--asset", payment_identity["asset"],
+        "--payer", payment_identity["payer"],
+        "--pay-to", payment_identity["payTo"],
+        "--amount", str(int(payment_identity["amount"])),
+        "--nonce", payment_identity["nonce"],
     ]
     print(f"To reconcile this authorization: {shlex.join(reconcile_command)}", file=sys.stderr, flush=True)
 
-    if args.payment_json:
+    if machine_output:
         print("\n--- 3) sending the signed request", file=progress)
     else:
         print(f"\n--- 3) retrying {args.method} {args.url} with PAYMENT-SIGNATURE")
@@ -859,11 +881,11 @@ def main() -> int:
             settlement = b64_decode_json(settle_header)
         except (ValueError, RecursionError):
             print("error: invalid PAYMENT-RESPONSE header", file=sys.stderr)
-        if settlement is not None and not args.payment_json:
+        if settlement is not None and not machine_output:
             print("\nsettlement (PAYMENT-RESPONSE):")
             print(pretty(settlement))
 
-    if not args.payment_json and second.status_code == 402 and not settle_header:
+    if not machine_output and second.status_code == 402 and not settle_header:
         # 验签被拒绝时，服务可能返回新的支付挑战。
         retry_challenge = second.headers.get("PAYMENT-REQUIRED")
         if retry_challenge:
@@ -875,7 +897,7 @@ def main() -> int:
                 print("\npayment rejected:")
                 print(pretty(rejection))
 
-    if not args.payment_json:
+    if not machine_output:
         print("\nresponse body:")
         try:
             print(pretty(second.json()))
@@ -939,18 +961,24 @@ def main() -> int:
             f"on-chain payment confirmed: {proof['transaction']}",
             file=sys.stderr,
         )
-    if args.payment_json:
-        print(json.dumps({
+    if machine_output:
+        summary = {
             "httpStatus": second.status_code,
             "transaction": transaction,
-            "network": requirements["network"],
-            "asset": requirements["asset"],
-            "amount": str(authorization["value"]),
-            "payer": authorization["from"],
-            "payTo": authorization["to"],
-            # 授权身份随摘要一起输出，调用方才能重建 stderr 上打印的对账命令。
-            "nonce": authorization["nonce"],
-        }))
+            **payment_identity,
+        }
+        if args.payment_events_json:
+            try:
+                print(json.dumps({"event": "payment_completed", **summary}), flush=True)
+            except OSError:
+                print(
+                    f"error: could not write the completion event for {transaction}. "
+                    "Reconcile the original payment before retrying",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            print(json.dumps(summary))
     return 0
 
 
