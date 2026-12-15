@@ -479,6 +479,14 @@ async fn run_service() {
         }
     }
 
+    if security_enabled {
+        check_header_setting("SECURITY_CSP", &security_csp)
+            .and_then(|()| {
+                check_header_setting("SECURITY_REFERRER_POLICY", &security_referrer_policy)
+            })
+            .unwrap_or_else(|message| panic!("{message}"));
+    }
+
     let security_cfg = Arc::new(SecurityHeadersConfig {
         enabled: security_enabled,
         csp: security_csp,
@@ -1502,6 +1510,14 @@ fn parse_upstream_url(raw: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+/// The middleware skips a value it cannot encode, which would silently drop a
+/// protective header, so such a setting is refused at startup.
+fn check_header_setting(name: &str, value: &str) -> Result<(), String> {
+    axum::http::HeaderValue::from_str(value)
+        .map(|_| ())
+        .map_err(|_| format!("{name} must be a valid HTTP header value (a single line)"))
+}
+
 /// Parses `PAYMENT_CLOCK_DRIFT_SECS` from a raw environment value.
 ///
 /// `None` and blank mean the guard is not configured (`Ok(None)`); a value
@@ -1701,6 +1717,15 @@ mod tests {
         ] {
             let error = parse_upstream_url(raw).expect_err(raw);
             assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn header_settings_must_be_encodable() {
+        assert!(check_header_setting("SECURITY_CSP", "default-src 'self'; img-src *").is_ok());
+        for bad in ["default-src 'self';\nimg-src *", "a\rb", "a\0b", "a\u{7f}"] {
+            let error = check_header_setting("SECURITY_CSP", bad).unwrap_err();
+            assert!(error.starts_with("SECURITY_CSP "), "{error}");
         }
     }
 
