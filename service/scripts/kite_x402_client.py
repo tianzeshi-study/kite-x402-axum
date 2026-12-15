@@ -71,7 +71,9 @@ import secrets
 import shlex
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
 
@@ -470,6 +472,26 @@ def quote_differences(expected: dict, actual: dict) -> list[str]:
     return [field for field, agreed, offered in comparisons if agreed != offered]
 
 
+def prepare_response_output(destination: Path, cleanup: ExitStack) -> Path:
+    try:
+        destination.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        raise FileExistsError
+
+    directory = Path(cleanup.enter_context(TemporaryDirectory(
+        dir=destination.parent, prefix=".x402-response-", ignore_cleanup_errors=True,
+    )))
+    staged = directory / "body"
+    staged.touch(mode=0o600, exist_ok=False)
+    # Check that this filesystem can publish a complete file without replacing an existing path.
+    probe = directory / "link"
+    os.link(staged, probe)
+    probe.unlink()
+    return staged
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", required=True, help="Final URL of the paid endpoint, e.g. http://localhost:8402/v1/forecast?...")
@@ -506,6 +528,12 @@ def main() -> int:
         "--payment-json",
         action="store_true",
         help="write only the successful payment summary JSON to stdout",
+    )
+    parser.add_argument(
+        "--response-output",
+        type=Path,
+        metavar="FILE",
+        help="save the successful paid response body to a new file",
     )
     parser.add_argument(
         "--private-key",
@@ -551,6 +579,13 @@ def main() -> int:
         help="RPC connect and read timeout in seconds (1–300, default %(default)s)",
     )
     args = parser.parse_args()
+    if args.response_output is not None and (args.quote_only or args.quote_json or args.read_only_quote):
+        parser.error("--response-output requires a signed payment")
+    with ExitStack() as cleanup:
+        return run_client(parser, args, cleanup)
+
+
+def run_client(parser: argparse.ArgumentParser, args: argparse.Namespace, cleanup: ExitStack) -> int:
     if not 1 <= args.payment_timeout <= 3600:
         parser.error("--payment-timeout must be between 1 and 3600 seconds")
     if args.asset is not None:
@@ -664,6 +699,18 @@ def main() -> int:
             print("error: invalid private key supplied via --private-key or X402_PRIVATE_KEY", file=sys.stderr)
             return 2
         print(f"payer address: {account.address}", file=progress)
+
+    staged_response = None
+    if args.response_output is not None:
+        try:
+            staged_response = prepare_response_output(args.response_output, cleanup)
+        except OSError as error:
+            print(
+                f"error: cannot prepare --response-output ({error.strerror or 'destination already exists'}). "
+                "No payment was signed",
+                file=sys.stderr,
+            )
+            return 2
 
     if args.payment_json:
         print("\n--- 1) requesting a payment challenge", file=progress)
@@ -875,7 +922,7 @@ def main() -> int:
                 print("\npayment rejected:")
                 print(pretty(rejection))
 
-    if not args.payment_json:
+    if not args.payment_json and staged_response is None:
         print("\nresponse body:")
         try:
             print(pretty(second.json()))
@@ -939,6 +986,17 @@ def main() -> int:
             f"on-chain payment confirmed: {proof['transaction']}",
             file=sys.stderr,
         )
+    if staged_response is not None:
+        try:
+            staged_response.write_bytes(second.content)
+            os.link(staged_response, args.response_output)
+        except OSError as error:
+            print(
+                f"error: settlement reported for {transaction}, but --response-output failed ({error.strerror}). "
+                "Reconcile the original payment before retrying",
+                file=sys.stderr,
+            )
+            return 1
     if args.payment_json:
         print(json.dumps({
             "httpStatus": second.status_code,
