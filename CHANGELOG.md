@@ -82,6 +82,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Successful `PAYMENT-RESPONSE` receipts omit surrounding whitespace from
+  valid transaction hashes so clients can recognize the settlement.
 - `IdempotencyCache::complete` no longer grows the cache past `max_entries`
   when called for a key that holds no slot.
 - `service`: `CORS_ORIGIN` entries written with capital letters now match;

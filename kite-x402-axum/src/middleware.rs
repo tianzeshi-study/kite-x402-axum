@@ -940,6 +940,11 @@ async fn payment_gate_inner(
         "Full settlement response details"
     );
 
+    let trimmed_hash = settle.transaction.trim();
+    if trimmed_hash.len() < settle.transaction.len() && is_transaction_hash(trimmed_hash) {
+        settle.transaction = trimmed_hash.to_owned();
+    }
+
     let (mut parts, body) = response.into_parts();
     parts.extensions.insert(event);
     parts.headers.insert(
