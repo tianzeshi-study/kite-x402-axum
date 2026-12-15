@@ -464,6 +464,20 @@ async fn run_service() {
         "SECURITY_REFERRER_POLICY",
         "strict-origin-when-cross-origin",
     );
+    // The middleware skips a value the header type refuses, so a typo here would
+    // ship every response with no CSP at all and leave nothing in the logs.
+    // Refuse it at startup, the same way the proxy credential check does.
+    if security_enabled {
+        for (key, value) in [
+            ("SECURITY_CSP", security_csp.as_str()),
+            (
+                "SECURITY_REFERRER_POLICY",
+                security_referrer_policy.as_str(),
+            ),
+        ] {
+            security_header_value(key, value).unwrap_or_else(|message| panic!("{message}"));
+        }
+    }
 
     let security_cfg = Arc::new(SecurityHeadersConfig {
         enabled: security_enabled,
@@ -1421,6 +1435,20 @@ fn env_or(key: &str, fallback: &str) -> String {
     }
 }
 
+/// Validates an operator-supplied security header value.
+///
+/// `security_headers_middleware` already ignores a value that
+/// `HeaderValue::from_str` refuses, which turns a typo in `SECURITY_CSP` (a
+/// line break pasted from a YAML block, say) into responses with no CSP at all
+/// and no line in the logs — a downgrade that looks like a working deployment.
+/// The check therefore runs at startup, following the rule the proxy credential
+/// check follows: name the variable, never repeat the value.
+fn security_header_value(key: &str, value: &str) -> Result<(), String> {
+    axum::http::HeaderValue::from_str(value)
+        .map(|_| ())
+        .map_err(|_| format!("{key} must be a valid HTTP header value"))
+}
+
 fn upstream_auth_config() -> Result<(String, String), String> {
     let read = |key: &str, fallback: &str| match env::var(key) {
         Ok(value) if !value.trim().is_empty() => Ok(value.trim().to_owned()),
@@ -2022,6 +2050,37 @@ mod tests {
                 "{bad} must be rejected instead of silently retaining a different amount"
             );
         }
+    }
+
+    #[test]
+    fn security_header_values_are_refused_before_the_middleware_drops_them() {
+        // Working values must pass, or this guard would refuse real deployments.
+        assert!(super::security_header_value(
+            "SECURITY_CSP",
+            "default-src 'none'; frame-ancestors 'none'"
+        )
+        .is_ok());
+        assert!(super::security_header_value("SECURITY_REFERRER_POLICY", "no-referrer").is_ok());
+
+        // A CSP pasted with a line break is the typo this exists for: the
+        // middleware would skip the header and serve responses with no CSP.
+        let message = match super::security_header_value(
+            "SECURITY_CSP",
+            "default-src 'none'\r\nX-Injected: 1",
+        ) {
+            Ok(()) => panic!("a value carrying control characters must be refused"),
+            Err(message) => message,
+        };
+        assert!(message.contains("SECURITY_CSP"), "{message}");
+        assert!(
+            !message.contains("X-Injected"),
+            "the message must not repeat the value: {message}"
+        );
+
+        // Non-ASCII is *not* refused: header values may carry obs-text bytes,
+        // so the guard cannot be relied on to catch a localized comment pasted
+        // into the value. Only control characters and DEL are refused.
+        assert!(super::security_header_value("SECURITY_CSP", "default-src 默认").is_ok());
     }
 
     #[tokio::test]

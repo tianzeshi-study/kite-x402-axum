@@ -106,6 +106,30 @@ class ClientPaymentJsonTests(unittest.TestCase):
             "nonce": NONCE,
         })
 
+    def test_response_output_with_a_bound_quote(self):
+        with TemporaryDirectory() as directory:
+            quote = Path(directory) / "quote.json"
+            destination = Path(directory) / "paid-response"
+            request = ("--method", "POST", "--body", "null")
+            status, out, err = self.invoke(
+                self.challenge, args=("--quote-json", "--bind-request", *request), payment_json=False,
+            )
+            self.assertEqual(status, 0, err)
+            quote.write_text(out, encoding="utf-8")
+            payment_args = ("--expect-quote", str(quote), "--bind-request", "--response-output", str(destination))
+
+            status, out, err = self.invoke(args=(*payment_args, "--method", "POST"))
+            self.assertEqual((status, out), (2, ""))
+            self.assertIn("request does not match --expect-quote", err)
+            self.assertEqual(list(Path(directory).iterdir()), [quote])
+
+            reply = response(200)
+            reply._content = b"purchased response"
+            status, out, err = self.invoke(self.challenge, reply, args=(*payment_args, *request))
+            self.assertEqual(status, 0, err)
+            self.assertEqual(json.loads(out)["transaction"], TRANSACTION)
+            self.assertEqual(destination.read_bytes(), b"purchased response")
+
     def test_failures_after_signing_leave_stdout_empty_and_keep_recovery(self):
         for reply in (
             response(500),
