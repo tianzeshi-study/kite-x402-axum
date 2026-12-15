@@ -88,6 +88,23 @@ class ServiceManifestTests(unittest.TestCase):
             "PAY_TO": self.manifest["pay_to"], "KITE_NETWORK": "testnet", "ROUTE_PRICES_REQUIRE_MATCH": "true",
         })
 
+    def test_generate_env_rejects_literal_dot_segments_before_writing_config(self):
+        for segment in (".", "..", "%2e", ".%2E", "%2e.", "%2E%2e"):
+            with self.subTest(segment=segment), tempfile.TemporaryDirectory() as directory:
+                self.endpoint["path"] = f"/v1/{segment}/forecast"
+                status, output, errors = self.run_generate_env(Path(directory))
+                self.assertEqual(status, 1)
+                self.assertEqual(output, "")
+                self.assertIn(f"GET {self.endpoint['path']}", errors)
+                self.assertIn("dot segment", errors)
+
+    def test_template_literals_distinguish_dot_segments_from_lookalikes(self):
+        endpoint = {"path": "/v1/%2e%2E/{id}", "example_request": {"path_params": {"id": "42"}}}
+        with self.assertRaisesRegex(catalog.ManifestError, "dot segment"):
+            catalog.example_target(endpoint)
+        endpoint["path"] = "/v1/v1.0/%2ereports/%252E/{id}"
+        self.assertEqual(catalog.example_target(endpoint), "/v1/v1.0/%2ereports/%252E/42")
+
     def test_generate_env_fails_without_emitting_config_for_an_invalid_price(self):
         self.manifest["endpoints"][1]["price_usd"] = "0"
         with tempfile.TemporaryDirectory() as directory:
