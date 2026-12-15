@@ -1,9 +1,12 @@
 import base64
 from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
+import hashlib
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -19,6 +22,8 @@ import kite_x402_manifest as catalog
 
 SAMPLE = catalog.ROOT / "services/open-meteo-weather/service.yaml"
 VALIDATOR = Draft202012Validator(json.loads((catalog.ROOT / "schema/service.schema.json").read_text()))
+NETWORK_ALIASES = {"eip155:2366": "mainnet", "eip155:2368": "testnet"}
+SCRIPT = Path(catalog.__file__).resolve()
 
 
 def encode_challenge(options):
@@ -366,6 +371,27 @@ class ServiceManifestTests(unittest.TestCase):
                     ):
                         catalog.load_pricing(path, routes)
 
+    def test_pricing_identifies_invalid_json_and_rule_fields(self):
+        routes = {("GET", "/v1/forecast")}
+        valid_rule = '{"method":"GET","path":"/v1/forecast","price":"0.001"}'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for value, message in (
+                ("[invalid-token]", "ROUTE_PRICES_USD contains invalid JSON at line 1, column 2"),
+                ("{}", "ROUTE_PRICES_USD must be a JSON array"),
+                (f"[{valid_rule}, null]", "ROUTE_PRICES_USD rule 2 must be an object"),
+                (f'[{valid_rule}, {{"method":"POST"}}]', "ROUTE_PRICES_USD rule 2 needs a string path"),
+                ('[{"method":1,"path":"/v1/forecast"}]', "ROUTE_PRICES_USD rule 1 needs a string method"),
+            ):
+                with self.subTest(value=value):
+                    path.write_text(
+                        f"ROUTE_PRICES_REQUIRE_MATCH=true\nROUTE_PRICES_USD='{value}'\n",
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(catalog.ManifestError) as error:
+                        catalog.load_pricing(path, routes)
+                    self.assertEqual(str(error.exception), message)
+
     def test_pricing_rejects_duplicate_method_and_path(self):
         for route in ("/v1/forecast", "/v1/reports/{id}"):
             with self.subTest(route=route), tempfile.TemporaryDirectory() as directory:
@@ -401,6 +427,272 @@ class ServiceManifestTests(unittest.TestCase):
         endpoint["example_request"]["path_params"] = {}
         with self.assertRaisesRegex(catalog.ManifestError, r"path_params\.id"):
             catalog.example_target(endpoint)
+        # An empty value would be dropped by the service's path canonicalization
+        # (`/v1/reports/` becomes `/v1/reports`), so the probe would ask about
+        # another route and fail as a quote mismatch instead of a manifest typo.
+        for unusable in ("", ".", "..", "a/b", "a\\b"):
+            with self.subTest(value=unusable):
+                endpoint["example_request"]["path_params"] = {"id": unusable}
+                with self.assertRaisesRegex(catalog.ManifestError, r"path_params\.id"):
+                    catalog.example_target(endpoint)
+
+
+class GenerateEnvSubprocessTests(unittest.TestCase):
+    """Run the unchanged generator in child processes against throwaway catalogs."""
+
+    def setUp(self):
+        self.manifest = yaml.safe_load(SAMPLE.read_text(encoding="utf-8"))
+        self.name = self.manifest["name"]
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def build_catalog(self, root, manifest):
+        service = root / "services" / manifest["name"]
+        service.mkdir(parents=True)
+        (service / "service.yaml").write_text(yaml.safe_dump(manifest, allow_unicode=True), encoding="utf-8")
+        schema = root / "schema"
+        schema.mkdir()
+        (schema / "service.schema.json").write_text(json.dumps(VALIDATOR.schema), encoding="utf-8")
+        script = root / "service" / "scripts" / SCRIPT.name
+        script.parent.mkdir(parents=True)
+        shutil.copyfile(SCRIPT, script)
+        self.assertEqual(script.read_bytes(), SCRIPT.read_bytes())
+        return script
+
+    def run_cli(self, root, *arguments, cwd=None):
+        completed = subprocess.run(
+            [sys.executable, str(root / "service" / "scripts" / SCRIPT.name), *arguments],
+            cwd=str(root if cwd is None else cwd),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=120,
+        )
+        return completed.returncode, completed.stdout, completed.stderr
+
+    def expected_configuration(self, manifest):
+        rules = [
+            {
+                "method": endpoint["method"],
+                "path": endpoint["path"],
+                "price": endpoint["price_usd"],
+                "extra_payment_options": [
+                    {"network": NETWORK_ALIASES[option["network"]], "price": option["price_usd"]}
+                    for option in endpoint.get("extra_payment_options", [])
+                ],
+            }
+            for endpoint in manifest["endpoints"]
+        ]
+        encoded = json.dumps(rules, separators=(",", ":")).replace("'", r"\u0027")
+        return (
+            f"PAY_TO={manifest['pay_to']}\n"
+            f"KITE_NETWORK={NETWORK_ALIASES[manifest['network']]}\n"
+            "ROUTE_PRICES_REQUIRE_MATCH=true\n"
+            f"ROUTE_PRICES_USD='{encoded}'\n"
+        ).encode()
+
+    def tree_state(self, root):
+        directories, files = [], {}
+        for path in sorted(root.rglob("*")):
+            relative = path.relative_to(root).as_posix()
+            if path.is_dir():
+                directories.append(relative)
+            else:
+                files[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+        return directories, files
+
+    def assert_configuration(self, output, manifest):
+        # print() writes the platform newline; compare the logical bytes.
+        self.assertEqual(output.replace(b"\r\n", b"\n"), self.expected_configuration(manifest))
+
+    def assert_untouched(self, root, before):
+        self.assertEqual(self.tree_state(root), before)
+
+    def contract_manifest(self):
+        manifest = deepcopy(self.manifest)
+        manifest["endpoints"] = [
+            {
+                "method": "POST",
+                "path": "/v1/team's-reports/{id}",
+                "summary": "Fetch a stored team report by its opaque identifier.",
+                "price_usd": "0.001",
+                "extra_payment_options": [
+                    {"network": "eip155:2366", "price_usd": "0.002"},
+                    {"network": "eip155:2368", "price_usd": "0.004"},
+                ],
+                "example_request": {"path_params": {"id": "sample report"}, "query": {"format": "short"}},
+            },
+            {
+                "method": "GET",
+                "path": "/v1/elevation",
+                "summary": "Terrain elevation in metres for a coordinate.",
+                "price_usd": "0.002",
+                "example_request": {"query": {"latitude": 52.52, "longitude": 13.41}},
+            },
+        ]
+        return manifest
+
+    def test_generate_env_prints_the_configuration_and_exits_zero(self):
+        manifest = self.contract_manifest()
+        root = self.root / "catalog"
+        root.mkdir()
+        self.build_catalog(root, manifest)
+        before = self.tree_state(root)
+
+        status, output, errors = self.run_cli(root, "--generate-env", self.name)
+
+        self.assertEqual(status, 0)
+        self.assertEqual(errors, b"")
+        self.assert_configuration(output, manifest)
+        self.assert_untouched(root, before)
+
+        config = self.root / "payment.env"
+        config.write_bytes(output)
+        routes = {(endpoint["method"], endpoint["path"]) for endpoint in manifest["endpoints"]}
+        pricing = catalog.load_pricing(config, routes)
+        self.assertEqual(
+            [(rule["method"], rule["path"]) for rule in json.loads(pricing["ROUTE_PRICES_USD"])],
+            [("POST", "/v1/team's-reports/{id}"), ("GET", "/v1/elevation")],
+        )
+        self.assertEqual(pricing["PAY_TO"], manifest["pay_to"])
+
+    def test_generate_env_maps_both_kite_network_aliases(self):
+        for network, alias in NETWORK_ALIASES.items():
+            with self.subTest(network=network):
+                manifest = deepcopy(self.manifest)
+                manifest["network"] = network
+                root = self.root / alias
+                root.mkdir()
+                self.build_catalog(root, manifest)
+
+                status, output, errors = self.run_cli(root, "--generate-env", self.name)
+
+                self.assertEqual(status, 0)
+                self.assertEqual(errors, b"")
+                self.assert_configuration(output, manifest)
+
+    def test_generate_env_reads_the_catalog_beside_the_script_not_the_working_directory(self):
+        manifest = self.contract_manifest()
+        root = self.root / "catalog"
+        root.mkdir()
+        self.build_catalog(root, manifest)
+        decoy = self.root / "working-directory"
+        decoy.mkdir()
+        decoy_manifest = deepcopy(manifest)
+        decoy_manifest["pay_to"] = "0x" + "2" * 40
+        decoy_manifest["endpoints"][0]["price_usd"] = "7"
+        self.build_catalog(decoy, decoy_manifest)
+        before = self.tree_state(decoy)
+
+        status, output, errors = self.run_cli(root, "--generate-env", self.name, cwd=decoy)
+
+        self.assertEqual(status, 0)
+        self.assertEqual(errors, b"")
+        self.assert_configuration(output, manifest)
+        self.assertNotIn(decoy_manifest["pay_to"].encode(), output)
+        self.assert_untouched(decoy, before)
+
+    def test_generate_env_supports_unicode_catalog_paths(self):
+        manifest = self.contract_manifest()
+        manifest["display_name"] = "Open-Meteo 天气（测试）"
+        manifest["endpoints"][0]["summary"] = "读取已保存的团队报告，包含中文说明。"
+        root = self.root / "目录 with space-测试-café"
+        root.mkdir()
+        self.build_catalog(root, manifest)
+        before = self.tree_state(root)
+
+        status, output, errors = self.run_cli(root, "--generate-env", self.name, cwd=self.root)
+
+        self.assertEqual(status, 0)
+        self.assertEqual(errors, b"")
+        self.assert_configuration(output, manifest)
+        self.assert_untouched(root, before)
+
+    def test_generate_env_emits_no_configuration_for_missing_or_invalid_input(self):
+        def delete_manifest(root, manifest):
+            (root / "services" / manifest["name"] / "service.yaml").unlink()
+
+        def zero_price(root, manifest):
+            manifest["endpoints"][1]["price_usd"] = "0"
+            path = root / "services" / manifest["name"] / "service.yaml"
+            path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+
+        def duplicate_key(root, manifest):
+            path = root / "services" / manifest["name"] / "service.yaml"
+            path.write_text(f"name: {manifest['name']}\nname: {manifest['name']}\n", encoding="utf-8")
+
+        def rename_directory(root, manifest):
+            (root / "services" / manifest["name"]).rename(root / "services" / "renamed-service")
+
+        missing = f"services{os.sep}{self.name}{os.sep}service.yaml: ".encode()
+        for label, damage, service, expected_error in (
+            ("missing manifest file", delete_manifest, self.name, missing),
+            ("unpayable price", zero_price, self.name, b"outside the positive uint256 range"),
+            ("duplicate YAML key", duplicate_key, self.name, b"duplicate YAML key"),
+            ("directory name mismatch", rename_directory, "renamed-service", b"name must match the directory name"),
+        ):
+            with self.subTest(label):
+                manifest = self.contract_manifest()
+                root = self.root / label.replace(" ", "-")
+                root.mkdir()
+                self.build_catalog(root, manifest)
+                damage(root, manifest)
+                before = self.tree_state(root)
+
+                status, output, errors = self.run_cli(root, "--generate-env", service)
+
+                self.assertEqual(status, 1)
+                self.assertEqual(output, b"")
+                self.assertIn(expected_error, errors)
+                self.assert_untouched(root, before)
+
+    def test_generate_env_validates_help_and_mode_selection(self):
+        root = self.root / "catalog"
+        root.mkdir()
+        self.build_catalog(root, self.manifest)
+        before = self.tree_state(root)
+
+        status, output, errors = self.run_cli(root, "--help")
+
+        self.assertEqual(status, 0)
+        self.assertEqual(errors, b"")
+        self.assertIn(b"usage: ", output)
+        self.assertIn(b"--generate-env SERVICE", output)
+        self.assertIn(b"print payment dotenv settings", output)
+        for arguments, expected_error in (
+            ((), b"one of the arguments --service-bin --deployed --generate-env is required"),
+            (("--generate-env",), b"expected one argument"),
+            (("--generate-env", self.name, "--deployed", self.name), b"not allowed with argument"),
+            (("--generate-env", self.name, "--require-discovery"), b"--require-discovery requires --deployed"),
+            (("--generate-env", "../escape"), b"--generate-env requires a catalog service name"),
+            (("--generate-env", "Open-Meteo"), b"--generate-env requires a catalog service name"),
+            (("--generate-env", "a"), b"--generate-env requires a catalog service name"),
+        ):
+            with self.subTest(arguments=arguments):
+                status, output, errors = self.run_cli(root, *arguments)
+                self.assertEqual(status, 2)
+                self.assertEqual(output, b"")
+                self.assertIn(expected_error, errors)
+        self.assert_untouched(root, before)
+
+    def test_generate_env_leaves_every_input_byte_unchanged(self):
+        manifest = self.contract_manifest()
+        root = self.root / "catalog"
+        root.mkdir()
+        script = self.build_catalog(root, manifest)
+        before = self.tree_state(root)
+
+        for arguments in (
+            ("--generate-env", self.name),
+            ("--generate-env", self.name),
+            ("--generate-env", "renamed-service"),
+            ("--help",),
+        ):
+            with self.subTest(arguments=arguments):
+                self.run_cli(root, *arguments)
+                self.assert_untouched(root, before)
+
+        self.assertEqual(script.read_bytes(), SCRIPT.read_bytes())
 
 
 class ManifestGenerateCliTests(unittest.TestCase):

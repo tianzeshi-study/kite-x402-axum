@@ -1102,9 +1102,32 @@ python service/scripts/kite_x402_client.py --expect-quote quote.json \
 
 `--quote-json` writes one JSON object to stdout on success. With
 `--expect-quote`, the client requests a fresh quote and stops before signing
-if any of the four fields differ. The USD cap still applies. The file contains
-only the payment terms, so supply the intended request separately and use a
-quote file you have reviewed.
+if any of the four fields differ. The USD cap still applies. By default, the
+file contains only the payment terms. Supply the intended request separately
+and use a quote file you have reviewed.
+
+When a quote is approved for a specific request, add `--bind-request` to
+both the export and payment commands:
+
+```bash
+python service/scripts/kite_x402_client.py --quote-json --bind-request \
+  --url "$TARGET" --network eip155:2368 > quote.json
+python service/scripts/kite_x402_client.py --expect-quote quote.json --bind-request \
+  --url "$TARGET" --network eip155:2368 --max-usd 0.01
+```
+
+The exported `requestSha256` fingerprint covers the prepared HTTP method,
+URL including its query but excluding any fragment, and serialized body.
+An omitted body differs from explicit JSON `null`. To bind a quote without
+contacting the business endpoint, use `--read-only-quote --bind-request`
+and supply the intended `--method` and `--body`. The quote endpoint still
+receives only the method and route path.
+
+`--expect-quote` always checks the fingerprint when present and stops before
+HTTP or signing if it differs. Use `--bind-request` with it to also reject
+files without a fingerprint. Use trusted quote files, as the fingerprint is
+a consistency check, not a signature. The fresh payment terms and USD cap
+are still checked before signing.
 
 ### Read a payment result in automation
 
@@ -1133,6 +1156,35 @@ signed request was attempted, use the reconciliation command printed on
 stderr before trying again. An empty result does not mean you were not charged.
 The client sends no additional paid request in this mode. Omit
 `--payment-json` to see the usual human-readable output and response body.
+
+### Recover an uncertain payment in automation
+
+Use `--payment-events-json` for a JSON Lines stream on stdout. The client
+flushes an `authorization_prepared` event with `network`, `asset`, `amount`,
+`payer`, `payTo`, and `nonce` before sending the signed request. This event
+does not prove the request was sent or the payment settled. It omits the
+private key, signature, and request URL and body. The client emits a second
+event, `payment_completed`, with the successful payment summary only after
+the normal settlement checks and any requested on-chain verification pass.
+Diagnostics stay on stderr.
+
+```bash
+python service/scripts/kite_x402_client.py --payment-events-json \
+  --expect-quote quote.json --url "$TARGET" --network eip155:2368 \
+  --max-usd 0.01 > payment.jsonl
+
+# After the client exits, check the original authorization if the result is uncertain.
+python service/scripts/kite_x402_reconcile.py --payment-event payment.jsonl
+```
+
+`--payment-event` reads the first line from the file (or stdin with `-`)
+and uses the same read-only Kite RPC checks as the explicit reconciliation
+arguments. Run it after the payment command exits rather than piping the
+live stream directly: a query made before settlement may not see the
+transfer yet. An empty output means no authorization event was emitted. A
+prepared event without a completion event is not a reason to immediately
+pay again. `--payment-events-json` is separate from `--payment-json`, whose
+success-only output remains unchanged.
 
 ### Passport testnet release acceptance
 
