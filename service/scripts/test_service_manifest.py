@@ -24,6 +24,8 @@ SAMPLE = catalog.ROOT / "services/open-meteo-weather/service.yaml"
 VALIDATOR = Draft202012Validator(json.loads((catalog.ROOT / "schema/service.schema.json").read_text()))
 NETWORK_ALIASES = {"eip155:2366": "mainnet", "eip155:2368": "testnet"}
 SCRIPT = Path(catalog.__file__).resolve()
+# The C decoder can have a different depth limit than Python frames.
+DEEP_JSON = "[" * 20_000 + "]" * 20_000
 
 
 def encode_challenge(options):
@@ -106,6 +108,11 @@ class ServiceManifestTests(unittest.TestCase):
             catalog.check_quote(402, encode_challenge(expected[::-1]), expected)
         with self.assertRaisesRegex(catalog.ManifestError, "expected 2 payment options"):
             catalog.check_quote(402, encode_challenge(expected[:1]), expected)
+
+    def test_rejects_deeply_nested_quote_header(self):
+        header = base64.b64encode(DEEP_JSON.encode()).decode()
+        with self.assertRaisesRegex(catalog.ManifestError, "malformed PAYMENT-REQUIRED header"):
+            catalog.check_quote(402, header, [])
 
     def test_rejects_quote_drift(self):
         expected = catalog.expected_options(self.manifest, self.endpoint)
@@ -378,12 +385,13 @@ class ServiceManifestTests(unittest.TestCase):
             path = Path(directory) / ".env.example"
             for value, message in (
                 ("[invalid-token]", "ROUTE_PRICES_USD contains invalid JSON at line 1, column 2"),
+                (DEEP_JSON, "ROUTE_PRICES_USD JSON is nested too deeply"),
                 ("{}", "ROUTE_PRICES_USD must be a JSON array"),
                 (f"[{valid_rule}, null]", "ROUTE_PRICES_USD rule 2 must be an object"),
                 (f'[{valid_rule}, {{"method":"POST"}}]', "ROUTE_PRICES_USD rule 2 needs a string path"),
                 ('[{"method":1,"path":"/v1/forecast"}]', "ROUTE_PRICES_USD rule 1 needs a string method"),
             ):
-                with self.subTest(value=value):
+                with self.subTest(message=message):
                     path.write_text(
                         f"ROUTE_PRICES_REQUIRE_MATCH=true\nROUTE_PRICES_USD='{value}'\n",
                         encoding="utf-8",
