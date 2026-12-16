@@ -2054,6 +2054,24 @@ async fn a_failed_settlement_withholds_the_upstream_data() {
 }
 
 #[tokio::test]
+async fn successful_settlement_returns_the_transaction_hash_without_padding() {
+    let mocks = Mocks::start().await;
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true,
+        "transaction": format!(" \t{TX_HASH}  "),
+        "network": "eip155:2368",
+    })));
+    let svc = Service::start_with(&mocks).await;
+
+    let resp = svc.pay_get("/v1/forecast").await;
+    assert_eq!(resp.status(), 200);
+    let receipt = header_json(&resp, "payment-response");
+    assert_eq!(receipt["success"], true);
+    assert_eq!(receipt["transaction"], TX_HASH);
+    assert_eq!(mocks.facilitator.settle_count(), 1);
+}
+
+#[tokio::test]
 async fn an_invalid_successful_settlement_receipt_withholds_the_upstream_data() {
     let mocks = Mocks::start().await;
     let mut env = Service::base_env(&mocks, free_port());
