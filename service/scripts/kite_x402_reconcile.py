@@ -2,6 +2,7 @@
 """Inspect an existing Kite EIP-3009 payment using read-only RPC calls."""
 
 import argparse
+import codecs
 import json
 import re
 import sys
@@ -209,6 +210,23 @@ def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
     return result
 
 
+def _read_payment_event_line(stream):
+    prefix = stream.readline(2)
+    if prefix in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+        newline = b"\n\x00" if prefix == codecs.BOM_UTF16_LE else b"\x00\n"
+        line = bytearray(prefix)
+        # UTF-16 的换行占两个字节，须按代码单元读取，避免截断首行。
+        while len(line) <= MAX_PAYMENT_EVENT_BYTES:
+            unit = stream.read(2)
+            line.extend(unit)
+            if len(unit) < 2 or unit == newline:
+                break
+        return line
+    if prefix.endswith(b"\n"):
+        return prefix
+    return prefix + stream.readline(MAX_PAYMENT_EVENT_BYTES + 1 - len(prefix))
+
+
 def load_payment_event(path):
     def unique_fields(pairs):
         fields = dict(pairs)
@@ -217,10 +235,10 @@ def load_payment_event(path):
         return fields
 
     if path == "-":
-        line = sys.stdin.buffer.readline(MAX_PAYMENT_EVENT_BYTES + 1)
+        line = _read_payment_event_line(sys.stdin.buffer)
     else:
         with open(path, "rb") as file:
-            line = file.readline(MAX_PAYMENT_EVENT_BYTES + 1)
+            line = _read_payment_event_line(file)
     if len(line) > MAX_PAYMENT_EVENT_BYTES:
         raise ValueError
     event = json.loads(line, object_pairs_hook=unique_fields)

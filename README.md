@@ -1177,14 +1177,15 @@ python service/scripts/kite_x402_client.py --payment-events-json \
 python service/scripts/kite_x402_reconcile.py --payment-event payment.jsonl
 ```
 
-`--payment-event` reads the first line from the file (or stdin with `-`)
-and uses the same read-only Kite RPC checks as the explicit reconciliation
-arguments. Run it after the payment command exits rather than piping the
-live stream directly: a query made before settlement may not see the
-transfer yet. An empty output means no authorization event was emitted. A
-prepared event without a completion event is not a reason to immediately
-pay again. `--payment-events-json` is separate from `--payment-json`, whose
-success-only output remains unchanged.
+`--payment-event` reads the first line from the file (or stdin with `-`).
+It accepts UTF-8 and UTF-16 with a byte-order mark, including files saved by
+Windows PowerShell 5.1 redirection. It uses the same read-only Kite RPC
+checks as the explicit reconciliation arguments. Run it after the payment
+command exits rather than piping the live stream directly: a query made
+before settlement may not see the transfer yet. An empty output means no
+authorization event was emitted. A prepared event without a completion event
+is not a reason to immediately pay again. `--payment-events-json` is separate
+from `--payment-json`, whose success-only output remains unchanged.
 
 ### Passport testnet release acceptance
 
