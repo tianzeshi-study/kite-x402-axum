@@ -16,6 +16,11 @@ NETWORKS = {
 }
 DEFAULT_RPC_TIMEOUT = 10
 MAX_RPC_BODY = 1024 * 1024
+MAX_PAYMENT_EVENT_BYTES = 1024
+PAYMENT_EVENT_FIELDS = {
+    "network": "network", "asset": "asset", "payer": "payer",
+    "payTo": "pay_to", "nonce": "nonce", "amount": "amount",
+}
 AUTHORIZATION_STATE = "0xe94a0102"
 AUTHORIZATION_USED = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5"
 AUTHORIZATION_CANCELED = "0x1cdd46ff242716cdaa72d159d339a485b3438398348d68f09d7c8c0a59353d81"
@@ -204,14 +209,43 @@ def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
     return result
 
 
+def load_payment_event(path):
+    def unique_fields(pairs):
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError
+        return fields
+
+    if path == "-":
+        line = sys.stdin.buffer.readline(MAX_PAYMENT_EVENT_BYTES + 1)
+    else:
+        with open(path, "rb") as file:
+            line = file.readline(MAX_PAYMENT_EVENT_BYTES + 1)
+    if len(line) > MAX_PAYMENT_EVENT_BYTES:
+        raise ValueError
+    event = json.loads(line, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(event, dict)
+        or event.keys() != PAYMENT_EVENT_FIELDS.keys() | {"event"}
+        or event["event"] != "authorization_prepared"
+        or any(not isinstance(event[field], str) for field in PAYMENT_EVENT_FIELDS)
+        or re.fullmatch(r"[0-9]{1,78}", event["amount"]) is None
+    ):
+        raise ValueError
+    fields = {argument: event[field] for field, argument in PAYMENT_EVENT_FIELDS.items()}
+    fields["amount"] = int(fields["amount"])
+    return fields
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--network", required=True, choices=NETWORKS)
-    parser.add_argument("--asset", required=True, help="Kite token contract address")
-    parser.add_argument("--payer", required=True)
-    parser.add_argument("--pay-to", required=True)
-    parser.add_argument("--nonce", required=True)
-    parser.add_argument("--amount", type=int, required=True, help="Expected amount in atomic token units")
+    parser.add_argument("--network", choices=NETWORKS)
+    parser.add_argument("--asset", help="Kite token contract address")
+    parser.add_argument("--payer")
+    parser.add_argument("--pay-to")
+    parser.add_argument("--nonce")
+    parser.add_argument("--amount", type=int, help="Expected amount in atomic token units")
+    parser.add_argument("--payment-event", metavar="FILE", help="read the first authorization event from FILE (or - for stdin)")
     parser.add_argument("--transaction", help="Known transaction hash to look up directly")
     parser.add_argument("--rpc-url", help="Override the RPC endpoint for the selected network")
     parser.add_argument(
@@ -220,6 +254,22 @@ def main(argv=None):
     )
     parser.add_argument("--blocks", type=int, default=1000, help="Recent block count to search (1–10000, default 1000)")
     args = parser.parse_args(argv)
+    identity_fields = PAYMENT_EVENT_FIELDS.values()
+    if args.payment_event is not None:
+        if any(getattr(args, field) is not None for field in identity_fields):
+            parser.error("--payment-event cannot be combined with explicit authorization fields")
+        try:
+            identity = load_payment_event(args.payment_event)
+        except (OSError, ValueError, RecursionError):
+            parser.error("--payment-event must start with a valid authorization_prepared JSON event")
+        for field, value in identity.items():
+            setattr(args, field, value)
+    else:
+        missing = [f"--{field.replace('_', '-')}" for field in identity_fields if getattr(args, field) is None]
+        if missing:
+            parser.error(f"the following arguments are required: {', '.join(missing)}")
+    if args.network not in NETWORKS:
+        parser.error("the authorization network must be a supported Kite network")
     for field, size in (("asset", 20), ("payer", 20), ("pay_to", 20), ("nonce", 32), ("transaction", 32)):
         value = getattr(args, field)
         if value is not None:
