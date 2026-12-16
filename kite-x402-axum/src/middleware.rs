@@ -209,6 +209,28 @@ fn settlement_failure_response(settle: &SettleResponse) -> Response {
     response
 }
 
+/// Trims the transaction hash of a settlement receipt once, where it enters the
+/// gate.
+///
+/// Whitespace around a hash carries no meaning, but only some consumers trim
+/// it: `settlement_record` (the journal and the ledger row) normalizes on its
+/// own, while the webhook payload, the `PaymentEvent` extension and the
+/// `PAYMENT-RESPONSE` header read the field as reported. One padded receipt
+/// therefore used to describe one payment with two spellings — ` 0xab… ` on the
+/// webhook and in the extension, `0xab…` in the journal — and only the trimmed
+/// form can be matched to its chain transaction. Normalizing at the boundary
+/// gives every consumer the same value.
+///
+/// A field that is not a transaction hash is left exactly as the facilitator
+/// sent it: that text is the operator's evidence of what went wrong, and a
+/// receipt refused for its shape must still show the shape it was refused for.
+fn normalize_settle_transaction(settle: &mut SettleResponse) {
+    let trimmed = settle.transaction.trim();
+    if trimmed.len() != settle.transaction.len() && is_transaction_hash(trimmed) {
+        settle.transaction = trimmed.to_owned();
+    }
+}
+
 fn settlement_event(
     settle: &SettleResponse,
     requirements: &PaymentRequirements,
@@ -808,6 +830,12 @@ async fn payment_gate_inner(
             amount: None,
         }
     });
+    // One receipt, one spelling. `settlement_record` trims on its own, but the
+    // webhook payload, the `PaymentEvent` extension, the `PAYMENT-RESPONSE`
+    // header and the audit lines read the field as reported, so a facilitator
+    // that padded its hash described one payment with two spellings and only
+    // one of them could be looked up on a chain.
+    normalize_settle_transaction(&mut settle);
 
     if settle.success {
         let expected_payer = durable
@@ -939,11 +967,6 @@ async fn payment_gate_inner(
         settle = ?settle,
         "Full settlement response details"
     );
-
-    let trimmed_hash = settle.transaction.trim();
-    if trimmed_hash.len() < settle.transaction.len() && is_transaction_hash(trimmed_hash) {
-        settle.transaction = trimmed_hash.to_owned();
-    }
 
     let (mut parts, body) = response.into_parts();
     parts.extensions.insert(event);
@@ -1548,6 +1571,55 @@ mod tests {
             ledger.get_by_network_tx(&req.network, HASH).is_some(),
             "the trimmed hash must be the one the ledger can look up"
         );
+    }
+
+    #[test]
+    fn one_padded_receipt_reads_the_same_in_the_event_the_header_and_the_journal() {
+        const HASH: &str = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let req = requirements();
+        let mut settle = SettleResponse {
+            success: true,
+            error_reason: None,
+            error_message: None,
+            payer: Some("0xabc".to_owned()),
+            transaction: format!("  {HASH}  "),
+            network: req.network.clone(),
+            amount: Some(req.amount.clone()),
+        };
+        normalize_settle_transaction(&mut settle);
+
+        // The webhook payload and the `PaymentEvent` extension read the field
+        // directly; before the boundary trim they kept the padding.
+        assert_eq!(
+            settlement_event(&settle, &req, None).tx_hash.as_deref(),
+            Some(HASH)
+        );
+        // The `PAYMENT-RESPONSE` header is the serialized receipt.
+        assert_eq!(serde_json::to_value(&settle).unwrap()["transaction"], HASH);
+        // The journal and the ledger row were already trimmed on their own.
+        assert_eq!(
+            settlement_record(&req, Some("0xabc"), &settle).tx_hash,
+            HASH
+        );
+
+        // A field that is not a hash is reported exactly as the facilitator
+        // sent it, so a refused receipt still shows the shape it was refused
+        // for — the reason `an_invalid_successful_settlement_receipt_withholds_
+        // the_upstream_data` keeps `"  \t"` verbatim.
+        let mut broken = settle.clone();
+        broken.transaction = " 0xdead ".to_owned();
+        normalize_settle_transaction(&mut broken);
+        assert_eq!(broken.transaction, " 0xdead ");
+        assert!(!is_transaction_hash(&broken.transaction));
+        assert_eq!(
+            settlement_event(&broken, &req, None).tx_hash.as_deref(),
+            Some(" 0xdead ")
+        );
+
+        let mut blank = settle.clone();
+        blank.transaction = "  \t".to_owned();
+        normalize_settle_transaction(&mut blank);
+        assert_eq!(blank.transaction, "  \t");
     }
 
     // ---- response builders -------------------------------------------------
