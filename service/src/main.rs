@@ -2205,4 +2205,25 @@ mod tests {
         assert!(is_valid_request_id(&generate_request_id()));
         assert_ne!(generate_request_id(), generate_request_id());
     }
+
+    #[test]
+    fn hostile_numeric_and_option_settings_never_panic() {
+        let mut rng = crate::test_util::Rng::new(0xe4f);
+        for _ in 0..10_000 {
+            let raw = rng.hostile_string(40);
+            if let Ok(Some(capacity)) = parse_settlement_ledger_capacity(Some(&raw)) {
+                assert!((100..=1_000_000).contains(&capacity), "{raw:?}");
+            }
+            if let Ok(port) = parse_listen_port(&raw) {
+                assert_ne!(port, 0, "{raw:?}");
+            }
+            let _ = parse_clock_drift_secs(Some(&raw));
+            let _ = require_pay_to(&raw);
+            // Errors name the entry by position and never repeat its text.
+            let spec = format!("testnet:1,zz-marker{raw}");
+            if let Err(error) = parse_extra_payment_options(&spec) {
+                assert!(!error.contains("zz-marker"), "{error}");
+            }
+        }
+    }
 }
