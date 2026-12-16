@@ -2186,4 +2186,23 @@ mod tests {
         );
         assert_eq!(res.headers()["referrer-policy"], "no-referrer");
     }
+
+    #[test]
+    fn random_request_ids_are_accepted_only_when_log_safe() {
+        let mut rng = crate::test_util::Rng::new(0x4e41d);
+        for _ in 0..20_000 {
+            let id = rng.hostile_string(140);
+            let safe = (1..=128).contains(&id.len())
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._~-".contains(c));
+            assert_eq!(is_valid_request_id(&id), safe, "{id:?}");
+        }
+        for len in [1, 128] {
+            assert!(is_valid_request_id(&"a".repeat(len)));
+        }
+        assert!(!is_valid_request_id(&"a".repeat(129)));
+        assert!(is_valid_request_id(&generate_request_id()));
+        assert_ne!(generate_request_id(), generate_request_id());
+    }
 }
