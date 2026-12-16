@@ -92,6 +92,20 @@ class PaymentEventTests(unittest.TestCase):
         with patch.object(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(data))):
             self.run_reconciliation(["--payment-event", "-"])
 
+    def test_reconciliation_reads_a_utf16_authorization_event(self):
+        first_line = json.dumps(PREPARED) + "\r\n"
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "payment.jsonl"
+            for encoding in ("utf-16-le", "utf-16-be"):
+                with self.subTest(encoding=encoding):
+                    data = "\ufeff".encode(encoding) + first_line.encode(encoding)
+                    path.write_bytes(data + b"\xff")
+                    self.run_reconciliation(["--payment-event", str(path)])
+                    stream = io.BytesIO(data + b"\xff")
+                    with patch.object(sys, "stdin", SimpleNamespace(buffer=stream)):
+                        self.run_reconciliation(["--payment-event", "-"])
+                    self.assertEqual(stream.read(), b"\xff")
+
     def run_reconciliation(self, args):
         output = io.StringIO()
         result = {"status": "confirmed", "transaction": TRANSACTION}
@@ -133,6 +147,8 @@ class PaymentEventTests(unittest.TestCase):
         for data, extra in (
             (b"", []),
             (b" " * 1025 + json.dumps(PREPARED).encode(), []),
+            (("\ufeff" + (" " * 512) + json.dumps(PREPARED) + "\n").encode("utf-16-le"), []),
+            (("\ufeff" + json.dumps(PREPARED)).encode("utf-16-le") + b"\xff", []),
             (json.dumps(PREPARED | {"event": "payment_completed"}).encode(), []),
             (json.dumps(PREPARED | {"nonce": "bad"}).encode(), []),
             (json.dumps(PREPARED | {"network": "eip155:1"}).encode(), []),
