@@ -181,6 +181,8 @@ def load_pricing(path, manifest_routes):
         raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
     try:
         rules = json.loads(env.get("ROUTE_PRICES_USD", "[]"))
+    except RecursionError:
+        raise ManifestError("ROUTE_PRICES_USD JSON is nested too deeply") from None
     except json.JSONDecodeError as error:
         raise ManifestError(
             f"ROUTE_PRICES_USD contains invalid JSON at line {error.lineno}, column {error.colno}"
@@ -220,7 +222,7 @@ def check_quote(status, header, expected):
         raise ManifestError(f"expected HTTP 402, got {status}")
     try:
         challenge = json.loads(base64.b64decode(header or "", validate=True))
-    except ValueError:
+    except (ValueError, RecursionError):
         raise ManifestError("missing or malformed PAYMENT-REQUIRED header") from None
     check_quote_payload(challenge, expected)
 
