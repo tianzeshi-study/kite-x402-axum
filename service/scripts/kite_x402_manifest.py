@@ -96,6 +96,9 @@ def example_target(endpoint):
             segment = quote(value, safe="")
         elif "{" in segment or "}" in segment:
             raise ManifestError(f"invalid placeholder segment {segment!r} in {path}")
+        # Match the service's is_paid_path check without recursively decoding.
+        elif segment.replace("%2e", ".").replace("%2E", ".") in {".", ".."}:
+            raise ManifestError(f"invalid dot segment {segment!r}")
         segments.append(segment)
     if params.keys() != names:
         raise ManifestError(f"example_request.path_params must match the placeholders in {path}")
