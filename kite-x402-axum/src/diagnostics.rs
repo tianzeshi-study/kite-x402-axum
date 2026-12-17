@@ -43,4 +43,28 @@ mod tests {
         assert_eq!(url_for_log("not an http URL fixture"), "[invalid URL]");
         assert_eq!(url_for_log("mailto:fixture@example.com"), "[invalid URL]");
     }
+
+    #[test]
+    fn random_urls_never_leak_credential_components() {
+        let mut rng = crate::test_util::Rng::new(0x109);
+        let hosts = ["a.example", "127.0.0.1:8", "[::1]", "xn--e1a.example"];
+        let schemes = ["http", "https", "HTTPS", "ftp", "ws"];
+        let alphabet: Vec<char> = "ab:%@. =&+".chars().collect();
+        for _ in 0..5000 {
+            let mut secret = || format!("zzsecret{}", rng.string_from(&alphabet, 6));
+            let (user, password, query, fragment) = (secret(), secret(), secret(), secret());
+            let url = format!(
+                "{}://{user}:{password}@{}/pay?t={query}#{fragment}",
+                schemes[rng.index(schemes.len())],
+                hosts[rng.index(hosts.len())],
+            );
+            let logged = url_for_log(&url);
+            assert!(!logged.contains("zzsecret"), "{url} -> {logged}");
+        }
+        for _ in 0..5000 {
+            let input = format!("/{}", rng.hostile_string(30));
+            assert!(!url_for_log(&input).contains(['?', '#']), "{input:?}");
+            let _ = url_for_log(&rng.hostile_string(30));
+        }
+    }
 }
