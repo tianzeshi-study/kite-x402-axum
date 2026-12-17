@@ -126,6 +126,25 @@ class ServiceManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(catalog.ManifestError, "expected 2 payment options"):
             catalog.check_quote(402, encode_challenge(expected[:1]), expected)
 
+    def test_quote_header_rejects_duplicate_amount_even_if_last_matches(self):
+        body = b'{"x402Version":2,"accepts":[{"amount":"9","amount":"1"}]}'
+        header = base64.b64encode(body).decode()
+        with self.assertRaisesRegex(catalog.ManifestError, "malformed PAYMENT-REQUIRED header"):
+            catalog.check_quote(402, header, [{"amount": "1"}])
+
+    def test_deployed_responses_reject_duplicate_fields(self):
+        origin = urlsplit("https://catalog.example")
+        for endpoint, body in [
+            ("quote", b'{"method":"POST","method":"GET"}'),
+            ("discovery", b'{"routes":[],"routes":[{"method":"GET","path":"/weather"}]}'),
+        ]:
+            with self.subTest(endpoint=endpoint), patch.object(catalog, "HTTPSConnection") as connect:
+                response = connect.return_value.getresponse.return_value
+                response.status = 200
+                response.read.return_value = body
+                with self.assertRaisesRegex(catalog.ManifestError, f"{endpoint} endpoint returned invalid JSON"):
+                    catalog.fetch_deployed_json(origin, "/", endpoint)
+
     def test_rejects_deeply_nested_quote_header(self):
         header = base64.b64encode(DEEP_JSON.encode()).decode()
         with self.assertRaisesRegex(catalog.ManifestError, "malformed PAYMENT-REQUIRED header"):

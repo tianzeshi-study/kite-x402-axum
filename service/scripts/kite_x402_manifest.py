@@ -220,11 +220,20 @@ def request(port, method, target):
         connection.close()
 
 
+def unique_response_fields(pairs):
+    # Do not let a matching last value hide a conflicting quote or route.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
 def check_quote(status, header, expected):
     if status != 402:
         raise ManifestError(f"expected HTTP 402, got {status}")
     try:
-        challenge = json.loads(base64.b64decode(header or "", validate=True))
+        body = base64.b64decode(header or "", validate=True)
+        challenge = json.loads(body, object_pairs_hook=unique_response_fields)
     except (ValueError, RecursionError):
         raise ManifestError("missing or malformed PAYMENT-REQUIRED header") from None
     check_quote_payload(challenge, expected)
@@ -325,7 +334,7 @@ def fetch_deployed_json(origin, target, endpoint):
     if len(body) > MAX_RESPONSE_BYTES:
         raise ManifestError(f"{endpoint} response exceeds 256 KiB")
     try:
-        return json.loads(body)
+        return json.loads(body, object_pairs_hook=unique_response_fields)
     except (ValueError, RecursionError):
         raise ManifestError(f"{endpoint} endpoint returned invalid JSON") from None
 
