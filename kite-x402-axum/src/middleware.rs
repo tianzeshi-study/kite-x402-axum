@@ -952,19 +952,18 @@ async fn payment_gate_inner(
         HeaderValue::from_str(&encode_settle_response(&settle))
             .unwrap_or_else(|_| HeaderValue::from_static("")),
     );
-    let cache_control = match parts
-        .headers
-        .get(header::CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(existing) if !existing.is_empty() => format!("{existing}, private"),
-        _ => "private".to_owned(),
-    };
-    parts.headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_str(&cache_control)
-            .unwrap_or_else(|_| HeaderValue::from_static("private")),
-    );
+    let private = HeaderValue::from_static("private");
+    match parts.headers.get_mut(header::CACHE_CONTROL) {
+        Some(value) if value.is_empty() => *value = private,
+        Some(value) => {
+            let directives = [value.as_bytes(), b", private"].concat();
+            *value = HeaderValue::from_bytes(&directives)
+                .expect("appending an ASCII directive preserves header validity");
+        }
+        None => {
+            parts.headers.insert(header::CACHE_CONTROL, private);
+        }
+    }
 
     Response::from_parts(parts, body)
 }

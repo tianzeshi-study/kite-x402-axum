@@ -611,6 +611,29 @@ async fn settle_appends_private_to_an_existing_cache_control() {
 }
 
 #[tokio::test]
+async fn settle_preserves_cache_control_directives_from_multiple_values() {
+    let mocks = Mocks::start().await;
+    let mut reply = UpstreamReply::json(200);
+    reply.headers.extend([
+        ("cache-control".into(), "max-age=60".into()),
+        ("cache-control".into(), "no-store".into()),
+    ]);
+    mocks.upstream.set_reply(reply);
+
+    let resp = pay_get(&mocks.app(), "/v1/forecast").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let directives: Vec<_> = resp
+        .headers()
+        .get_all(header::CACHE_CONTROL)
+        .iter()
+        .flat_map(|value| value.to_str().unwrap().split(',').map(str::trim))
+        .collect();
+    assert!(directives.contains(&"no-store"), "{directives:?}");
+    assert!(directives.contains(&"max-age=60"), "{directives:?}");
+    assert!(directives.contains(&"private"), "{directives:?}");
+}
+
+#[tokio::test]
 async fn settle_keeps_upstream_headers_alongside_payment_response() {
     let mocks = Mocks::start().await;
     let mut reply = UpstreamReply::json(200);
