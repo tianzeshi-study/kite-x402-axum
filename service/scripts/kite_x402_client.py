@@ -928,6 +928,8 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+    transaction_command = shlex.join([*reconcile_command, "--transaction", transaction])
+    transaction_hint = f"To reconcile this transaction: {transaction_command}"
     if args.verify_on_chain:
         rpc_args = argparse.Namespace(
             network=requirements["network"],
@@ -946,14 +948,14 @@ def main() -> int:
         except (QueryError, requests.RequestException) as error:
             print(
                 f"error: on-chain payment verification failed ({type(error).__name__}). "
-                "Reconcile the original payment before retrying",
+                f"Reconcile the original payment before retrying\n{transaction_hint}",
                 file=sys.stderr,
             )
             return 1
         if proof.get("status") != "confirmed":
             print(
                 f"error: payment is not yet confirmed on-chain (status: {proof.get('status')}). "
-                "Reconcile the original payment before retrying",
+                f"Reconcile the original payment before retrying\n{transaction_hint}",
                 file=sys.stderr,
             )
             return 1
@@ -973,7 +975,7 @@ def main() -> int:
             except OSError:
                 print(
                     f"error: could not write the completion event for {transaction}. "
-                    "Reconcile the original payment before retrying",
+                    f"Reconcile the original payment before retrying\n{transaction_hint}",
                     file=sys.stderr,
                 )
                 return 1

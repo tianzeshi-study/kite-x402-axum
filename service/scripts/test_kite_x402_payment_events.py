@@ -26,7 +26,7 @@ PREPARED = {"event": "authorization_prepared", **IDENTITY}
 
 
 class PaymentEventTests(unittest.TestCase):
-    def run_client(self, paid_result, *, fail_flush=False, first=None):
+    def run_client(self, paid_result, *, fail_flush=False, fail_completion_flush=False, first=None):
         output, errors = io.StringIO(), io.StringIO()
         challenge = response(402, None)
         challenge.headers["PAYMENT-REQUIRED"] = client.b64_encode_json({
@@ -44,6 +44,7 @@ class PaymentEventTests(unittest.TestCase):
                 raise paid_result
             return paid_result
 
+        flush_results = [OSError if fail_flush else None, OSError if fail_completion_flush else None]
         with (
             patch.object(sys, "argv", [
                 "kite_x402_client.py", "--payment-events-json", "--private-key", "mock-private-key",
@@ -52,7 +53,7 @@ class PaymentEventTests(unittest.TestCase):
             patch.object(Account, "from_key", return_value=SimpleNamespace(address=PAYER)),
             patch.object(client, "build_payment_header", return_value=PAYMENT) as sign,
             patch.object(requests, "request", side_effect=send) as http,
-            patch.object(output, "flush", side_effect=OSError if fail_flush else None) as flush,
+            patch.object(output, "flush", side_effect=flush_results) as flush,
             redirect_stdout(output),
             redirect_stderr(errors),
         ):
@@ -78,6 +79,7 @@ class PaymentEventTests(unittest.TestCase):
         status, out, err = self.run_client(requests.ReadTimeout())
         self.assertEqual(status, 1)
         self.assertEqual(json.loads(out), PREPARED)
+        self.assertNotIn("--transaction", err)
         self.assertIn("Reconcile the original payment before retrying", err)
         with TemporaryDirectory() as directory:
             path = Path(directory) / "payment.jsonl"
@@ -137,6 +139,12 @@ class PaymentEventTests(unittest.TestCase):
         status, _, err = self.run_client(None, fail_flush=True)
         self.assertEqual(status, 1)
         self.assertIn("no signed request was sent", err)
+
+    def test_failure_to_flush_completion_preserves_transaction_recovery(self):
+        status, _, err = self.run_client(response(200), fail_completion_flush=True)
+        self.assertEqual(status, 1)
+        self.assertIn("could not write the completion event", err)
+        self.assertIn(f"--transaction {TRANSACTION}", err)
 
     def test_unsigned_failure_has_no_authorization_event(self):
         status, out, err = self.run_client(None, first=response(503, None))
