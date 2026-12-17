@@ -2072,6 +2072,44 @@ async fn successful_settlement_returns_the_transaction_hash_without_padding() {
 }
 
 #[tokio::test]
+async fn a_padded_network_on_a_successful_receipt_is_still_that_network() {
+    let mocks = Mocks::start().await;
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true,
+        "transaction": TX_HASH,
+        "network": " eip155:2368 ",
+    })));
+    let svc = Service::start_with(&mocks).await;
+
+    let resp = svc.pay_get("/v1/forecast").await;
+    // The receipt names the network the client paid on; stray whitespace is not
+    // a different network. Refusing it here tells a client whose payment already
+    // settled on-chain that it failed, and hides data it paid for.
+    assert_eq!(resp.status(), 200);
+    let receipt = header_json(&resp, "payment-response");
+    assert_eq!(receipt["success"], true);
+    assert_eq!(receipt["transaction"], TX_HASH);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap(),
+        json!({"upstream": true})
+    );
+
+    // A receipt for another chain is still refused: the check is about which
+    // network, not about spelling.
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true,
+        "transaction": TX_HASH,
+        "network": "eip155:1",
+    })));
+    let resp = svc.pay_get("/v1/forecast").await;
+    assert_eq!(resp.status(), 402);
+    assert_eq!(
+        header_json(&resp, "payment-response")["errorReason"],
+        "invalid_settlement_receipt"
+    );
+}
+
+#[tokio::test]
 async fn an_invalid_successful_settlement_receipt_withholds_the_upstream_data() {
     let mocks = Mocks::start().await;
     let mut env = Service::base_env(&mocks, free_port());

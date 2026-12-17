@@ -228,8 +228,9 @@ fn settlement_event(
             .or(verified_payer),
         network: Some(requirements.network.clone()),
         amount_atomic: atomic_amount(requirements, settle),
-        tx_hash: (settle.network == requirements.network && !settle.transaction.trim().is_empty())
-            .then(|| settle.transaction.clone()),
+        tx_hash: (settle.network.trim() == requirements.network.trim()
+            && !settle.transaction.trim().is_empty())
+        .then(|| settle.transaction.clone()),
     }
 }
 
@@ -838,7 +839,14 @@ async fn payment_gate_inner(
         } else {
             None
         };
-        let receipt_error = if settle.network != requirements.network {
+        // Compare the network by value, not by spelling. `settlement_record` and
+        // the event already trim it before it becomes half of a ledger identity,
+        // and the amount check right above normalizes both sides for the same
+        // reason: surrounding whitespace is not part of a network name. Comparing
+        // the raw strings turned a receipt for the network the client paid on
+        // into "does not match the selected payment option" — the payment already
+        // settled on-chain, and the client was told it failed and got nothing.
+        let receipt_error = if settle.network.trim() != requirements.network.trim() {
             Some("Settlement receipt network does not match the selected payment option")
         } else if durable.is_some()
             && (detail_error.is_some() || !is_transaction_hash(&settle.transaction))
@@ -1548,6 +1556,37 @@ mod tests {
             ledger.get_by_network_tx(&req.network, HASH).is_some(),
             "the trimmed hash must be the one the ledger can look up"
         );
+    }
+
+    #[test]
+    fn a_padded_receipt_network_still_names_the_settlement() {
+        const HASH: &str = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let req = requirements();
+        let settle = SettleResponse {
+            success: true,
+            error_reason: None,
+            error_message: None,
+            payer: Some("0xabc".to_owned()),
+            transaction: HASH.to_owned(),
+            network: format!("  {}  ", req.network),
+            amount: Some(req.amount.clone()),
+        };
+        // The event always reports the selected option's network, but its
+        // `tx_hash` was gated on a raw string equality: the same network with
+        // stray whitespace dropped the hash, so the webhook described a settled
+        // payment with no transaction to look up.
+        let event = settlement_event(&settle, &req, None);
+        assert_eq!(event.network.as_deref(), Some(req.network.as_str()));
+        assert_eq!(event.tx_hash.as_deref(), Some(HASH));
+
+        // A receipt for a *different* network still carries no hash: the guard
+        // exists so a receipt that speaks about another chain cannot name this
+        // payment's transaction.
+        let foreign = SettleResponse {
+            network: "eip155:8453".to_owned(),
+            ..settle
+        };
+        assert_eq!(settlement_event(&foreign, &req, None).tx_hash, None);
     }
 
     // ---- response builders -------------------------------------------------
