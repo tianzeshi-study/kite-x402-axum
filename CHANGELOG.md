@@ -87,6 +87,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   silently omitting the header.
 - Successful `PAYMENT-RESPONSE` receipts omit surrounding whitespace from
   valid transaction hashes so clients can recognize the settlement.
+- Paid responses preserve all upstream `Cache-Control` values when adding
+  `private`, including `no-store` sent on a separate line.
 - `IdempotencyCache::complete` no longer grows the cache past `max_entries`
   when called for a key that holds no slot.
 - `service`: `CORS_ORIGIN` entries written with capital letters now match;
