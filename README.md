@@ -1032,9 +1032,10 @@ token contracts only. Use `--rpc-url` to override the network RPC or
 default; requests without the option keep their existing behavior.
 
 If the RPC is unavailable, the receipt is not yet visible, or the chain data
-does not confirm the exact transfer, the client returns an error and prints the
-existing reconciliation command. It does not send another paid request.
-Reconcile that nonce before retrying.
+does not confirm the exact transfer, the client returns an error. Use the
+reconciliation command printed with `--transaction` to look up the hash from
+the settlement receipt directly before retrying. The client does not send
+another paid request.
 
 ### Inspect a route's payment quote
 

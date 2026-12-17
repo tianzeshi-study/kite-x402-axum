@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shlex
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -60,6 +61,7 @@ class ClientOnChainVerificationTests(unittest.TestCase):
         )
         self.assertEqual(status, 0)
         self.assertIn(f"on-chain payment confirmed: {TRANSACTION}", errors)
+        self.assertNotIn("--transaction", errors)
         self.assertEqual(build.call_count, 1)
         self.assertEqual(len(signed), 1)
         args = verify.call_args.args[1]
@@ -79,6 +81,7 @@ class ClientOnChainVerificationTests(unittest.TestCase):
                 self.assertEqual(status, 1)
                 self.assertIn(f"status: {state}", errors)
                 self.assertIn("Reconcile the original payment before retrying", errors)
+                self.assertIn(f"--transaction {TRANSACTION}", errors)
                 self.assertEqual(build.call_count, 1)
                 self.assertEqual(len(signed), 1)
 
@@ -145,6 +148,13 @@ class ClientOnChainVerificationTests(unittest.TestCase):
                 self.assertEqual((status, output), (1, ""))
                 self.assertIn("on-chain payment verification failed", errors)
                 self.assertIn("Reconcile the original payment before retrying", errors)
+                commands = [
+                    shlex.split(line.partition(": ")[2])
+                    for line in errors.splitlines() if line.startswith("To reconcile ")
+                ]
+                self.assertEqual(len(commands), 2)
+                self.assertNotIn("--transaction", commands[0])
+                self.assertEqual(commands[1], [*commands[0], "--transaction", TRANSACTION])
                 self.assertEqual(build.call_count, 1)
                 self.assertEqual(len(signed), 1)
 
