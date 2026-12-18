@@ -90,6 +90,32 @@ class ServiceManifestTests(unittest.TestCase):
             "PAY_TO": self.manifest["pay_to"], "KITE_NETWORK": "testnet", "ROUTE_PRICES_REQUIRE_MATCH": "true",
         })
 
+    def test_generate_env_rejects_overlapping_templates_even_with_distinct_examples(self):
+        self.endpoint.update(path="/v1/users/{id}/posts", example_request={"path_params": {"id": "42"}})
+        other = self.manifest["endpoints"][1]
+        for path in ("/v1/users/{name}/posts", "/v1/users/me/{name}", "/v1/%75sers//me/{name}/"):
+            with self.subTest(path=path), tempfile.TemporaryDirectory() as directory:
+                other.update(path=path, example_request={"path_params": {"name": "recent"}})
+                status, output, errors = self.run_generate_env(Path(directory))
+                self.assertEqual(status, 1)
+                self.assertEqual(output, "")
+                self.assertIn(f"GET {path} overlaps", errors)
+                self.assertIn(self.endpoint["path"], errors)
+
+    def test_generate_env_allows_nonconflicting_routes(self):
+        self.endpoint.update(path="/v1/users/{id}", example_request={"path_params": {"id": "42"}})
+        other = self.manifest["endpoints"][1]
+        for method, path in (
+            ("GET", "/v1/users/me"), ("POST", "/v1/users/{name}"),
+            ("GET", "/v1/teams/{name}"), ("GET", "/v1/users/{name}/posts"),
+        ):
+            with self.subTest(method=method, path=path), tempfile.TemporaryDirectory() as directory:
+                params = {"name": "recent"} if "{name}" in path else {}
+                other.update(method=method, path=path, example_request={"path_params": params})
+                status, output, errors = self.run_generate_env(Path(directory))
+                self.assertEqual(status, 0, errors)
+                self.assertIn(path, output)
+
     def test_generate_env_rejects_literal_dot_segments_before_writing_config(self):
         for segment in (".", "..", "%2e", ".%2E", "%2e.", "%2E%2e"):
             with self.subTest(segment=segment), tempfile.TemporaryDirectory() as directory:
