@@ -214,23 +214,40 @@ fn settlement_event(
     requirements: &PaymentRequirements,
     verified_payer: Option<String>,
 ) -> PaymentEvent {
+    // The event and the journal describe the same payment, so they have to
+    // spell it the same way. `settlement_record` trims both strings, for the
+    // reason its comments give: `payer_key` only lowercases, so a padded
+    // address is an address `find_by_payer` cannot find. The success path also
+    // trims the hash before it echoes it in `PAYMENT-RESPONSE`. Trimming here
+    // is that same decision taken before the padding reaches a webhook
+    // consumer, which joins on these fields instead of reading them; whitespace
+    // is never part of an address or a transaction hash, so the payment this
+    // describes is unchanged. A payer that is only whitespace is no payer: the
+    // journal stores an empty string for it, and an event should say nothing
+    // rather than hand over a field that cannot be parsed.
+    let payer = settle
+        .payer
+        .as_deref()
+        .filter(|payer| !payer.trim().is_empty())
+        .map(str::trim)
+        .map(str::to_owned)
+        .or_else(|| {
+            verified_payer
+                .map(|payer| payer.trim().to_owned())
+                .filter(|payer| !payer.is_empty())
+        });
     PaymentEvent {
         event_type: if settle.success {
             WebhookEventType::PaymentSettled
         } else {
             WebhookEventType::PaymentFailed
         },
-        payer: settle
-            .payer
-            .as_deref()
-            .filter(|payer| !payer.trim().is_empty())
-            .map(str::to_owned)
-            .or(verified_payer),
+        payer,
         network: Some(requirements.network.clone()),
         amount_atomic: atomic_amount(requirements, settle),
         tx_hash: (settle.network.trim() == requirements.network.trim()
             && !settle.transaction.trim().is_empty())
-        .then(|| settle.transaction.clone()),
+        .then(|| settle.transaction.trim().to_owned()),
     }
 }
 
@@ -833,7 +850,16 @@ async fn payment_gate_inner(
             .payer
             .as_deref()
             .zip(expected_payer)
-            .is_some_and(|(reported, expected)| !reported.eq_ignore_ascii_case(expected))
+            // Compare by value, like the amount above. The payer is an address,
+            // and whitespace is not part of an address: `settlement_record`
+            // stores this same field trimmed (a lookup with the clean address
+            // has to find it), and `verify` already accepts the same payer for
+            // the same reason. Comparing the raw strings here turned an
+            // on-chain settlement into "does not match the verified payment" —
+            // a 402 that withheld the data the client had just paid for.
+            .is_some_and(|(reported, expected)| {
+                !reported.trim().eq_ignore_ascii_case(expected.trim())
+            })
         {
             Some("Settlement receipt payer does not match the verified payment")
         } else {
@@ -1586,6 +1612,55 @@ mod tests {
             ..settle
         };
         assert_eq!(settlement_event(&foreign, &req, None).tx_hash, None);
+    }
+
+    #[test]
+    fn the_event_names_the_payer_and_the_hash_the_journal_names() {
+        const HASH: &str = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let req = requirements();
+        let padded = SettleResponse {
+            success: true,
+            error_reason: None,
+            error_message: None,
+            payer: Some("  0xABC  ".to_owned()),
+            transaction: format!("  {HASH}  "),
+            network: req.network.clone(),
+            amount: Some(req.amount.clone()),
+        };
+        // `settlement_record` stores this same receipt trimmed — its test
+        // (`settle_payer_is_trimmed_before_it_becomes_a_ledger_key`) pins that
+        // the padded address is the address a lookup uses. The event is the
+        // other reader of that receipt, and it used to carry the padding into
+        // every webhook payload.
+        let event = settlement_event(&padded, &req, None);
+        assert_eq!(event.payer.as_deref(), Some("0xABC"));
+        assert_eq!(event.tx_hash.as_deref(), Some(HASH));
+
+        // A payer that only the verify step knows is the same field, so it gets
+        // the same spelling.
+        let without_payer = SettleResponse {
+            payer: None,
+            ..padded
+        };
+        assert_eq!(
+            settlement_event(&without_payer, &req, Some(" 0xabc ".to_owned()))
+                .payer
+                .as_deref(),
+            Some("0xabc")
+        );
+
+        // Whitespace is not a payer. The journal stores an empty string here
+        // (its filter trims, then `unwrap_or_default`); an event that says
+        // "  " hands a consumer a field it will try to parse as an address.
+        let blank = SettleResponse {
+            payer: Some("   ".to_owned()),
+            ..without_payer
+        };
+        assert_eq!(settlement_event(&blank, &req, None).payer, None);
+        assert_eq!(
+            settlement_event(&blank, &req, Some("  ".to_owned())).payer,
+            None
+        );
     }
 
     // ---- response builders -------------------------------------------------
