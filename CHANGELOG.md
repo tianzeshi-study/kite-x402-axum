@@ -87,6 +87,10 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   silently omitting the header.
 - Successful `PAYMENT-RESPONSE` receipts omit surrounding whitespace from
   valid transaction hashes so clients can recognize the settlement.
+- A successful settlement whose receipt reports the payer with surrounding
+  whitespace is accepted instead of refused with `402`; the payment events carry
+  that payer and the transaction hash exactly as the settlement ledger stores
+  them, so a webhook receiver joining on either field finds the payment.
 - Paid responses preserve all upstream `Cache-Control` values when adding
   `private`, including `no-store` sent on a separate line.
 - `IdempotencyCache::complete` no longer grows the cache past `max_entries`
