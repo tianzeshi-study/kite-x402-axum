@@ -68,6 +68,7 @@ pub mod cors_guard;
 mod diagnostics;
 pub mod expiration;
 pub mod facilitator;
+pub mod fee_estimator;
 pub mod firewall;
 pub mod idempotency;
 pub mod kite;
@@ -97,6 +98,7 @@ pub use circuit_breaker::{
 pub use cors_guard::{CorsGuardConfig, CorsSecurityGuard};
 pub use expiration::{ExpirationError, ExpirationGuardConfig};
 pub use facilitator::{FacilitatorClient, FacilitatorError, RetryConfig};
+pub use fee_estimator::{FeeEstimate, FeeEstimatorConfig, PaymentFeeEstimator};
 pub use firewall::{FirewallRule, IpFilterAction, IpFirewall, IpFirewallConfig};
 pub use idempotency::{
     AcquireResult, CachedResponse, IdempotencyCache, IdempotencyConfig, IdempotencyLease,
