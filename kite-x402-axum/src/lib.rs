@@ -122,3 +122,6 @@ pub use webhook::{
 pub use webhook_signing::{
     sign_payload, verify_signature, verify_signature_at, SIGNATURE_HEADER, TIMESTAMP_HEADER,
 };
+
+pub mod audit_logger;
+pub use audit_logger::*;
