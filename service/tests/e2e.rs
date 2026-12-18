@@ -1501,7 +1501,7 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
                 json!([event])
             }
             "eth_getLogs" => json!([]),
-            "eth_getBlockByNumber" if reported_mined => {
+            "eth_getBlockByNumber" if visible || reported_mined => {
                 assert_eq!(params, &json!(["0x111", false]));
                 json!({"number": "0x111", "hash": block_hash})
             }
