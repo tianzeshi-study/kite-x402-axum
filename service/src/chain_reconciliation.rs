@@ -751,4 +751,30 @@ mod tests {
             assert!(check(&receipt).is_err(), "{receipt}");
         }
     }
+
+    #[test]
+    fn rpc_scalars_agree_with_a_strict_reference() {
+        let mut rng = crate::test_util::Rng::new(0x4e8);
+        let alphabet: Vec<char> = "0019afAFgx+- ".chars().collect();
+        for _ in 0..30_000 {
+            let len = rng.index(20);
+            let digits = rng.string_from(&alphabet, len);
+            let text = format!("0x{digits}");
+            let hex = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit());
+            // JSON-RPC quantities carry no leading zeros and must fit in i64.
+            let expected = (hex && (digits == "0" || !digits.starts_with('0')))
+                .then(|| u128::from_str_radix(&digits, 16).ok())
+                .flatten()
+                .and_then(|n| i64::try_from(n).ok());
+            assert_eq!(quantity(&json!(text)), expected, "{text:?}");
+
+            let bytes = len / 2;
+            let exact = digits.len() == bytes * 2 && digits.chars().all(|c| c.is_ascii_hexdigit());
+            assert_eq!(
+                normalized_hex(&text, bytes),
+                exact.then(|| text.to_ascii_lowercase()),
+                "{text:?}"
+            );
+        }
+    }
 }
