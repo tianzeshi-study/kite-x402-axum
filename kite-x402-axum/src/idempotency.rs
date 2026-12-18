@@ -598,4 +598,28 @@ mod tests {
             other => panic!("the freshly completed response was not cached: {other:?}"),
         }
     }
+
+    #[test]
+    fn racing_threads_get_exactly_one_lease_per_key() {
+        let cache = IdempotencyCache::new();
+        for round in 0..200 {
+            let key = format!("payment-{round}");
+            let barrier = std::sync::Barrier::new(8);
+            let winners = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            matches!(cache.acquire(&key), AcquireResult::Acquired)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| usize::from(handle.join().unwrap()))
+                    .sum::<usize>()
+            });
+            assert_eq!(winners, 1, "round {round}");
+        }
+    }
 }
