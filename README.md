@@ -913,9 +913,9 @@ For `settling` attempts it resumes from the saved block and checks the
 matching authorization event and transfer in the receipt. A valid facilitator
 success still releases the upstream response immediately. The worker checks
 `reported_success` attempts by their saved transaction hash, including rows
-recorded by older versions. It checks that the RPC's canonical block at that
-height matches the receipt's block hash. Both paths wait for 12 blocks after
-the receipt block before resolving an attempt.
+recorded by older versions. Both paths wait for 12 blocks after the receipt
+block and check that the RPC's canonical block at that height matches the
+receipt's block hash before resolving an attempt.
 
 Missing, shallow, or inconsistent RPC evidence leaves the attempt pending for
 retry. A sufficiently deep canonical receipt that reverted or does not prove

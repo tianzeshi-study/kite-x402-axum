@@ -159,6 +159,28 @@ impl ChainRpc {
         quantity(&head).ok_or_else(|| error("Reconciliation RPC returned an invalid block height"))
     }
 
+    async fn check_canonical_block(
+        &self,
+        network: &str,
+        block: i64,
+        hash: &str,
+    ) -> Result<(), SettlementStorageError> {
+        // A stale receipt from a fork is not evidence for or against the payment.
+        let canonical = self
+            .call(
+                network,
+                "eth_getBlockByNumber",
+                json!([format!("0x{block:x}"), false]),
+            )
+            .await?;
+        if quantity(&canonical["number"]) != Some(block)
+            || hex_field(&canonical["hash"], 32).as_deref() != Some(hash)
+        {
+            return Err(error("Receipt block is not canonical according to the RPC"));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn check_reported(
         &self,
         payment: &SettlementReconciliation,
@@ -185,21 +207,8 @@ impl ChainRpc {
         if block > through {
             return Ok(None);
         }
-        // A stale receipt from a fork is not evidence for or against the payment.
-        let canonical = self
-            .call(
-                &payment.network,
-                "eth_getBlockByNumber",
-                json!([format!("0x{block:x}"), false]),
-            )
+        self.check_canonical_block(&payment.network, block, &hash)
             .await?;
-        if quantity(&canonical["number"]) != Some(block)
-            || hex_field(&canonical["hash"], 32).as_deref() != Some(hash.as_str())
-        {
-            return Err(error(
-                "Reported receipt block is not canonical according to the RPC",
-            ));
-        }
         let state = match quantity(&receipt["status"]) {
             Some(1) => receipt_state(&receipt, payment, None)?,
             Some(0) if receipt["logs"].as_array().is_some_and(Vec::is_empty) => "transfer_mismatch",
@@ -270,6 +279,8 @@ impl ChainRpc {
         {
             return Err(error("Authorization receipt did not match the event"));
         }
+        self.check_canonical_block(&payment.network, block, &hash)
+            .await?;
         let state = receipt_state(&receipt, payment, Some((index, is_canceled)))?;
         Ok(ScanResult::Resolved { state, transaction })
     }
@@ -459,7 +470,8 @@ mod tests {
     }
 
     async fn mock_rpc_payloads(events: Value, receipt: Value) -> String {
-        mock_rpc_with_block(Some(events), receipt, "0x130", Value::Null).await
+        let block = json!({ "number": receipt["blockNumber"], "hash": receipt["blockHash"] });
+        mock_rpc_with_block(Some(events), receipt, "0x130", block).await
     }
 
     async fn mock_rpc_with_block(
@@ -558,6 +570,38 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn nonce_scan_requires_a_canonical_block_before_resolving() {
+        let (events, receipt) = payloads(false);
+        let block = json!({ "number": receipt["blockNumber"], "hash": receipt["blockHash"] });
+        let stale = json!({ "number": receipt["blockNumber"], "hash": format!("0x{:064x}", 0xef) });
+        let wrong_height = json!({ "number": "0x112", "hash": receipt["blockHash"] });
+
+        for inconsistent_block in [stale, wrong_height, Value::Null] {
+            let url = mock_rpc_with_block(
+                Some(events.clone()),
+                receipt.clone(),
+                "0x130",
+                inconsistent_block,
+            )
+            .await;
+            let rpc = ChainRpc::new(&url, &url).unwrap();
+            let result = rpc.scan(&payment(), 0).await;
+            assert!(result.is_err(), "unexpected scan result: {result:?}");
+        }
+
+        let tx = receipt["transactionHash"].as_str().unwrap().to_owned();
+        let url = mock_rpc_with_block(Some(events), receipt, "0x130", block).await;
+        let rpc = ChainRpc::new(&url, &url).unwrap();
+        assert_eq!(
+            rpc.scan(&payment(), 0).await.unwrap(),
+            ScanResult::Resolved {
+                state: "confirmed",
+                transaction: tx
+            },
+        );
     }
 
     #[tokio::test]
