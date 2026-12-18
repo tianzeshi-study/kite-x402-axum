@@ -598,7 +598,7 @@ mod tests {
             other => panic!("the freshly completed response was not cached: {other:?}"),
         }
     }
-    
+
     #[test]
     fn racing_threads_get_exactly_one_lease_per_key() {
         let cache = IdempotencyCache::new();
