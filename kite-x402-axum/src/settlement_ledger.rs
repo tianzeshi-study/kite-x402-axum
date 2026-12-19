@@ -93,7 +93,8 @@ pub(crate) fn decimal_uint256(value: &str) -> Option<String> {
 struct Inner {
     records: VecDeque<(SettlementRecord, Option<SettlementReconciliation>)>,
     by_tx: HashMap<(String, String), SettlementRecord>,
-    by_payer: HashMap<String, Vec<SettlementRecord>>,
+    // 按付款方保留写入次序；容量淘汰队首时不再移动该付款方的全部后续记录。
+    by_payer: HashMap<String, VecDeque<SettlementRecord>>,
     max_records: usize,
 }
 
@@ -200,7 +201,7 @@ impl SettlementLedger {
             .by_payer
             .entry(payer)
             .or_default()
-            .push(record.clone());
+            .push_back(record.clone());
         inner.records.push_back((record, reconciliation));
     }
 
@@ -226,13 +227,14 @@ impl SettlementLedger {
     }
 
     /// Returns all records for a given payer address.
+    /// 按保留的写入顺序返回独立快照；内部容量回收不重新排序存活记录。
     #[must_use]
     pub fn find_by_payer(&self, payer: &str) -> Vec<SettlementRecord> {
         let inner = self.inner.lock().expect("settlement ledger mutex poisoned");
         inner
             .by_payer
             .get(&payer_key(payer))
-            .cloned()
+            .map(|records| records.iter().cloned().collect())
             .unwrap_or_default()
     }
 
