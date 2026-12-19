@@ -299,7 +299,10 @@ Before sending `PAYMENT-SIGNATURE`, the Python client prints a reconciliation
 command to stderr with the original authorization's nonce and expected payment
 details. Save that line and run the printed command if the signed request times
 out or the settlement receipt is missing. It queries Kite RPC using public chain
-data, without a private key or a new signature. To build the command manually:
+data, without a private key or a new signature. On Windows, the printed command
+uses PowerShell's `&` call operator and literal argument quoting, so interpreter
+and script paths with spaces or apostrophes remain usable. Run that command in
+PowerShell; other platforms retain the POSIX shell form. To build it manually:
 
 ```sh
 python service/scripts/kite_x402_reconcile.py \
