@@ -133,7 +133,7 @@ def load_manifest(path, validator):
     return manifest, keys, probes
 
 
-def check_template_overlaps(endpoints):
+def check_price_path_conflicts(endpoints):
     # Match canonical_price_path: decode only RFC 3986 unreserved bytes.
     def canonical_escape(match):
         char = chr(int(match[1], 16))
@@ -141,15 +141,20 @@ def check_template_overlaps(endpoints):
             return char
         return match[0].upper()
 
+    exact = {}
     templates = {}
     for endpoint in endpoints:
         method, path = endpoint["method"], endpoint["path"]
-        if "{" not in path:
-            continue  # Exact routes take priority and may match a template.
-        segments = [
+        segments = tuple(
             None if PLACEHOLDER.fullmatch(part) else re.sub(r"%([0-9a-fA-F]{2})", canonical_escape, part)
             for part in path.split("/") if part
-        ]
+        )
+        if None not in segments:
+            key = (method, segments)
+            if key in exact:
+                raise ManifestError(f"{method} {path} duplicates earlier exact route {exact[key]}")
+            exact[key] = path
+            continue  # Exact routes take priority and may match a template.
         earlier = templates.setdefault((method, len(segments)), [])
         for other_path, other_segments in earlier:
             if all(a is None or b is None or a == b for a, b in zip(segments, other_segments)):
@@ -159,7 +164,7 @@ def check_template_overlaps(endpoints):
 
 def generate_payment_env(path, validator):
     manifest, _, _ = load_manifest(path, validator)
-    check_template_overlaps(manifest["endpoints"])
+    check_price_path_conflicts(manifest["endpoints"])
     rules = [
         {
             "method": endpoint["method"],
