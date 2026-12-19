@@ -64,13 +64,14 @@ class ClientSettlementDetailsTests(unittest.TestCase):
         self.assertIn("Reconcile the original payment before retrying", error)
 
     def test_rejects_reported_payer_for_another_authorization(self):
-        self.assert_unconfirmed({**RECEIPT, "payer": "0x" + "cd" * 20, "amount": "100"})
+        other_payer = "0x" + "cd" * 20
+        self.assert_unconfirmed({**RECEIPT, "payer": f" {other_payer} ", "amount": "100"})
 
     def test_rejects_reported_amount_different_from_the_signed_authorization(self):
         self.assert_unconfirmed({**RECEIPT, "payer": PAYER, "amount": "101"})
 
     def test_rejects_malformed_present_settlement_details(self):
-        for fields in [{"payer": {}}, {"payer": True}, {"payer": " " + PAYER}, {"payer": "not-an-address"},
+        for fields in [{"payer": {}}, {"payer": True}, {"payer": " \t"}, {"payer": "not-an-address"},
                        {"amount": 100}, {"amount": True}, {"amount": []}, {"amount": "-100"},
                        {"amount": "1e2"}, {"amount": "0"}, {"amount": ""},
                        {"amount": str(2 ** 256)}, {"amount": "1" * 5000}]:
@@ -93,8 +94,10 @@ class ClientSettlementDetailsTests(unittest.TestCase):
         self.assertEqual(status, 0)
 
     def test_matching_details_do_not_bypass_existing_receipt_guards(self):
-        for fields in [{"success": False}, {"network": "eip155:2366"}, {"transaction": "not-a-hash"}]:
-            self.assert_unconfirmed({**RECEIPT, "payer": PAYER, "amount": "100", **fields})
+        for fields in [{"success": False}, {"network": " eip155:2366 "}, {"network": 2368},
+                       {"transaction": "not-a-hash"}]:
+            with self.subTest(fields=fields):
+                self.assert_unconfirmed({**RECEIPT, "payer": PAYER, "amount": "100", **fields})
 
 
 if __name__ == "__main__":
