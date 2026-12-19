@@ -47,6 +47,7 @@ class ReconciliationTests(unittest.TestCase):
             "eth_call": {"result": f"0x{1:064x}"},
             "eth_getLogs": {"result": [self.event]},
             "eth_getTransactionReceipt": {"result": self.receipt},
+            "eth_getBlockByNumber": {"result": {"number": "0xbe0", "hash": BLOCK}},
         }
         self.response_ids = {}
         self.calls = {}
@@ -99,6 +100,7 @@ class ReconciliationTests(unittest.TestCase):
             "eth_call",
             "eth_getLogs",
             "eth_getTransactionReceipt",
+            "eth_getBlockByNumber",
         )
         for method in methods:
             with self.subTest(method=method):
@@ -153,11 +155,36 @@ class ReconciliationTests(unittest.TestCase):
             "topics": [[reconcile.AUTHORIZATION_USED, reconcile.AUTHORIZATION_CANCELED], payer, NONCE],
         },))
         self.assertEqual(self.calls["eth_getTransactionReceipt"], (TX,))
+        self.assertEqual(self.calls["eth_getBlockByNumber"], ("0xbe0", False))
 
     def test_known_transaction_does_not_need_log_search(self):
         del self.responses["eth_getLogs"]
         status, result, _ = self.run_query("--transaction", "0x" + TX[2:].upper())
         self.assertEqual((status, result["status"], result["transaction"]), (0, "confirmed", TX))
+        self.assertEqual(self.calls["eth_getBlockByNumber"], ("0xbe0", False))
+
+    def test_stale_or_missing_block_cannot_prove_transfer_or_cancellation(self):
+        blocks = (None, {"number": "0xbe0", "hash": "0x" + "66" * 32})
+        for lookup in ((), ("--transaction", TX)):
+            for canceled in (False, True):
+                for block in blocks:
+                    with self.subTest(lookup=lookup, canceled=canceled, block=block):
+                        self.setUp()
+                        if canceled:
+                            self.event["topics"][0] = reconcile.AUTHORIZATION_CANCELED
+                            self.receipt["logs"] = [self.event]
+                        self.responses["eth_getBlockByNumber"]["result"] = block
+                        status, result, errors = self.run_query(*lookup)
+                        self.assertEqual((status, result["status"], errors), (2, "consumed_unverified", ""))
+                        self.assertEqual(self.calls["eth_getBlockByNumber"], ("0xbe0", False))
+
+    def test_malformed_canonical_block_response_is_an_rpc_error(self):
+        for block in ([], {}, {"number": "0xbe1", "hash": BLOCK}, {"number": "0xbe0", "hash": "0x1"}):
+            with self.subTest(block=block):
+                self.responses["eth_getBlockByNumber"]["result"] = block
+                status, result, errors = self.run_query("--transaction", TX)
+                self.assertEqual((status, result), (1, None))
+                self.assertIn("eth_getBlockByNumber", errors)
 
     def test_contradictory_receipt_log_membership_never_confirms(self):
         for lookup in ((), ("--transaction", TX)):

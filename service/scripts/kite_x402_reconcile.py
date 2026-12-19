@@ -195,9 +195,8 @@ def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
     ):
         raise QueryError("authorization event does not match the receipt")
     result["transaction"] = transaction
-    if was_canceled:
-        result["status"] = "canceled"
-    elif index + 1 < len(logs):
+    outcome = "canceled" if was_canceled else None
+    if not was_canceled and index + 1 < len(logs):
         # Kite 代币紧接授权事件记录对应转账，以此区分同一笔交易中的多笔付款。
         following = logs[index + 1]
         if token_event(following, args.asset, transfer) and hex_field(following.get("data"), 32) == amount:
@@ -206,7 +205,18 @@ def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
                 quantity(following["logIndex"], "receipt log") != quantity(logs[index]["logIndex"], "receipt log") + 1
             ):
                 raise QueryError("receipt transfer log index is not adjacent to the authorization log")
-            result["status"] = "confirmed"
+            outcome = "confirmed"
+    if outcome is not None:
+        canonical = call("eth_getBlockByNumber", hex(receipt_block), False)
+        if canonical is None:
+            return result
+        if not isinstance(canonical, dict):
+            raise QueryError("eth_getBlockByNumber returned an invalid block")
+        canonical_hash = hex_field(canonical.get("hash"), 32)
+        if quantity(canonical.get("number"), "eth_getBlockByNumber") != receipt_block or canonical_hash is None:
+            raise QueryError("eth_getBlockByNumber returned an invalid block")
+        if canonical_hash == receipt_hash:
+            result["status"] = outcome
     return result
 
 

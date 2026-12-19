@@ -46,6 +46,7 @@ class TestnetSmokeTests(unittest.TestCase):
         self.paid_status = 200
         self.paid_timeout = False
         self.rpc_not_ready = False
+        self.canonical_hash = BLOCK
         self.authorization = None
         self.calls = []
         self.errors = io.StringIO()
@@ -80,6 +81,9 @@ class TestnetSmokeTests(unittest.TestCase):
                 result = f"0x{self.balance:064x}"
             else:
                 result = f"0x{1:064x}"
+        elif method == "eth_getBlockByNumber":
+            self.assertEqual(params, ("0x123", False))
+            result = {"number": "0x123", "hash": self.canonical_hash}
         else:
             self.assertEqual((method, params), ("eth_getTransactionReceipt", (TX,)))
             payer = padded_address(self.authorization["from"])
@@ -179,6 +183,13 @@ class TestnetSmokeTests(unittest.TestCase):
         self.chain_amount = AMOUNT + 1
         self.assertEqual(self.run_smoke(), (1, None))
         self.assertEqual(self.calls, [False, True])
+        self.assertIn("Reconcile this nonce", self.errors.getvalue())
+
+    def test_stale_receipt_block_fails_without_resending_payment(self):
+        self.canonical_hash = "0x" + "30" * 32
+        self.assertEqual(self.run_smoke(), (1, None))
+        self.assertEqual(self.calls, [False, True])
+        self.assertIn("consumed_unverified", self.errors.getvalue())
         self.assertIn("Reconcile this nonce", self.errors.getvalue())
 
     def test_signed_timeout_keeps_the_nonce_and_never_resends(self):
