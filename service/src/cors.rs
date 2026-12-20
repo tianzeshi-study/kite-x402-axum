@@ -542,4 +542,26 @@ mod tests {
             assert_eq!(cors.match_origin(other), None, "{other}");
         }
     }
+
+    #[test]
+    fn random_lists_only_ever_allow_their_own_members() {
+        let mut rng = crate::test_util::Rng::new(0xc045);
+        for _ in 0..10_000 {
+            let raw = rng.hostile_string(30);
+            let config = format!("https://a.example,{raw}");
+            let cors = CorsConfig::from_env(Some(&config));
+            let probe = rng.hostile_string(12);
+            let listed = config.split(',').any(|entry| {
+                entry
+                    .trim()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(probe.trim_end_matches('/'))
+            });
+            if cors.match_origin(&probe).is_some() {
+                assert!(listed, "{config:?} allowed {probe:?}");
+            }
+            assert!(cors.match_origin("https://a.example").is_some());
+            assert!(cors.match_origin("https://b.example").is_none());
+        }
+    }
 }
