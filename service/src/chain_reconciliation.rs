@@ -821,4 +821,43 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn hostile_rpc_answers_are_errors_not_resolutions() {
+        use std::sync::{Arc, Mutex};
+
+        let body = Arc::new(Mutex::new(String::new()));
+        let served = Arc::clone(&body);
+        let router = Router::new().route(
+            "/",
+            post(move || {
+                let reply = served.lock().unwrap().clone();
+                async move { reply }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let rpc = ChainRpc::new(&url, &url).unwrap();
+
+        let mut replies = vec![
+            String::new(),
+            "null".into(),
+            "[]".into(),
+            "{}".into(),
+            "[".repeat(100_000),
+            "x".repeat(MAX_RPC_BODY + 1),
+            r#"{"jsonrpc":"1.0","id":1,"result":"0x940"}"#.into(),
+            r#"{"jsonrpc":"2.0","id":2,"result":"0x940"}"#.into(),
+            r#"{"jsonrpc":"2.0","id":1,"error":{},"result":"0x940"}"#.into(),
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#.into(),
+        ];
+        let mut rng = crate::test_util::Rng::new(0x49c);
+        replies.extend((0..200).map(|_| rng.hostile_string(60)));
+        for reply in replies {
+            body.lock().unwrap().clone_from(&reply);
+            let outcome = rpc.scan(&payment(), 1).await;
+            assert!(outcome.is_err(), "{reply:.80}");
+        }
+    }
 }
