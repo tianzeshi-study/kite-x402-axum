@@ -22,7 +22,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Tag must match the crate version
@@ -36,7 +36,7 @@ jobs:
             | python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["version"] for p in m["packages"] if p["name"]=="kite-x402-axum"))')
           echo "tag=$tag crate=$crate"
           test "$tag" = "$crate" || { echo "tag v$tag does not match kite-x402-axum $crate" >&2; exit 1; }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         if: github.event_name == 'workflow_dispatch'
         with:
           python-version: "3.12"
@@ -52,7 +52,7 @@ jobs:
             > passport-testnet-acceptance.json
       - run: cargo test --workspace --locked
       - run: cargo package -p kite-x402-axum --locked
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: github.event_name == 'workflow_dispatch'
         with:
           name: passport-testnet-acceptance
@@ -68,8 +68,8 @@ jobs:
     permissions:
       contents: write # create the release
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           name: passport-testnet-acceptance
       - name: Create release with the CHANGELOG section as notes
