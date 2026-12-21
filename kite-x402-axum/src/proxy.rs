@@ -598,4 +598,31 @@ mod tests {
         let resp = app(cfg("")).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY); // reached the (refused) upstream
     }
+
+    #[test]
+    fn random_paths_follow_the_prefix_and_dot_segment_rules() {
+        let mut rng = crate::test_util::Rng::new(0xd07);
+        let atoms = ["/", "\\", ".", "%2e", "%2E", "v1", "a", "?", "%2f", "%252e"];
+        for _ in 0..30_000 {
+            let tail: String = (0..rng.below(7))
+                .map(|_| atoms[rng.index(atoms.len())])
+                .collect();
+            let input = format!("/{tail}");
+
+            let path = input.split('?').next().unwrap();
+            let dotted = path
+                .replace("%2e", ".")
+                .replace("%2E", ".")
+                .replace('\\', "/")
+                .split('/')
+                .any(|segment| segment == "." || segment == "..");
+            assert_eq!(has_dot_segment(&input), dotted, "{input:?}");
+
+            // `/v1` is removed only when it is a whole first segment.
+            let stripped = strip_v1_prefix(&input);
+            let whole = input == "/v1" || input.starts_with("/v1/") || input.starts_with("/v1?");
+            let expected = if whole { &input[3..] } else { input.as_str() };
+            assert_eq!(stripped, expected, "{input:?}");
+        }
+    }
 }
