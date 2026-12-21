@@ -52,7 +52,7 @@ class ReconciliationTests(unittest.TestCase):
         self.calls = {}
         self.timeouts = []
 
-    def run_query(self, *extra):
+    def run_query(self, *extra, rewrite_response=None):
         def post(url, *, json, timeout, allow_redirects, stream):
             self.assertTrue(stream)
             method = json["method"]
@@ -63,6 +63,8 @@ class ReconciliationTests(unittest.TestCase):
             reply._content = encode_response(
                 self.responses[method], response_id=self.response_ids.get(method, 1)
             )
+            if rewrite_response:
+                reply._content = rewrite_response(method, reply._content)
             reply._content_consumed = True
             return reply
 
@@ -91,6 +93,19 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual((status, result), (1, None))
         self.assertEqual(errors, "error: eth_chainId request failed (RecursionError)\n")
         self.assertEqual(set(self.calls), {"eth_chainId"})
+
+    def test_duplicate_rpc_fields_cannot_confirm_payment(self):
+        for field, duplicate, method in (
+            (b'"id": 1', b'"id": 2, "id": 1', "eth_chainId"),
+            (b'"status": "0x1"', b'"status": "0x0", "status": "0x1"', "eth_getTransactionReceipt"),
+        ):
+            with self.subTest(method=method):
+                def rewrite(name, body):
+                    return body.replace(field, duplicate, 1) if name == method else body
+
+                status, result, errors = self.run_query(rewrite_response=rewrite)
+                self.assertEqual((status, result), (1, None))
+                self.assertEqual(errors, f"error: {method} request failed (ValueError)\n")
 
     def test_boolean_rpc_response_ids_are_rejected_for_every_method(self):
         methods = (

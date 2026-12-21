@@ -48,6 +48,13 @@ def quantity(value, method):
     return int(value, 16)
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
 def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
     try:
         with http.post(
@@ -66,7 +73,7 @@ def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
                     raise QueryError(f"{method} response exceeded its size limit")
                 body.extend(chunk)
             # 完整读取后才解释RPC结果；截断、超时或超限都不能成为付款确认依据。
-            message = json.loads(body)
+            message = json.loads(body, object_pairs_hook=unique_fields)
     except (requests.RequestException, ValueError, RecursionError) as error:
         raise QueryError(f"{method} request failed ({type(error).__name__})") from None
     if (
@@ -228,12 +235,6 @@ def _read_payment_event_line(stream):
 
 
 def load_payment_event(path):
-    def unique_fields(pairs):
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError
-        return fields
-
     if path == "-":
         line = _read_payment_event_line(sys.stdin.buffer)
     else:
