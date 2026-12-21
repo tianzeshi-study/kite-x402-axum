@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::{
     body::{to_bytes, Body},
     extract::{NestedPath, Request, State},
-    http::StatusCode,
+    http::{header, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -348,9 +348,34 @@ pub async fn proxy(State(cfg): State<Arc<UpstreamConfig>>, req: Request) -> Resp
             .iter()
             .filter_map(|v| v.to_str().ok()),
     );
+    // On HEAD, Content-Length describes the corresponding GET, not the empty body.
+    let keep_head_length = parts.method == Method::HEAD
+        && !status.is_informational()
+        && status != StatusCode::NO_CONTENT;
     for (name, value) in upstream_response.headers().iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str()) || response_options.contains(&lower) {
+        if response_options.contains(&lower) {
+            continue;
+        }
+        if name == header::CONTENT_LENGTH {
+            if keep_head_length
+                && !upstream_response
+                    .headers()
+                    .contains_key(header::TRANSFER_ENCODING)
+                && upstream_response
+                    .headers()
+                    .get_all(header::CONTENT_LENGTH)
+                    .iter()
+                    .nth(1)
+                    .is_none()
+                && !value.is_empty()
+                && value.as_bytes().iter().all(u8::is_ascii_digit)
+            {
+                builder = builder.header(header::CONTENT_LENGTH, value);
+            }
+            continue;
+        }
+        if HOP_BY_HOP.contains(&lower.as_str()) {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (

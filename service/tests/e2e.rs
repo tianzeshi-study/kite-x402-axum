@@ -3359,6 +3359,26 @@ async fn route_pricing_rejects_upstream_protocol_switch_without_settling() {
 }
 
 #[tokio::test]
+async fn paid_head_keeps_upstream_content_length_without_a_body() {
+    let mocks = Mocks::start().await;
+    let mut reply = UpstreamReply::json(200);
+    reply.body.clear();
+    reply
+        .headers
+        .push(("content-length".into(), "12345".into()));
+    mocks.upstream.set_reply(reply);
+    let svc = Service::start_with(&mocks).await;
+
+    let paid = svc.pay("HEAD", "/v1/report", None).await;
+    assert_eq!(paid.status(), 200);
+    assert_eq!(paid.headers()["content-length"], "12345");
+    assert_eq!(header_json(&paid, "payment-response")["success"], true);
+    assert!(paid.bytes().await.unwrap().is_empty());
+    assert_eq!(mocks.upstream.last().method, "HEAD");
+    assert_eq!(mocks.facilitator.settle_count(), 1);
+}
+
+#[tokio::test]
 async fn a_paid_conditional_request_can_return_not_modified() {
     let mocks = Mocks::start().await;
     let mut reply = UpstreamReply::json(304);
