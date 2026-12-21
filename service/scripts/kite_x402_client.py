@@ -134,7 +134,7 @@ def _settlement_details_match(settlement: dict, authorization: dict) -> bool:
     """可选回报字段不补造证据；非空时必须匹配本次原授权。"""
     payer = settlement.get("payer")
     if payer is not None and (
-        not isinstance(payer, str) or payer.lower() != authorization["from"].lower()
+        not isinstance(payer, str) or payer.strip().lower() != authorization["from"].lower()
     ):
         return False
     amount = settlement.get("amount")
@@ -914,10 +914,12 @@ def main() -> int:
         return 1
 
     transaction = settlement.get("transaction") if settlement is not None else None
+    receipt_network = settlement.get("network") if settlement is not None else None
     if (
         settlement is None
         or settlement.get("success") is not True
-        or settlement.get("network") != requirements["network"]
+        or not isinstance(receipt_network, str)
+        or receipt_network.strip() != requirements["network"]
         or not _settlement_details_match(settlement, authorization)
         or not isinstance(transaction, str)
         # 标识形状只用于拒绝畸形服务回报，不能替代链上交易核验。
