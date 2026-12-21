@@ -365,6 +365,13 @@ def print_quote(version, requirements: dict, *, json_only=False, request_sha256:
     return 0
 
 
+def _unique_quote_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate keys")
+    return fields
+
+
 def read_only_quote(
     url: str, method: str, network: Optional[str], asset: Optional[str] = None,
     *, request_sha256: Optional[str] = None,
@@ -417,7 +424,7 @@ def read_only_quote(
         return 1
 
     try:
-        quote = json.loads(body)
+        quote = json.loads(body, object_pairs_hook=_unique_quote_fields)
     except (ValueError, RecursionError):
         print("error: quote endpoint returned invalid JSON", file=sys.stderr)
         return 1
@@ -436,18 +443,12 @@ def read_only_quote(
 
 
 def load_expected_quote(path: Path) -> dict:
-    def unique_fields(pairs):
-        fields = dict(pairs)
-        if len(fields) != len(pairs):
-            raise ValueError("duplicate keys")
-        return fields
-
     with path.open("rb") as file:
         data = file.read(MAX_QUOTE_FILE_BYTES + 1)
     if len(data) > MAX_QUOTE_FILE_BYTES:
         raise ValueError(f"file exceeds {MAX_QUOTE_FILE_BYTES} bytes")
     try:
-        quote = json.loads(data, object_pairs_hook=unique_fields)
+        quote = json.loads(data, object_pairs_hook=_unique_quote_fields)
     except (ValueError, RecursionError):
         raise ValueError("expected a valid JSON object with unique keys") from None
     if not isinstance(quote, dict) or quote.keys() - {QUOTE_REQUEST_FIELD} != set(QUOTE_FIELDS):
