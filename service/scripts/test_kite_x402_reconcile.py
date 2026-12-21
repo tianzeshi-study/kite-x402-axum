@@ -1,3 +1,4 @@
+import copy
 import io
 import json
 import unittest
@@ -46,12 +47,13 @@ class ReconciliationTests(unittest.TestCase):
             "eth_call": {"result": f"0x{1:064x}"},
             "eth_getLogs": {"result": [self.event]},
             "eth_getTransactionReceipt": {"result": self.receipt},
+            "eth_getBlockByNumber": {"result": {"number": "0xbe0", "hash": BLOCK}},
         }
         self.response_ids = {}
         self.calls = {}
         self.timeouts = []
 
-    def run_query(self, *extra):
+    def run_query(self, *extra, rewrite_response=None):
         def post(url, *, json, timeout, allow_redirects, stream):
             self.assertTrue(stream)
             method = json["method"]
@@ -62,6 +64,8 @@ class ReconciliationTests(unittest.TestCase):
             reply._content = encode_response(
                 self.responses[method], response_id=self.response_ids.get(method, 1)
             )
+            if rewrite_response:
+                reply._content = rewrite_response(method, reply._content)
             reply._content_consumed = True
             return reply
 
@@ -91,6 +95,19 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(errors, "error: eth_chainId request failed (RecursionError)\n")
         self.assertEqual(set(self.calls), {"eth_chainId"})
 
+    def test_duplicate_rpc_fields_cannot_confirm_payment(self):
+        for field, duplicate, method in (
+            (b'"id": 1', b'"id": 2, "id": 1', "eth_chainId"),
+            (b'"status": "0x1"', b'"status": "0x0", "status": "0x1"', "eth_getTransactionReceipt"),
+        ):
+            with self.subTest(method=method):
+                def rewrite(name, body):
+                    return body.replace(field, duplicate, 1) if name == method else body
+
+                status, result, errors = self.run_query(rewrite_response=rewrite)
+                self.assertEqual((status, result), (1, None))
+                self.assertEqual(errors, f"error: {method} request failed (ValueError)\n")
+
     def test_boolean_rpc_response_ids_are_rejected_for_every_method(self):
         methods = (
             "eth_chainId",
@@ -98,6 +115,7 @@ class ReconciliationTests(unittest.TestCase):
             "eth_call",
             "eth_getLogs",
             "eth_getTransactionReceipt",
+            "eth_getBlockByNumber",
         )
         for method in methods:
             with self.subTest(method=method):
@@ -152,11 +170,36 @@ class ReconciliationTests(unittest.TestCase):
             "topics": [[reconcile.AUTHORIZATION_USED, reconcile.AUTHORIZATION_CANCELED], payer, NONCE],
         },))
         self.assertEqual(self.calls["eth_getTransactionReceipt"], (TX,))
+        self.assertEqual(self.calls["eth_getBlockByNumber"], ("0xbe0", False))
 
     def test_known_transaction_does_not_need_log_search(self):
         del self.responses["eth_getLogs"]
         status, result, _ = self.run_query("--transaction", "0x" + TX[2:].upper())
         self.assertEqual((status, result["status"], result["transaction"]), (0, "confirmed", TX))
+        self.assertEqual(self.calls["eth_getBlockByNumber"], ("0xbe0", False))
+
+    def test_stale_or_missing_block_cannot_prove_transfer_or_cancellation(self):
+        blocks = (None, {"number": "0xbe0", "hash": "0x" + "66" * 32})
+        for lookup in ((), ("--transaction", TX)):
+            for canceled in (False, True):
+                for block in blocks:
+                    with self.subTest(lookup=lookup, canceled=canceled, block=block):
+                        self.setUp()
+                        if canceled:
+                            self.event["topics"][0] = reconcile.AUTHORIZATION_CANCELED
+                            self.receipt["logs"] = [self.event]
+                        self.responses["eth_getBlockByNumber"]["result"] = block
+                        status, result, errors = self.run_query(*lookup)
+                        self.assertEqual((status, result["status"], errors), (2, "consumed_unverified", ""))
+                        self.assertEqual(self.calls["eth_getBlockByNumber"], ("0xbe0", False))
+
+    def test_malformed_canonical_block_response_is_an_rpc_error(self):
+        for block in ([], {}, {"number": "0xbe1", "hash": BLOCK}, {"number": "0xbe0", "hash": "0x1"}):
+            with self.subTest(block=block):
+                self.responses["eth_getBlockByNumber"]["result"] = block
+                status, result, errors = self.run_query("--transaction", TX)
+                self.assertEqual((status, result), (1, None))
+                self.assertIn("eth_getBlockByNumber", errors)
 
     def test_contradictory_receipt_log_membership_never_confirms(self):
         for lookup in ((), ("--transaction", TX)):
@@ -290,6 +333,123 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual((status, result), (1, None))
         self.assertIn("--rpc-url or supply --transaction", errors)
 
+
+
+
+class DamagedReceiptTests(ReconciliationTests):
+    """Issue #391: damage one field of a receipt at a time.
+
+    A damaged receipt must raise (non-zero exit, no result) or fall back to an
+    unconfirmed status - it must never panic and never come back as "confirmed".
+    """
+
+    def query_with_receipt(self, receipt):
+        self.responses["eth_getTransactionReceipt"] = {"result": receipt}
+        return self.run_query("--transaction", TX)
+
+    def assert_refused(self, receipt):
+        status, result, errors = self.query_with_receipt(receipt)
+        self.assertEqual((status, result), (1, None))
+        self.assertTrue(errors.strip())
+
+    def mutated(self, **changes):
+        receipt = copy.deepcopy(self.receipt)
+        for key, value in changes.items():
+            if value is _DROP:
+                receipt.pop(key, None)
+            else:
+                receipt[key] = value
+        return receipt
+
+    def test_bad_transaction_hash_is_refused(self):
+        for value in ("0x" + "cc" * 32, "0x1234", None):
+            with self.subTest(transactionHash=value):
+                self.assert_refused(self.mutated(transactionHash=value))
+
+    def test_missing_transaction_hash_is_refused(self):
+        self.assert_refused(self.mutated(transactionHash=_DROP))
+
+    def test_bad_block_hash_is_refused(self):
+        for value in ("0x" + "66" * 32, "0x12", None):
+            with self.subTest(blockHash=value):
+                self.assert_refused(self.mutated(blockHash=value))
+
+    def test_missing_block_hash_is_refused(self):
+        self.assert_refused(self.mutated(blockHash=_DROP))
+
+    def test_bad_block_number_is_refused(self):
+        for value in ("0xbe1", "0xzz", "0x", 1234, None):
+            with self.subTest(blockNumber=value):
+                self.assert_refused(self.mutated(blockNumber=value))
+
+    def test_failed_or_malformed_status_never_confirms(self):
+        for value in ("0x0", "0x2", "1", "0xzz", None):
+            with self.subTest(status=value):
+                status, result, errors = self.query_with_receipt(self.mutated(status=value))
+                if value == "0x0":
+                    self.assertEqual(status, 2)
+                    self.assertNotEqual(result["status"], "confirmed")
+                else:
+                    self.assertEqual((status, result), (1, None))
+                    self.assertTrue(errors.strip())
+
+    def test_logs_of_wrong_shape_are_refused(self):
+        for value in ("not-a-list", {"a": 1}, None, [None], ["log"]):
+            with self.subTest(logs=value):
+                self.assert_refused(self.mutated(logs=value))
+
+    def test_log_metadata_disagreeing_with_receipt_is_refused(self):
+        cases = {
+            "transactionHash": "0x" + "cd" * 32,
+            "blockHash": "0x" + "77" * 32,
+            "blockNumber": "0xbe1",
+            "logIndex": "0xzz",
+        }
+        for field, value in cases.items():
+            with self.subTest(field=field):
+                receipt = self.mutated()
+                receipt["logs"][0][field] = value
+                self.assert_refused(receipt)
+
+    def test_transfer_log_with_wrong_amount_does_not_confirm(self):
+        changed = self.mutated()
+        changed["logs"][1]["data"] = f"0x{999:064x}"
+        status, result, errors = self.query_with_receipt(changed)
+        self.assertEqual(status, 2)
+        self.assertNotEqual(result["status"], "confirmed")
+        self.assertEqual(errors, "")
+
+    def test_non_adjacent_transfer_log_index_is_refused(self):
+        changed = self.mutated()
+        changed["logs"][0]["logIndex"] = "0x0"
+        changed["logs"][1]["logIndex"] = "0x2"
+        self.assert_refused(changed)
+
+    def test_receipt_for_another_transaction_is_refused(self):
+        receipt = self.mutated(transactionHash="0x" + "cd" * 32)
+        self.responses["eth_getTransactionReceipt"] = {"result": receipt}
+        status, result, errors = self.run_query("--transaction", TX)
+        self.assertEqual((status, result), (1, None))
+        self.assertIn("invalid transaction receipt", errors)
+
+    def test_damage_never_raises_an_unexpected_exception(self):
+        damages = [
+            {"transactionHash": None},
+            {"blockHash": "0x"},
+            {"blockNumber": "not-hex"},
+            {"status": "0x99"},
+            {"logs": "broken"},
+            {"logs": [1, 2, 3]},
+        ]
+        for damage in damages:
+            with self.subTest(damage=damage):
+                try:
+                    self.query_with_receipt(self.mutated(**damage))
+                except Exception as error:  # pragma: no cover - the assertion is the failure
+                    self.fail(f"damage {damage} raised {type(error).__name__}: {error}")
+
+
+_DROP = object()
 
 def encode_response(payload, *, response_id=1):
     return json.dumps({"jsonrpc": "2.0", "id": response_id, **payload}).encode()

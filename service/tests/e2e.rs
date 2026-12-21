@@ -1597,7 +1597,7 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
                 json!([event])
             }
             "eth_getLogs" => json!([]),
-            "eth_getBlockByNumber" if reported_mined => {
+            "eth_getBlockByNumber" if visible || reported_mined => {
                 assert_eq!(params, &json!(["0x111", false]));
                 json!({"number": "0x111", "hash": block_hash})
             }
@@ -2381,6 +2381,62 @@ async fn a_failed_settlement_withholds_the_upstream_data() {
         "nonce_already_used"
     );
     assert_eq!(resp.json::<Value>().await.unwrap(), json!({}));
+}
+
+#[tokio::test]
+async fn successful_settlement_returns_the_transaction_hash_without_padding() {
+    let mocks = Mocks::start().await;
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true,
+        "transaction": format!(" \t{TX_HASH}  "),
+        "network": "eip155:2368",
+    })));
+    let svc = Service::start_with(&mocks).await;
+
+    let resp = svc.pay_get("/v1/forecast").await;
+    assert_eq!(resp.status(), 200);
+    let receipt = header_json(&resp, "payment-response");
+    assert_eq!(receipt["success"], true);
+    assert_eq!(receipt["transaction"], TX_HASH);
+    assert_eq!(mocks.facilitator.settle_count(), 1);
+}
+
+#[tokio::test]
+async fn a_padded_network_on_a_successful_receipt_is_still_that_network() {
+    let mocks = Mocks::start().await;
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true,
+        "transaction": TX_HASH,
+        "network": " eip155:2368 ",
+    })));
+    let svc = Service::start_with(&mocks).await;
+
+    let resp = svc.pay_get("/v1/forecast").await;
+    // The receipt names the network the client paid on; stray whitespace is not
+    // a different network. Refusing it here tells a client whose payment already
+    // settled on-chain that it failed, and hides data it paid for.
+    assert_eq!(resp.status(), 200);
+    let receipt = header_json(&resp, "payment-response");
+    assert_eq!(receipt["success"], true);
+    assert_eq!(receipt["transaction"], TX_HASH);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap(),
+        json!({"upstream": true})
+    );
+
+    // A receipt for another chain is still refused: the check is about which
+    // network, not about spelling.
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true,
+        "transaction": TX_HASH,
+        "network": "eip155:1",
+    })));
+    let resp = svc.pay_get("/v1/forecast").await;
+    assert_eq!(resp.status(), 402);
+    assert_eq!(
+        header_json(&resp, "payment-response")["errorReason"],
+        "invalid_settlement_receipt"
+    );
 }
 
 #[tokio::test]
@@ -3170,6 +3226,62 @@ async fn route_prices_control_challenges_and_settlement() {
 }
 
 #[tokio::test]
+async fn route_resource_metadata_describes_the_result_in_payment_challenges() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        ("SERVICE_DESCRIPTION".into(), "Paid reports".into()),
+        (
+            "ROUTE_PRICES_USD".into(),
+            json!([
+                {"method": "GET", "path": "/v1/reports/{id}", "price": "0.05",
+                 "description": "Download the PDF report", "mime_type": "Application/PDF",
+                 "extra_payment_options": [{"network": "mainnet", "price": "0.06"}]},
+                {"method": "GET", "path": "/v1/reports/sample", "price": "0.01",
+                 "description": "View a sample report"},
+            ])
+            .to_string(),
+        ),
+    ]);
+    let svc = Service::start(env).await;
+    for (path, description, mime_type, options) in [
+        (
+            "/v1/reports/42",
+            "Download the PDF report",
+            "application/pdf",
+            2,
+        ),
+        (
+            "/v1/reports/sample",
+            "View a sample report",
+            "application/json",
+            1,
+        ),
+        ("/v1/forecast", "Paid reports", "application/json", 1),
+    ] {
+        let response = svc.get(path).await;
+        assert_eq!(response.status(), 402);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let challenge = header_json(&response, "payment-required");
+        assert_eq!(challenge["resource"]["description"], description);
+        assert_eq!(challenge["resource"]["mimeType"], mime_type);
+        assert_eq!(challenge["accepts"].as_array().unwrap().len(), options);
+    }
+    let response = svc
+        .http
+        .get(svc.url("/v1/reports/42"))
+        .header("PAYMENT-SIGNATURE", "invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 402);
+    let challenge = header_json(&response, "payment-required");
+    assert_eq!(challenge["error"], "Invalid payment signature");
+    assert_eq!(challenge["resource"]["mimeType"], "application/pdf");
+    assert!(mocks.timeline().is_empty());
+}
+
+#[tokio::test]
 async fn route_prices_apply_path_templates_to_challenges_and_settlement() {
     let mocks = Mocks::start().await;
     let mut env = Service::base_env(&mocks, free_port());
@@ -3577,6 +3689,26 @@ async fn route_pricing_rejects_upstream_protocol_switch_without_settling() {
 }
 
 #[tokio::test]
+async fn paid_head_keeps_upstream_content_length_without_a_body() {
+    let mocks = Mocks::start().await;
+    let mut reply = UpstreamReply::json(200);
+    reply.body.clear();
+    reply
+        .headers
+        .push(("content-length".into(), "12345".into()));
+    mocks.upstream.set_reply(reply);
+    let svc = Service::start_with(&mocks).await;
+
+    let paid = svc.pay("HEAD", "/v1/report", None).await;
+    assert_eq!(paid.status(), 200);
+    assert_eq!(paid.headers()["content-length"], "12345");
+    assert_eq!(header_json(&paid, "payment-response")["success"], true);
+    assert!(paid.bytes().await.unwrap().is_empty());
+    assert_eq!(mocks.upstream.last().method, "HEAD");
+    assert_eq!(mocks.facilitator.settle_count(), 1);
+}
+
+#[tokio::test]
 async fn a_paid_conditional_request_can_return_not_modified() {
     let mocks = Mocks::start().await;
     let mut reply = UpstreamReply::json(304);
@@ -3754,7 +3886,7 @@ fn check_config_accepts_defaults_and_strict_route_overrides() {
             ("ROUTE_PRICES_REQUIRE_MATCH", "true"),
             (
                 "ROUTE_PRICES_USD",
-                r#"[{"method":"GET","path":"/v1/reports/{id}","price":"0.02","extra_payment_options":[]}]"#,
+                r#"[{"method":"GET","path":"/v1/reports/{id}","price":"0.02","extra_payment_options":[],"description":"Download the report","mime_type":"application/pdf"}]"#,
             ),
         ],
     ] {
@@ -3768,6 +3900,26 @@ fn check_config_accepts_defaults_and_strict_route_overrides() {
             String::from_utf8_lossy(&output.stdout).trim(),
             "Payment configuration is valid"
         );
+    }
+}
+
+#[test]
+fn check_config_rejects_invalid_route_resource_metadata() {
+    for (field, value) in [
+        ("description", "   ".to_owned()),
+        ("description", "line\nbreak".to_owned()),
+        ("description", "x".repeat(501)),
+        ("mime_type", "application/*".to_owned()),
+        ("mime_type", "text/plain; charset=utf-8".to_owned()),
+        ("mime_type", "not-a-media-type".to_owned()),
+    ] {
+        let mut rule = json!({"method": "GET", "path": "/v1/report", "price": "0.05"});
+        rule[field] = json!(value);
+        let rules = json!([rule]).to_string();
+        let output = check_payment_config(&[("PAY_TO", PAY_TO), ("ROUTE_PRICES_USD", &rules)]);
+        assert!(!output.status.success(), "{rule}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(&format!("rule 1 {field}")), "{error}");
     }
 }
 

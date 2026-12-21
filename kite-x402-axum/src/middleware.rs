@@ -153,20 +153,41 @@ impl PaymentConfig {
     }
 }
 
+/// Overrides the resource MIME type advertised by the payment gate.
+///
+/// Insert this into the request extensions before the gate, for example with
+/// [`axum::Extension`]. The HTTP challenge itself remains JSON.
+#[derive(Clone, Debug)]
+pub struct ResourceMimeType(String);
+
+impl ResourceMimeType {
+    /// Creates a concrete media type from a type and subtype without parameters.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        fn valid_name(name: &str) -> bool {
+            name.as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                && name.len() <= 127
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&byte))
+        }
+
+        let (kind, subtype) = value.split_once('/')?;
+        (valid_name(kind) && valid_name(subtype)).then(|| Self(value.to_ascii_lowercase()))
+    }
+}
+
 fn payment_required_response(
     requirements: &[PaymentRequirements],
-    resource_url: String,
-    description: String,
+    resource: ResourceInfo,
     error: Option<String>,
 ) -> Response {
     let body = PaymentRequired {
         x402_version: 2,
         error,
-        resource: ResourceInfo {
-            url: resource_url,
-            description: Some(description),
-            mime_type: Some("application/json".to_owned()),
-        },
+        resource,
         accepts: requirements.to_vec(),
     };
 
@@ -214,22 +235,40 @@ fn settlement_event(
     requirements: &PaymentRequirements,
     verified_payer: Option<String>,
 ) -> PaymentEvent {
+    // The event and the journal describe the same payment, so they have to
+    // spell it the same way. `settlement_record` trims both strings, for the
+    // reason its comments give: `payer_key` only lowercases, so a padded
+    // address is an address `find_by_payer` cannot find. The success path also
+    // trims the hash before it echoes it in `PAYMENT-RESPONSE`. Trimming here
+    // is that same decision taken before the padding reaches a webhook
+    // consumer, which joins on these fields instead of reading them; whitespace
+    // is never part of an address or a transaction hash, so the payment this
+    // describes is unchanged. A payer that is only whitespace is no payer: the
+    // journal stores an empty string for it, and an event should say nothing
+    // rather than hand over a field that cannot be parsed.
+    let payer = settle
+        .payer
+        .as_deref()
+        .filter(|payer| !payer.trim().is_empty())
+        .map(str::trim)
+        .map(str::to_owned)
+        .or_else(|| {
+            verified_payer
+                .map(|payer| payer.trim().to_owned())
+                .filter(|payer| !payer.is_empty())
+        });
     PaymentEvent {
         event_type: if settle.success {
             WebhookEventType::PaymentSettled
         } else {
             WebhookEventType::PaymentFailed
         },
-        payer: settle
-            .payer
-            .as_deref()
-            .filter(|payer| !payer.trim().is_empty())
-            .map(str::to_owned)
-            .or(verified_payer),
+        payer,
         network: Some(requirements.network.clone()),
         amount_atomic: atomic_amount(requirements, settle),
-        tx_hash: (settle.network == requirements.network && !settle.transaction.trim().is_empty())
-            .then(|| settle.transaction.clone()),
+        tx_hash: (settle.network.trim() == requirements.network.trim()
+            && !settle.transaction.trim().is_empty())
+        .then(|| settle.transaction.trim().to_owned()),
     }
 }
 
@@ -469,6 +508,21 @@ async fn payment_gate_inner(
     let log_resource_url = crate::diagnostics::url_for_log(&resource_url);
     let method = req.method().clone();
 
+    let mime_type = req.extensions().get::<ResourceMimeType>().cloned();
+    let challenge = move |error| {
+        payment_required_response(
+            options,
+            ResourceInfo {
+                url: resource_url,
+                description: Some(cfg.description.clone()),
+                mime_type: Some(
+                    mime_type.map_or_else(|| "application/json".to_owned(), |value| value.0),
+                ),
+            },
+            error,
+        )
+    };
+
     if let Some(metrics) = &cfg.metrics {
         metrics.record_request();
     }
@@ -499,7 +553,7 @@ async fn payment_gate_inner(
         if let Some(metrics) = &cfg.metrics {
             metrics.record_challenge();
         }
-        return payment_required_response(options, resource_url, cfg.description.clone(), None);
+        return challenge(None);
     };
 
     tracing::debug!(
@@ -515,12 +569,7 @@ async fn payment_gate_inner(
         if let Some(metrics) = &cfg.metrics {
             metrics.record_challenge();
         }
-        return payment_required_response(
-            options,
-            resource_url,
-            cfg.description.clone(),
-            Some("Invalid payment signature".to_owned()),
-        );
+        return challenge(Some("Invalid payment signature".to_owned()));
     };
 
     // Find which advertised option the client chose. Single-option callers
@@ -537,12 +586,7 @@ async fn payment_gate_inner(
         if let Some(metrics) = &cfg.metrics {
             metrics.record_challenge();
         }
-        return payment_required_response(
-            options,
-            resource_url,
-            cfg.description.clone(),
-            Some("No matching payment requirements".to_owned()),
-        );
+        return challenge(Some("No matching payment requirements".to_owned()));
     };
 
     if let Some(guard) = &cfg.expiration_guard {
@@ -574,12 +618,9 @@ async fn payment_gate_inner(
                 if let Some(metrics) = &cfg.metrics {
                     metrics.record_challenge();
                 }
-                return payment_required_response(
-                    options,
-                    resource_url,
-                    cfg.description.clone(),
-                    Some("Payment authorization is missing a valid time window".to_owned()),
-                );
+                return challenge(Some(
+                    "Payment authorization is missing a valid time window".to_owned(),
+                ));
             };
 
             if let Err(e) = guard.validate_now(valid_after, valid_before) {
@@ -588,12 +629,7 @@ async fn payment_gate_inner(
                     error = %e,
                     "Payment authorization rejected by expiration guard; returning 402"
                 );
-                return payment_required_response(
-                    options,
-                    resource_url,
-                    cfg.description.clone(),
-                    Some(e.to_string()),
-                );
+                return challenge(Some(e.to_string()));
             }
         }
     }
@@ -606,12 +642,9 @@ async fn payment_gate_inner(
         let details = reconciliation_details(&payload, requirements)
             .filter(|details| details.amount_atomic == requirements.amount);
         let Some(details) = details else {
-            return payment_required_response(
-                options,
-                resource_url,
-                cfg.description.clone(),
-                Some("A matching Kite EIP-3009 authorization is required".to_owned()),
-            );
+            return challenge(Some(
+                "A matching Kite EIP-3009 authorization is required".to_owned(),
+            ));
         };
         match store.reserve(&details).await {
             Ok(Some(id)) => Some(DurablePayment { store, id, details }),
@@ -643,12 +676,7 @@ async fn payment_gate_inner(
                     if let Some(metrics) = &cfg.metrics {
                         metrics.record_challenge();
                     }
-                    return payment_required_response(
-                        options,
-                        resource_url,
-                        cfg.description.clone(),
-                        Some(error.to_string()),
-                    );
+                    return challenge(Some(error.to_string()));
                 }
             }
         } else {
@@ -682,12 +710,7 @@ async fn payment_gate_inner(
                 metrics.record_verification(false);
                 metrics.record_challenge();
             }
-            return payment_required_response(
-                options,
-                resource_url,
-                cfg.description.clone(),
-                Some(format!("facilitator verify unavailable: {e}")),
-            );
+            return challenge(Some(format!("facilitator verify unavailable: {e}")));
         }
     };
 
@@ -708,12 +731,7 @@ async fn payment_gate_inner(
             metrics.record_verification(false);
             metrics.record_challenge();
         }
-        return payment_required_response(
-            options,
-            resource_url,
-            cfg.description.clone(),
-            Some(reason),
-        );
+        return challenge(Some(reason));
     }
 
     if let Some(metrics) = &cfg.metrics {
@@ -832,13 +850,29 @@ async fn payment_gate_inner(
             .payer
             .as_deref()
             .zip(expected_payer)
-            .is_some_and(|(reported, expected)| !reported.eq_ignore_ascii_case(expected))
+            // Compare by value, like the amount above. The payer is an address,
+            // and whitespace is not part of an address: `settlement_record`
+            // stores this same field trimmed (a lookup with the clean address
+            // has to find it), and `verify` already accepts the same payer for
+            // the same reason. Comparing the raw strings here turned an
+            // on-chain settlement into "does not match the verified payment" —
+            // a 402 that withheld the data the client had just paid for.
+            .is_some_and(|(reported, expected)| {
+                !reported.trim().eq_ignore_ascii_case(expected.trim())
+            })
         {
             Some("Settlement receipt payer does not match the verified payment")
         } else {
             None
         };
-        let receipt_error = if settle.network != requirements.network {
+        // Compare the network by value, not by spelling. `settlement_record` and
+        // the event already trim it before it becomes half of a ledger identity,
+        // and the amount check right above normalizes both sides for the same
+        // reason: surrounding whitespace is not part of a network name. Comparing
+        // the raw strings turned a receipt for the network the client paid on
+        // into "does not match the selected payment option" — the payment already
+        // settled on-chain, and the client was told it failed and got nothing.
+        let receipt_error = if settle.network.trim() != requirements.network.trim() {
             Some("Settlement receipt network does not match the selected payment option")
         } else if durable.is_some()
             && (detail_error.is_some() || !is_transaction_hash(&settle.transaction))
@@ -945,6 +979,11 @@ async fn payment_gate_inner(
         "Full settlement response details"
     );
 
+    let trimmed_hash = settle.transaction.trim();
+    if trimmed_hash.len() < settle.transaction.len() && is_transaction_hash(trimmed_hash) {
+        settle.transaction = trimmed_hash.to_owned();
+    }
+
     let (mut parts, body) = response.into_parts();
     parts.extensions.insert(event);
     parts.headers.insert(
@@ -952,19 +991,18 @@ async fn payment_gate_inner(
         HeaderValue::from_str(&encode_settle_response(&settle))
             .unwrap_or_else(|_| HeaderValue::from_static("")),
     );
-    let cache_control = match parts
-        .headers
-        .get(header::CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(existing) if !existing.is_empty() => format!("{existing}, private"),
-        _ => "private".to_owned(),
-    };
-    parts.headers.insert(
-        header::CACHE_CONTROL,
-        HeaderValue::from_str(&cache_control)
-            .unwrap_or_else(|_| HeaderValue::from_static("private")),
-    );
+    let private = HeaderValue::from_static("private");
+    match parts.headers.get_mut(header::CACHE_CONTROL) {
+        Some(value) if value.is_empty() => *value = private,
+        Some(value) => {
+            let directives = [value.as_bytes(), b", private"].concat();
+            *value = HeaderValue::from_bytes(&directives)
+                .expect("appending an ASCII directive preserves header validity");
+        }
+        None => {
+            parts.headers.insert(header::CACHE_CONTROL, private);
+        }
+    }
 
     Response::from_parts(parts, body)
 }
@@ -1550,6 +1588,86 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_padded_receipt_network_still_names_the_settlement() {
+        const HASH: &str = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let req = requirements();
+        let settle = SettleResponse {
+            success: true,
+            error_reason: None,
+            error_message: None,
+            payer: Some("0xabc".to_owned()),
+            transaction: HASH.to_owned(),
+            network: format!("  {}  ", req.network),
+            amount: Some(req.amount.clone()),
+        };
+        // The event always reports the selected option's network, but its
+        // `tx_hash` was gated on a raw string equality: the same network with
+        // stray whitespace dropped the hash, so the webhook described a settled
+        // payment with no transaction to look up.
+        let event = settlement_event(&settle, &req, None);
+        assert_eq!(event.network.as_deref(), Some(req.network.as_str()));
+        assert_eq!(event.tx_hash.as_deref(), Some(HASH));
+
+        // A receipt for a *different* network still carries no hash: the guard
+        // exists so a receipt that speaks about another chain cannot name this
+        // payment's transaction.
+        let foreign = SettleResponse {
+            network: "eip155:8453".to_owned(),
+            ..settle
+        };
+        assert_eq!(settlement_event(&foreign, &req, None).tx_hash, None);
+    }
+
+    #[test]
+    fn the_event_names_the_payer_and_the_hash_the_journal_names() {
+        const HASH: &str = "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+        let req = requirements();
+        let padded = SettleResponse {
+            success: true,
+            error_reason: None,
+            error_message: None,
+            payer: Some("  0xABC  ".to_owned()),
+            transaction: format!("  {HASH}  "),
+            network: req.network.clone(),
+            amount: Some(req.amount.clone()),
+        };
+        // `settlement_record` stores this same receipt trimmed — its test
+        // (`settle_payer_is_trimmed_before_it_becomes_a_ledger_key`) pins that
+        // the padded address is the address a lookup uses. The event is the
+        // other reader of that receipt, and it used to carry the padding into
+        // every webhook payload.
+        let event = settlement_event(&padded, &req, None);
+        assert_eq!(event.payer.as_deref(), Some("0xABC"));
+        assert_eq!(event.tx_hash.as_deref(), Some(HASH));
+
+        // A payer that only the verify step knows is the same field, so it gets
+        // the same spelling.
+        let without_payer = SettleResponse {
+            payer: None,
+            ..padded
+        };
+        assert_eq!(
+            settlement_event(&without_payer, &req, Some(" 0xabc ".to_owned()))
+                .payer
+                .as_deref(),
+            Some("0xabc")
+        );
+
+        // Whitespace is not a payer. The journal stores an empty string here
+        // (its filter trims, then `unwrap_or_default`); an event that says
+        // "  " hands a consumer a field it will try to parse as an address.
+        let blank = SettleResponse {
+            payer: Some("   ".to_owned()),
+            ..without_payer
+        };
+        assert_eq!(settlement_event(&blank, &req, None).payer, None);
+        assert_eq!(
+            settlement_event(&blank, &req, Some("  ".to_owned())).payer,
+            None
+        );
+    }
+
     // ---- response builders -------------------------------------------------
 
     fn requirements() -> PaymentRequirements {
@@ -1560,8 +1678,11 @@ mod tests {
     async fn payment_required_response_has_status_headers_and_empty_body() {
         let resp = payment_required_response(
             std::slice::from_ref(&requirements()),
-            "/v1/x".into(),
-            "desc".into(),
+            ResourceInfo {
+                url: "/v1/x".into(),
+                description: Some("desc".into()),
+                mime_type: Some("application/json".into()),
+            },
             None,
         );
         assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
@@ -1587,8 +1708,11 @@ mod tests {
     fn payment_required_response_includes_the_error_when_given() {
         let resp = payment_required_response(
             std::slice::from_ref(&requirements()),
-            "/v1/x".into(),
-            "d".into(),
+            ResourceInfo {
+                url: "/v1/x".into(),
+                description: Some("d".into()),
+                mime_type: Some("application/json".into()),
+            },
             Some("because".into()),
         );
         assert_eq!(decode_header(&resp, "PAYMENT-REQUIRED")["error"], "because");
@@ -1602,8 +1726,11 @@ mod tests {
         // base64 output is always a valid header value, whatever the inputs.
         let resp = payment_required_response(
             std::slice::from_ref(&requirements()),
-            "/v1/ünï?q=\n\t\"x\"".into(),
-            "line1\nline2 — \u{1F4B8}".into(),
+            ResourceInfo {
+                url: "/v1/ünï?q=\n\t\"x\"".into(),
+                description: Some("line1\nline2 — \u{1F4B8}".into()),
+                mime_type: Some("application/json".into()),
+            },
             Some("err\r\nInjected: header".into()),
         );
         assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);

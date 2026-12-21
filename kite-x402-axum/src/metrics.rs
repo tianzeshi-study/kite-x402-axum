@@ -333,4 +333,37 @@ mod tests {
         assert!(text.contains("kite_x402_requests_total 0\n"));
         assert!(text.contains("kite_x402_settlements_total{result=\"failed\"} 0\n"));
     }
+
+    #[test]
+    fn concurrent_recording_loses_nothing_and_reaches_the_aggregate() {
+        let aggregate = Arc::new(PaymentMetrics::new());
+        let routes: Vec<_> = (0..4)
+            .map(|_| PaymentMetrics::with_aggregate(Arc::clone(&aggregate)))
+            .collect();
+        std::thread::scope(|scope| {
+            for route in &routes {
+                scope.spawn(move || {
+                    for i in 0..1000 {
+                        route.record_request();
+                        route.record_challenge();
+                        route.record_verification(i % 2 == 0);
+                        route.record_settlement(i % 4 == 0, Duration::from_millis(3));
+                    }
+                });
+            }
+        });
+        for (snapshot, scale) in routes
+            .iter()
+            .map(|r| (r.snapshot(), 1))
+            .chain([(aggregate.snapshot(), 4)])
+        {
+            assert_eq!(snapshot.requests_total, 1000 * scale);
+            assert_eq!(snapshot.challenges_total, 1000 * scale);
+            assert_eq!(snapshot.verifications_success, 500 * scale);
+            assert_eq!(snapshot.verifications_failed, 500 * scale);
+            assert_eq!(snapshot.settlements_success, 250 * scale);
+            assert_eq!(snapshot.settlements_failed, 750 * scale);
+            assert_eq!(snapshot.total_settlement_latency_ms, 3000 * scale);
+        }
+    }
 }

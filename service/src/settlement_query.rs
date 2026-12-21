@@ -501,4 +501,51 @@ mod tests {
         // used by a deployment that moved the gate elsewhere.
         assert_eq!(parse_port(Some("8403"), 8402), Ok(Some(8403)));
     }
+
+    #[tokio::test]
+    async fn hostile_query_strings_are_answered_or_refused_never_crash() {
+        use tower::ServiceExt as _;
+
+        let addr: SocketAddrV4 = "127.0.0.1:9".parse().unwrap();
+        let ledger = Arc::new(SettlementLedger::new(100));
+        let app = router(Source::Local(ledger), addr);
+        let mut rng = crate::test_util::Rng::new(0x9e47);
+        let names = ["limit", "status", "since", "before", "x"];
+        let values = [
+            "",
+            "0",
+            "1",
+            "100",
+            "101",
+            "-1",
+            "1e3",
+            "confirmed",
+            "CONFIRMED",
+            "253402300800",
+            "18446744073709551616",
+            "%00",
+            "%FF",
+        ];
+        for _ in 0..2000 {
+            let query: Vec<String> = (0..rng.below(5))
+                .map(|_| {
+                    let name = names[rng.index(names.len())];
+                    format!("{name}={}", values[rng.index(values.len())])
+                })
+                .collect();
+            let uri = format!("/settlements?{}", query.join("&"));
+            let request = Request::builder()
+                .uri(&uri)
+                .header(header::HOST, "127.0.0.1:9")
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert!(
+                matches!(response.status(), StatusCode::OK | StatusCode::BAD_REQUEST),
+                "{uri}: {}",
+                response.status()
+            );
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        }
+    }
 }

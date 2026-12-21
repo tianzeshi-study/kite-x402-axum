@@ -159,6 +159,28 @@ impl ChainRpc {
         quantity(&head).ok_or_else(|| error("Reconciliation RPC returned an invalid block height"))
     }
 
+    async fn check_canonical_block(
+        &self,
+        network: &str,
+        block: i64,
+        hash: &str,
+    ) -> Result<(), SettlementStorageError> {
+        // A stale receipt from a fork is not evidence for or against the payment.
+        let canonical = self
+            .call(
+                network,
+                "eth_getBlockByNumber",
+                json!([format!("0x{block:x}"), false]),
+            )
+            .await?;
+        if quantity(&canonical["number"]) != Some(block)
+            || hex_field(&canonical["hash"], 32).as_deref() != Some(hash)
+        {
+            return Err(error("Receipt block is not canonical according to the RPC"));
+        }
+        Ok(())
+    }
+
     pub(crate) async fn check_reported(
         &self,
         payment: &SettlementReconciliation,
@@ -185,21 +207,8 @@ impl ChainRpc {
         if block > through {
             return Ok(None);
         }
-        // A stale receipt from a fork is not evidence for or against the payment.
-        let canonical = self
-            .call(
-                &payment.network,
-                "eth_getBlockByNumber",
-                json!([format!("0x{block:x}"), false]),
-            )
+        self.check_canonical_block(&payment.network, block, &hash)
             .await?;
-        if quantity(&canonical["number"]) != Some(block)
-            || hex_field(&canonical["hash"], 32).as_deref() != Some(hash.as_str())
-        {
-            return Err(error(
-                "Reported receipt block is not canonical according to the RPC",
-            ));
-        }
         let state = match quantity(&receipt["status"]) {
             Some(1) => receipt_state(&receipt, payment, None)?,
             Some(0) if receipt["logs"].as_array().is_some_and(Vec::is_empty) => "transfer_mismatch",
@@ -270,6 +279,8 @@ impl ChainRpc {
         {
             return Err(error("Authorization receipt did not match the event"));
         }
+        self.check_canonical_block(&payment.network, block, &hash)
+            .await?;
         let state = receipt_state(&receipt, payment, Some((index, is_canceled)))?;
         Ok(ScanResult::Resolved { state, transaction })
     }
@@ -459,7 +470,8 @@ mod tests {
     }
 
     async fn mock_rpc_payloads(events: Value, receipt: Value) -> String {
-        mock_rpc_with_block(Some(events), receipt, "0x130", Value::Null).await
+        let block = json!({ "number": receipt["blockNumber"], "hash": receipt["blockHash"] });
+        mock_rpc_with_block(Some(events), receipt, "0x130", block).await
     }
 
     async fn mock_rpc_with_block(
@@ -558,6 +570,38 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[tokio::test]
+    async fn nonce_scan_requires_a_canonical_block_before_resolving() {
+        let (events, receipt) = payloads(false);
+        let block = json!({ "number": receipt["blockNumber"], "hash": receipt["blockHash"] });
+        let stale = json!({ "number": receipt["blockNumber"], "hash": format!("0x{:064x}", 0xef) });
+        let wrong_height = json!({ "number": "0x112", "hash": receipt["blockHash"] });
+
+        for inconsistent_block in [stale, wrong_height, Value::Null] {
+            let url = mock_rpc_with_block(
+                Some(events.clone()),
+                receipt.clone(),
+                "0x130",
+                inconsistent_block,
+            )
+            .await;
+            let rpc = ChainRpc::new(&url, &url).unwrap();
+            let result = rpc.scan(&payment(), 0).await;
+            assert!(result.is_err(), "unexpected scan result: {result:?}");
+        }
+
+        let tx = receipt["transactionHash"].as_str().unwrap().to_owned();
+        let url = mock_rpc_with_block(Some(events), receipt, "0x130", block).await;
+        let rpc = ChainRpc::new(&url, &url).unwrap();
+        assert_eq!(
+            rpc.scan(&payment(), 0).await.unwrap(),
+            ScanResult::Resolved {
+                state: "confirmed",
+                transaction: tx
+            },
+        );
     }
 
     #[tokio::test]
@@ -701,5 +745,119 @@ mod tests {
             result.is_err(),
             "overflowing adjacent log index confirmed: {result:?}"
         );
+    }
+
+    fn random_json(rng: &mut crate::test_util::Rng) -> Value {
+        match rng.below(7) {
+            0 => Value::Null,
+            1 => json!(rng.chance(2)),
+            2 => json!(rng.next_u64()),
+            3 => json!(format!("0x{:x}", rng.next_u64())),
+            4 => json!(rng.hostile_string(80)),
+            5 => json!([]),
+            _ => json!({}),
+        }
+    }
+
+    /// Damage one field of a valid receipt at a time: parsing must never
+    /// panic, and "confirmed" must keep requiring the exact transfer.
+    #[test]
+    fn damaged_receipts_never_confirm_a_different_transfer() {
+        let payment = payment();
+        let (_, valid) = payloads(false);
+        let check = |receipt: &Value| receipt_state(receipt, &payment, Some((1, false)));
+        assert_eq!(check(&valid).unwrap(), "confirmed");
+
+        let mut rng = crate::test_util::Rng::new(0x4ece);
+        const FIELDS: [&str; 7] = [
+            "address",
+            "topics",
+            "data",
+            "removed",
+            "logIndex",
+            "blockHash",
+            "transactionHash",
+        ];
+        for _ in 0..20_000 {
+            let mut receipt = valid.clone();
+            let log = rng.index(2);
+            let field = FIELDS[rng.index(FIELDS.len())];
+            receipt["logs"][log][field] = random_json(&mut rng);
+            let verdict = check(&receipt);
+            // These fields identify the money movement: no other value passes.
+            if log == 1 && ["address", "topics", "data"].contains(&field) {
+                assert_ne!(verdict.ok(), Some("confirmed"), "{field}: {receipt}");
+            }
+        }
+        for _ in 0..2000 {
+            let mut receipt = valid.clone();
+            receipt["logs"] = random_json(&mut rng);
+            assert!(check(&receipt).is_err(), "{receipt}");
+        }
+    }
+
+    #[test]
+    fn rpc_scalars_agree_with_a_strict_reference() {
+        let mut rng = crate::test_util::Rng::new(0x4e8);
+        let alphabet: Vec<char> = "0019afAFgx+- ".chars().collect();
+        for _ in 0..30_000 {
+            let len = rng.index(20);
+            let digits = rng.string_from(&alphabet, len);
+            let text = format!("0x{digits}");
+            let hex = !digits.is_empty() && digits.chars().all(|c| c.is_ascii_hexdigit());
+            // JSON-RPC quantities carry no leading zeros and must fit in i64.
+            let expected = (hex && (digits == "0" || !digits.starts_with('0')))
+                .then(|| u128::from_str_radix(&digits, 16).ok())
+                .flatten()
+                .and_then(|n| i64::try_from(n).ok());
+            assert_eq!(quantity(&json!(text)), expected, "{text:?}");
+
+            let bytes = len / 2;
+            let exact = digits.len() == bytes * 2 && digits.chars().all(|c| c.is_ascii_hexdigit());
+            assert_eq!(
+                normalized_hex(&text, bytes),
+                exact.then(|| text.to_ascii_lowercase()),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hostile_rpc_answers_are_errors_not_resolutions() {
+        use std::sync::{Arc, Mutex};
+
+        let body = Arc::new(Mutex::new(String::new()));
+        let served = Arc::clone(&body);
+        let router = Router::new().route(
+            "/",
+            post(move || {
+                let reply = served.lock().unwrap().clone();
+                async move { reply }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let rpc = ChainRpc::new(&url, &url).unwrap();
+
+        let mut replies = vec![
+            String::new(),
+            "null".into(),
+            "[]".into(),
+            "{}".into(),
+            "[".repeat(100_000),
+            "x".repeat(MAX_RPC_BODY + 1),
+            r#"{"jsonrpc":"1.0","id":1,"result":"0x940"}"#.into(),
+            r#"{"jsonrpc":"2.0","id":2,"result":"0x940"}"#.into(),
+            r#"{"jsonrpc":"2.0","id":1,"error":{},"result":"0x940"}"#.into(),
+            r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#.into(),
+        ];
+        let mut rng = crate::test_util::Rng::new(0x49c);
+        replies.extend((0..200).map(|_| rng.hostile_string(60)));
+        for reply in replies {
+            body.lock().unwrap().clone_from(&reply);
+            let outcome = rpc.scan(&payment(), 1).await;
+            assert!(outcome.is_err(), "{reply:.80}");
+        }
     }
 }

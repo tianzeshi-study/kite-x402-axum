@@ -1,6 +1,8 @@
 //! HTTP delivery of webhooks: signing, retry scheduling, redirects and
 //! error hygiene, against a real local receiver.
 
+mod common;
+
 use std::{
     collections::HashSet,
     sync::{Arc, Mutex},
@@ -491,4 +493,51 @@ async fn worker_delivers_to_healthy_target_while_slow_target_is_busy() {
         .await
         .expect("worker stops on shutdown")
         .unwrap();
+}
+
+/// A facilitator that pads the fields it echoes is still talking about one
+/// payment, and a receiver joining the webhook on `payer` or `tx_hash` needs
+/// the spelling the journal and `PAYMENT-RESPONSE` use.
+#[tokio::test]
+async fn a_padded_settlement_reaches_the_receiver_without_its_padding() {
+    use common::{AppOptions, Mocks, Reply, PAYER, TX_HASH};
+    use kite_x402_axum::kite::KITE_TESTNET;
+    use serde_json::json;
+
+    let mocks = Mocks::start().await;
+    mocks.facilitator.set_settle(Reply::Json(json!({
+        "success": true,
+        "transaction": format!("  {TX_HASH}  "),
+        "network": format!("  {}  ", KITE_TESTNET.network),
+        "payer": format!("  {PAYER}  "),
+    })));
+    let (url, rx) = receiver(&[]).await;
+    let webhooks = Arc::new(dispatcher(&url, None, 1));
+    let app = mocks.app_with(&AppOptions {
+        webhooks: Some(Arc::clone(&webhooks)),
+        ..AppOptions::default()
+    });
+
+    let resp = common::pay_get(&app, "/v1/forecast").await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let receipt: serde_json::Value = common::header_json(resp.headers(), "PAYMENT-RESPONSE");
+    // The receipt itself is echoed as the facilitator sent it — only the
+    // transaction hash is normalized there, because a client has to be able to
+    // look the payment up. The webhook is the other direction, and that is where
+    // a joined-on field must already be the canonical spelling.
+    assert_eq!(receipt["transaction"], TX_HASH);
+    assert_eq!(receipt["payer"], format!("  {PAYER}  "));
+
+    let record = webhooks
+        .deliver_next_at(&client(), T0)
+        .await
+        .expect("the settlement should have queued one event");
+    assert_eq!(record.status, DeliveryStatus::Delivered);
+
+    let seen = rx.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let event: serde_json::Value = serde_json::from_slice(&seen[0].1).unwrap();
+    assert_eq!(event["event_type"], "payment_settled");
+    assert_eq!(event["payer"], PAYER);
+    assert_eq!(event["tx_hash"], TX_HASH);
 }

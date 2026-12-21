@@ -87,11 +87,18 @@ def example_target(endpoint):
             name = placeholder[1]
             names.add(name)
             value = params.get(name)
-            if value is None or value in {".", ".."} or "/" in value or "\\" in value:
+            # An empty value is not usable: the price lookup canonicalizes the
+            # request path by dropping empty segments, so `/v1/reports/` would
+            # be priced as `/v1/reports` — a different route — and the probe
+            # would report a quote mismatch that points at the wrong cause.
+            if not value or value in {".", ".."} or "/" in value or "\\" in value:
                 raise ManifestError(f"{path} needs a usable example_request.path_params.{name}")
             segment = quote(value, safe="")
         elif "{" in segment or "}" in segment:
             raise ManifestError(f"invalid placeholder segment {segment!r} in {path}")
+        # Match the service's is_paid_path check without recursively decoding.
+        elif segment.replace("%2e", ".").replace("%2E", ".") in {".", ".."}:
+            raise ManifestError(f"invalid dot segment {segment!r}")
         segments.append(segment)
     if params.keys() != names:
         raise ManifestError(f"example_request.path_params must match the placeholders in {path}")
@@ -126,8 +133,38 @@ def load_manifest(path, validator):
     return manifest, keys, probes
 
 
+def check_price_path_conflicts(endpoints):
+    # Match canonical_price_path: decode only RFC 3986 unreserved bytes.
+    def canonical_escape(match):
+        char = chr(int(match[1], 16))
+        if char.isascii() and (char.isalnum() or char in "-._~"):
+            return char
+        return match[0].upper()
+
+    exact = {}
+    templates = {}
+    for endpoint in endpoints:
+        method, path = endpoint["method"], endpoint["path"]
+        segments = tuple(
+            None if PLACEHOLDER.fullmatch(part) else re.sub(r"%([0-9a-fA-F]{2})", canonical_escape, part)
+            for part in path.split("/") if part
+        )
+        if None not in segments:
+            key = (method, segments)
+            if key in exact:
+                raise ManifestError(f"{method} {path} duplicates earlier exact route {exact[key]}")
+            exact[key] = path
+            continue  # Exact routes take priority and may match a template.
+        earlier = templates.setdefault((method, len(segments)), [])
+        for other_path, other_segments in earlier:
+            if all(a is None or b is None or a == b for a, b in zip(segments, other_segments)):
+                raise ManifestError(f"{method} {path} overlaps earlier template {other_path}")
+        earlier.append((path, segments))
+
+
 def generate_payment_env(path, validator):
     manifest, _, _ = load_manifest(path, validator)
+    check_price_path_conflicts(manifest["endpoints"])
     rules = [
         {
             "method": endpoint["method"],
@@ -150,6 +187,12 @@ def generate_payment_env(path, validator):
     ))
 
 
+def dotenv_line(original):
+    # The parser includes preceding blank lines in each binding's source span.
+    leading = len(original.string) - len(original.string.lstrip())
+    return original.line + original.string.count("\n", 0, leading)
+
+
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
@@ -158,23 +201,34 @@ def load_pricing(path, manifest_routes):
     # validator must not use a different value than the service's dotenv loader.
     with path.open(encoding="utf-8") as stream:
         for binding in parse_stream(stream):
+            if binding.error:
+                line = dotenv_line(binding.original)
+                raise ManifestError(f"invalid dotenv syntax at line {line} in {path.name}")
             if binding.key not in PRICING_ENV or binding.value is None:
                 continue
             if binding.key in env:
-                original = binding.original
-                leading = len(original.string) - len(original.string.lstrip())
-                line = original.line + original.string.count("\n", 0, leading)
+                line = dotenv_line(binding.original)
                 raise ManifestError(f"duplicate {binding.key} assignment at line {line} in {path.name}")
             env[binding.key] = binding.value
     if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
         raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
-    rules = json.loads(env.get("ROUTE_PRICES_USD", "[]"))
+    try:
+        rules = json.loads(env.get("ROUTE_PRICES_USD", "[]"))
+    except RecursionError:
+        raise ManifestError("ROUTE_PRICES_USD JSON is nested too deeply") from None
+    except json.JSONDecodeError as error:
+        raise ManifestError(
+            f"ROUTE_PRICES_USD contains invalid JSON at line {error.lineno}, column {error.colno}"
+        ) from None
     if not isinstance(rules, list):
         raise ManifestError("ROUTE_PRICES_USD must be a JSON array")
     configured_routes = set()
     for index, rule in enumerate(rules, start=1):
-        if not isinstance(rule, dict) or not all(isinstance(rule.get(key), str) for key in ("method", "path")):
-            raise ManifestError("each ROUTE_PRICES_USD rule needs a method and path")
+        if not isinstance(rule, dict):
+            raise ManifestError(f"ROUTE_PRICES_USD rule {index} must be an object")
+        for key in ("method", "path"):
+            if not isinstance(rule.get(key), str):
+                raise ManifestError(f"ROUTE_PRICES_USD rule {index} needs a string {key}")
         route = (rule["method"], rule["path"])
         if route in configured_routes:
             raise ManifestError(f"ROUTE_PRICES_USD rule {index} duplicates {route[0]} {route[1]}")
@@ -196,12 +250,21 @@ def request(port, method, target):
         connection.close()
 
 
+def unique_response_fields(pairs):
+    # Do not let a matching last value hide a conflicting quote or route.
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
 def check_quote(status, header, expected):
     if status != 402:
         raise ManifestError(f"expected HTTP 402, got {status}")
     try:
-        challenge = json.loads(base64.b64decode(header or "", validate=True))
-    except ValueError:
+        body = base64.b64decode(header or "", validate=True)
+        challenge = json.loads(body, object_pairs_hook=unique_response_fields)
+    except (ValueError, RecursionError):
         raise ManifestError("missing or malformed PAYMENT-REQUIRED header") from None
     check_quote_payload(challenge, expected)
 
@@ -301,7 +364,7 @@ def fetch_deployed_json(origin, target, endpoint):
     if len(body) > MAX_RESPONSE_BYTES:
         raise ManifestError(f"{endpoint} response exceeds 256 KiB")
     try:
-        return json.loads(body)
+        return json.loads(body, object_pairs_hook=unique_response_fields)
     except (ValueError, RecursionError):
         raise ManifestError(f"{endpoint} endpoint returned invalid JSON") from None
 

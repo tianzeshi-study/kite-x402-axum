@@ -12,7 +12,11 @@ provide a public HTTPS `base_url` for `testnet` or `live` entries. Keep
 credentials and deployment secrets out of the example configuration.
 
 `ROUTE_PRICES_REQUIRE_MATCH=true` makes the proxy expose only the routes in
-`ROUTE_PRICES_USD`. The route list must match the manifest exactly. For each
+`ROUTE_PRICES_USD`. The checker reports malformed dotenv lines in
+`.env.example` by line number, without printing their contents. For
+`ROUTE_PRICES_USD`, it reports JSON syntax errors by line and column within the
+value and identifies the rule number if an entry has an invalid shape. The
+route list must match the manifest exactly. For each
 route, the checker sends an unpaid request using its method, path and example
 query. It compares the `402` challenge's payment options in order, including
 scheme, network, asset address, atomic amount and recipient. Example headers
@@ -26,7 +30,8 @@ order, as `{network: 'eip155:2366', price_usd: '0.002'}` entries. Omitting the
 field declares a single payment option. For a route template like
 `/v1/reports/{id}`, set `example_request.path_params.id` to a string such as
 `"42"`. Both fields extend the upstream schema for Axum. The Open-Meteo example
-uses the upstream-compatible fields only.
+uses the upstream-compatible fields only. As in the Axum router, literal path
+segments must not be `.` or `..`, including percent-encoded forms like `.%2E`.
 
 Generate the Axum payment settings after editing a manifest:
 

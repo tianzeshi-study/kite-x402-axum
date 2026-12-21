@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::{
     body::{to_bytes, Body},
     extract::{NestedPath, Request, State},
-    http::StatusCode,
+    http::{header, Method, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
@@ -348,9 +348,34 @@ pub async fn proxy(State(cfg): State<Arc<UpstreamConfig>>, req: Request) -> Resp
             .iter()
             .filter_map(|v| v.to_str().ok()),
     );
+    // On HEAD, Content-Length describes the corresponding GET, not the empty body.
+    let keep_head_length = parts.method == Method::HEAD
+        && !status.is_informational()
+        && status != StatusCode::NO_CONTENT;
     for (name, value) in upstream_response.headers().iter() {
         let lower = name.as_str().to_ascii_lowercase();
-        if HOP_BY_HOP.contains(&lower.as_str()) || response_options.contains(&lower) {
+        if response_options.contains(&lower) {
+            continue;
+        }
+        if name == header::CONTENT_LENGTH {
+            if keep_head_length
+                && !upstream_response
+                    .headers()
+                    .contains_key(header::TRANSFER_ENCODING)
+                && upstream_response
+                    .headers()
+                    .get_all(header::CONTENT_LENGTH)
+                    .iter()
+                    .nth(1)
+                    .is_none()
+                && !value.is_empty()
+                && value.as_bytes().iter().all(u8::is_ascii_digit)
+            {
+                builder = builder.header(header::CONTENT_LENGTH, value);
+            }
+            continue;
+        }
+        if HOP_BY_HOP.contains(&lower.as_str()) {
             continue;
         }
         if let (Ok(hn), Ok(hv)) = (
@@ -597,5 +622,32 @@ mod tests {
             .unwrap();
         let resp = app(cfg("")).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY); // reached the (refused) upstream
+    }
+
+    #[test]
+    fn random_paths_follow_the_prefix_and_dot_segment_rules() {
+        let mut rng = crate::test_util::Rng::new(0xd07);
+        let atoms = ["/", "\\", ".", "%2e", "%2E", "v1", "a", "?", "%2f", "%252e"];
+        for _ in 0..30_000 {
+            let tail: String = (0..rng.below(7))
+                .map(|_| atoms[rng.index(atoms.len())])
+                .collect();
+            let input = format!("/{tail}");
+
+            let path = input.split('?').next().unwrap();
+            let dotted = path
+                .replace("%2e", ".")
+                .replace("%2E", ".")
+                .replace('\\', "/")
+                .split('/')
+                .any(|segment| segment == "." || segment == "..");
+            assert_eq!(has_dot_segment(&input), dotted, "{input:?}");
+
+            // `/v1` is removed only when it is a whole first segment.
+            let stripped = strip_v1_prefix(&input);
+            let whole = input == "/v1" || input.starts_with("/v1/") || input.starts_with("/v1?");
+            let expected = if whole { &input[3..] } else { input.as_str() };
+            assert_eq!(stripped, expected, "{input:?}");
+        }
     }
 }

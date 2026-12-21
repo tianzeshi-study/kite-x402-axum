@@ -84,3 +84,33 @@ fn native_ipv6_is_not_treated_as_ipv4() {
     assert_eq!(firewall.evaluate(&loopback_v6), IpFilterAction::Deny);
     assert!(!FirewallRule::Exact(Ipv4Addr::LOCALHOST.into()).matches(&loopback_v6));
 }
+
+/// Deny rules are evaluated before allow rules, so a matching allow rule cannot
+/// re-admit a blocked address. `IpFirewallConfig::allow_rules` documented the
+/// opposite ("takes precedence over denylist when present"), which is the
+/// dangerous direction to misread: an operator carving a blocked host back in
+/// with a narrow allow entry would rely on a rule that never runs.
+#[test]
+fn deny_rules_win_over_allow_rules_in_either_order() {
+    let blocked: IpAddr = Ipv4Addr::new(10, 0, 0, 7).into();
+    let allowed: IpAddr = Ipv4Addr::new(10, 0, 0, 8).into();
+    // One subnet allow rule matches both hosts; one exact deny carves out one.
+    let subnet = FirewallRule::subnet_v4(Ipv4Addr::new(10, 0, 0, 0), 24);
+    let carve_out = FirewallRule::Exact(blocked);
+
+    let deny_first = IpFirewall::new(IpFirewallConfig {
+        deny_rules: vec![carve_out.clone()],
+        allow_rules: vec![subnet.clone()],
+        ..Default::default()
+    });
+    let allow_first = IpFirewall::new(IpFirewallConfig {
+        allow_rules: vec![subnet],
+        deny_rules: vec![carve_out],
+        ..Default::default()
+    });
+
+    for firewall in [&deny_first, &allow_first] {
+        assert_eq!(firewall.evaluate(&blocked), IpFilterAction::Deny);
+        assert_eq!(firewall.evaluate(&allowed), IpFilterAction::Allow);
+    }
+}

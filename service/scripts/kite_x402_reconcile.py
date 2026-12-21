@@ -2,6 +2,7 @@
 """Inspect an existing Kite EIP-3009 payment using read-only RPC calls."""
 
 import argparse
+import codecs
 import json
 import re
 import sys
@@ -16,6 +17,11 @@ NETWORKS = {
 }
 DEFAULT_RPC_TIMEOUT = 10
 MAX_RPC_BODY = 1024 * 1024
+MAX_PAYMENT_EVENT_BYTES = 1024
+PAYMENT_EVENT_FIELDS = {
+    "network": "network", "asset": "asset", "payer": "payer",
+    "payTo": "pay_to", "nonce": "nonce", "amount": "amount",
+}
 AUTHORIZATION_STATE = "0xe94a0102"
 AUTHORIZATION_USED = "0x98de503528ee59b575ef0c0a2576a82497bfc029a5685b209e9ec333479b10a5"
 AUTHORIZATION_CANCELED = "0x1cdd46ff242716cdaa72d159d339a485b3438398348d68f09d7c8c0a59353d81"
@@ -42,6 +48,13 @@ def quantity(value, method):
     return int(value, 16)
 
 
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
 def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
     try:
         with http.post(
@@ -60,7 +73,7 @@ def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
                     raise QueryError(f"{method} response exceeded its size limit")
                 body.extend(chunk)
             # 完整读取后才解释RPC结果；截断、超时或超限都不能成为付款确认依据。
-            message = json.loads(body)
+            message = json.loads(body, object_pairs_hook=unique_fields)
     except (requests.RequestException, ValueError, RecursionError) as error:
         raise QueryError(f"{method} request failed ({type(error).__name__})") from None
     if (
@@ -189,9 +202,8 @@ def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
     ):
         raise QueryError("authorization event does not match the receipt")
     result["transaction"] = transaction
-    if was_canceled:
-        result["status"] = "canceled"
-    elif index + 1 < len(logs):
+    outcome = "canceled" if was_canceled else None
+    if not was_canceled and index + 1 < len(logs):
         # Kite 代币紧接授权事件记录对应转账，以此区分同一笔交易中的多笔付款。
         following = logs[index + 1]
         if token_event(following, args.asset, transfer) and hex_field(following.get("data"), 32) == amount:
@@ -200,18 +212,69 @@ def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
                 quantity(following["logIndex"], "receipt log") != quantity(logs[index]["logIndex"], "receipt log") + 1
             ):
                 raise QueryError("receipt transfer log index is not adjacent to the authorization log")
-            result["status"] = "confirmed"
+            outcome = "confirmed"
+    if outcome is not None:
+        canonical = call("eth_getBlockByNumber", hex(receipt_block), False)
+        if canonical is None:
+            return result
+        if not isinstance(canonical, dict):
+            raise QueryError("eth_getBlockByNumber returned an invalid block")
+        canonical_hash = hex_field(canonical.get("hash"), 32)
+        if quantity(canonical.get("number"), "eth_getBlockByNumber") != receipt_block or canonical_hash is None:
+            raise QueryError("eth_getBlockByNumber returned an invalid block")
+        if canonical_hash == receipt_hash:
+            result["status"] = outcome
     return result
+
+
+def _read_payment_event_line(stream):
+    prefix = stream.readline(2)
+    if prefix in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+        newline = b"\n\x00" if prefix == codecs.BOM_UTF16_LE else b"\x00\n"
+        line = bytearray(prefix)
+        # UTF-16 的换行占两个字节，须按代码单元读取，避免截断首行。
+        while len(line) <= MAX_PAYMENT_EVENT_BYTES:
+            unit = stream.read(2)
+            line.extend(unit)
+            if len(unit) < 2 or unit == newline:
+                break
+        return line
+    if prefix.endswith(b"\n"):
+        return prefix
+    return prefix + stream.readline(MAX_PAYMENT_EVENT_BYTES + 1 - len(prefix))
+
+
+def load_payment_event(path):
+    if path == "-":
+        line = _read_payment_event_line(sys.stdin.buffer)
+    else:
+        with open(path, "rb") as file:
+            line = _read_payment_event_line(file)
+    if len(line) > MAX_PAYMENT_EVENT_BYTES:
+        raise ValueError
+    event = json.loads(line, object_pairs_hook=unique_fields)
+    if (
+        not isinstance(event, dict)
+        or event.keys() != PAYMENT_EVENT_FIELDS.keys() | {"event"}
+        or event["event"] != "authorization_prepared"
+        or any(not isinstance(event[field], str) for field in PAYMENT_EVENT_FIELDS)
+        or re.fullmatch(r"[0-9]{1,78}", event["amount"]) is None
+    ):
+        raise ValueError
+    fields = {argument: event[field] for field, argument in PAYMENT_EVENT_FIELDS.items()}
+    fields["amount"] = int(fields["amount"])
+    return fields
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--network", required=True, choices=NETWORKS)
-    parser.add_argument("--asset", required=True, help="Kite token contract address")
-    parser.add_argument("--payer", required=True)
-    parser.add_argument("--pay-to", required=True)
-    parser.add_argument("--nonce", required=True)
-    parser.add_argument("--amount", type=int, required=True, help="Expected amount in atomic token units")
+    parser.add_argument("--network", choices=NETWORKS)
+    parser.add_argument("--asset", help="Kite token contract address")
+    parser.add_argument("--payer")
+    parser.add_argument("--pay-to")
+    parser.add_argument("--nonce")
+    parser.add_argument("--amount", type=int, help="Expected amount in atomic token units")
+    parser.add_argument("--payment-event", metavar="FILE", help="read the first authorization event from FILE (or - for stdin)")
     parser.add_argument("--transaction", help="Known transaction hash to look up directly")
     parser.add_argument("--rpc-url", help="Override the RPC endpoint for the selected network")
     parser.add_argument(
@@ -220,6 +283,22 @@ def main(argv=None):
     )
     parser.add_argument("--blocks", type=int, default=1000, help="Recent block count to search (1–10000, default 1000)")
     args = parser.parse_args(argv)
+    identity_fields = PAYMENT_EVENT_FIELDS.values()
+    if args.payment_event is not None:
+        if any(getattr(args, field) is not None for field in identity_fields):
+            parser.error("--payment-event cannot be combined with explicit authorization fields")
+        try:
+            identity = load_payment_event(args.payment_event)
+        except (OSError, ValueError, RecursionError):
+            parser.error("--payment-event must start with a valid authorization_prepared JSON event")
+        for field, value in identity.items():
+            setattr(args, field, value)
+    else:
+        missing = [f"--{field.replace('_', '-')}" for field in identity_fields if getattr(args, field) is None]
+        if missing:
+            parser.error(f"the following arguments are required: {', '.join(missing)}")
+    if args.network not in NETWORKS:
+        parser.error("the authorization network must be a supported Kite network")
     for field, size in (("asset", 20), ("payer", 20), ("pay_to", 20), ("nonce", 32), ("transaction", 32)):
         value = getattr(args, field)
         if value is not None:

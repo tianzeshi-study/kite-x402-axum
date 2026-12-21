@@ -119,6 +119,21 @@ The switch accepts only `true` or `false` and defaults to `false`. Enabling it
 with an empty or unset rule list fails at startup. Use it to limit the proxy's
 published routes and keep upstream authorization for user-specific permissions.
 
+To tell buyers what a route returns before they pay, add a `description` and
+`mime_type` to its rule:
+
+```dotenv
+ROUTE_PRICES_USD='[{"method":"GET","path":"/v1/reports/{id}","price":"0.05","description":"Download the PDF report","mime_type":"application/pdf"}]'
+```
+
+These optional fields set `resource.description` and `resource.mimeType` in
+the `PAYMENT-REQUIRED` header. Omit either field to keep its default
+(`SERVICE_DESCRIPTION` or `application/json`). Descriptions must be nonblank,
+at most 500 UTF-8 bytes, and free of control characters. Use a concrete media
+type such as `application/pdf` or `text/csv`, without parameters or wildcards.
+This is metadata for buyers; the paid response still uses the upstream
+response's content type.
+
 Use `extra_payment_options` in a rule to set the alternatives for that route.
 Omit the field to inherit `EXTRA_PAYMENT_OPTIONS`, use `[]` to offer only the
 primary option, or provide an array of `{"network":"mainnet","price":"0.06"}`
@@ -330,8 +345,12 @@ even when `Content-Length` is missing, inaccurate, or describes a gzip body.
 Oversized, incomplete, and invalid responses close the response and cannot
 confirm a payment. This limit also covers the testnet smoke script's RPC
 preflight and reconciliation; it does not bound paid HTTP endpoint responses.
-RPC errors exit with code 1 and print a diagnostic to stderr. Results depend
-on the RPC's chain view and can change after a reorganization. A missing match
+Before reporting a transfer or cancellation, the Python verifier uses
+`eth_getBlockByNumber` to check that the receipt's block hash matches the RPC's
+current block at that height. A missing block or a different hash leaves the
+result as `consumed_unverified`. RPC errors exit with code 1 and print a
+diagnostic to stderr. The check reflects the RPC's current chain view; a later
+reorganization can still change the result. A missing match
 does not establish that it is safe to pay again. A confirmed transfer proves the
 payment only. It does not show whether the upstream service fulfilled the request.
 
@@ -973,9 +992,9 @@ For `settling` attempts it resumes from the saved block and checks the
 matching authorization event and transfer in the receipt. A valid facilitator
 success still releases the upstream response immediately. The worker checks
 `reported_success` attempts by their saved transaction hash, including rows
-recorded by older versions. It checks that the RPC's canonical block at that
-height matches the receipt's block hash. Both paths wait for 12 blocks after
-the receipt block before resolving an attempt.
+recorded by older versions. Both paths wait for 12 blocks after the receipt
+block and check that the RPC's canonical block at that height matches the
+receipt's block hash before resolving an attempt.
 
 Missing, shallow, or inconsistent RPC evidence leaves the attempt pending for
 retry. A sufficiently deep canonical receipt that reverted or does not prove
@@ -1092,9 +1111,10 @@ token contracts only. Use `--rpc-url` to override the network RPC or
 default; requests without the option keep their existing behavior.
 
 If the RPC is unavailable, the receipt is not yet visible, or the chain data
-does not confirm the exact transfer, the client returns an error and prints the
-existing reconciliation command. It does not send another paid request.
-Reconcile that nonce before retrying.
+does not confirm the exact transfer, the client returns an error. Use the
+reconciliation command printed with `--transaction` to look up the hash from
+the settlement receipt directly before retrying. The client does not send
+another paid request.
 
 ### Inspect a route's payment quote
 
@@ -1162,9 +1182,32 @@ python service/scripts/kite_x402_client.py --expect-quote quote.json \
 
 `--quote-json` writes one JSON object to stdout on success. With
 `--expect-quote`, the client requests a fresh quote and stops before signing
-if any of the four fields differ. The USD cap still applies. The file contains
-only the payment terms, so supply the intended request separately and use a
-quote file you have reviewed.
+if any of the four fields differ. The USD cap still applies. By default, the
+file contains only the payment terms. Supply the intended request separately
+and use a quote file you have reviewed.
+
+When a quote is approved for a specific request, add `--bind-request` to
+both the export and payment commands:
+
+```bash
+python service/scripts/kite_x402_client.py --quote-json --bind-request \
+  --url "$TARGET" --network eip155:2368 > quote.json
+python service/scripts/kite_x402_client.py --expect-quote quote.json --bind-request \
+  --url "$TARGET" --network eip155:2368 --max-usd 0.01
+```
+
+The exported `requestSha256` fingerprint covers the prepared HTTP method,
+URL including its query but excluding any fragment, and serialized body.
+An omitted body differs from explicit JSON `null`. To bind a quote without
+contacting the business endpoint, use `--read-only-quote --bind-request`
+and supply the intended `--method` and `--body`. The quote endpoint still
+receives only the method and route path.
+
+`--expect-quote` always checks the fingerprint when present and stops before
+HTTP or signing if it differs. Use `--bind-request` with it to also reject
+files without a fingerprint. Use trusted quote files, as the fingerprint is
+a consistency check, not a signature. The fresh payment terms and USD cap
+are still checked before signing.
 
 ### Read a payment result in automation
 
@@ -1193,6 +1236,36 @@ signed request was attempted, use the reconciliation command printed on
 stderr before trying again. An empty result does not mean you were not charged.
 The client sends no additional paid request in this mode. Omit
 `--payment-json` to see the usual human-readable output and response body.
+
+### Recover an uncertain payment in automation
+
+Use `--payment-events-json` for a JSON Lines stream on stdout. The client
+flushes an `authorization_prepared` event with `network`, `asset`, `amount`,
+`payer`, `payTo`, and `nonce` before sending the signed request. This event
+does not prove the request was sent or the payment settled. It omits the
+private key, signature, and request URL and body. The client emits a second
+event, `payment_completed`, with the successful payment summary only after
+the normal settlement checks and any requested on-chain verification pass.
+Diagnostics stay on stderr.
+
+```bash
+python service/scripts/kite_x402_client.py --payment-events-json \
+  --expect-quote quote.json --url "$TARGET" --network eip155:2368 \
+  --max-usd 0.01 > payment.jsonl
+
+# After the client exits, check the original authorization if the result is uncertain.
+python service/scripts/kite_x402_reconcile.py --payment-event payment.jsonl
+```
+
+`--payment-event` reads the first line from the file (or stdin with `-`).
+It accepts UTF-8 and UTF-16 with a byte-order mark, including files saved by
+Windows PowerShell 5.1 redirection. It uses the same read-only Kite RPC
+checks as the explicit reconciliation arguments. Run it after the payment
+command exits rather than piping the live stream directly: a query made
+before settlement may not see the transfer yet. An empty output means no
+authorization event was emitted. A prepared event without a completion event
+is not a reason to immediately pay again. `--payment-events-json` is separate
+from `--payment-json`, whose success-only output remains unchanged.
 
 ### Passport testnet release acceptance
 

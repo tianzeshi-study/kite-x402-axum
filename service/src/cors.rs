@@ -61,7 +61,9 @@ impl CorsConfig {
             Self::Wildcard => Some("*".to_owned()),
             Self::Origins(allowed) => {
                 let trimmed = origin.trim_end_matches('/');
-                if allowed.iter().any(|o| o == trimmed) {
+                // Browsers send the scheme and host in lowercase, whatever the
+                // operator typed. An origin has no case-sensitive component.
+                if allowed.iter().any(|o| o.eq_ignore_ascii_case(trimmed)) {
                     Some(origin.to_owned())
                 } else {
                     None
@@ -519,6 +521,47 @@ mod tests {
                     StatusCode::ACCEPTED
                 }
             );
+        }
+    }
+
+    #[test]
+    fn configured_origins_match_regardless_of_letter_case() {
+        let cors = CorsConfig::from_env(Some("HTTPS://App.Example.COM/, http://localhost:3000"));
+        assert_eq!(
+            cors.match_origin("https://app.example.com"),
+            Some("https://app.example.com".to_owned())
+        );
+        // Folding case must not widen the allowlist in any other way.
+        for other in [
+            "http://app.example.com",
+            "https://app.example.com:444",
+            "https://app.example.com.evil.test",
+            "https://evil.app.example.com",
+            "null",
+        ] {
+            assert_eq!(cors.match_origin(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn random_lists_only_ever_allow_their_own_members() {
+        let mut rng = crate::test_util::Rng::new(0xc045);
+        for _ in 0..10_000 {
+            let raw = rng.hostile_string(30);
+            let config = format!("https://a.example,{raw}");
+            let cors = CorsConfig::from_env(Some(&config));
+            let probe = rng.hostile_string(12);
+            let listed = config.split(',').any(|entry| {
+                entry
+                    .trim()
+                    .trim_end_matches('/')
+                    .eq_ignore_ascii_case(probe.trim_end_matches('/'))
+            });
+            if cors.match_origin(&probe).is_some() {
+                assert!(listed, "{config:?} allowed {probe:?}");
+            }
+            assert!(cors.match_origin("https://a.example").is_some());
+            assert!(cors.match_origin("https://b.example").is_none());
         }
     }
 }

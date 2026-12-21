@@ -94,6 +94,38 @@ class ReadOnlyQuoteTests(unittest.TestCase):
             quote_file.write_text(result.stdout, encoding="utf-8")
             self.assertEqual(load_expected_quote(quote_file), self.quote)
 
+    def test_request_binding_includes_the_intended_body_without_sending_it_to_the_quote_endpoint(self):
+        result = self.invoke("--bind-request", "--body", '{"name":"private-body"}')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        self.assert_only_quote_requested()
+        self.assertNotIn("private-body", result.stdout)
+        self.assertNotIn("private=omit", result.stdout)
+        bound = json.loads(result.stdout)
+        self.assertRegex(bound.pop("requestSha256"), r"^[0-9a-f]{64}$")
+        self.assertEqual(bound, self.quote)
+
+        quote_file = Path(self.enterContext(TemporaryDirectory())) / "quote.json"
+        quote_file.write_text(result.stdout, encoding="utf-8")
+        argv = [
+            "kite_x402_client.py", "--url", self.url, "--method", "POST",
+            "--expect-quote", str(quote_file), "--bind-request",
+        ]
+        for body, expected in (
+            ('{"name":"different-body"}', "request does not match --expect-quote"),
+            ('{"name":"private-body"}', "missing --private-key"),
+        ):
+            with (
+                self.subTest(expected=expected),
+                patch.object(sys, "argv", [*argv, "--body", body]),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(client.requests, "request") as send,
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                self.assertEqual(client.main(), 2)
+                self.assertIn(expected, errors.getvalue())
+                send.assert_not_called()
+
     def test_read_only_asset_quote_matches_the_paid_selection_and_cap(self):
         from eth_account import Account
         from test_kite_x402_client import encode_header, response
@@ -182,6 +214,20 @@ class ReadOnlyQuoteTests(unittest.TestCase):
                 result = self.invoke()
                 self.assertEqual(result.returncode, 1)
                 self.assertIn(error, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assert_only_quote_requested()
+
+    def test_duplicate_fields_are_rejected_even_when_the_last_value_matches(self):
+        body = json.dumps(self.payload).encode()
+        for field, response in (
+            ("method", body.replace(b'"method":', b'"method":"GET","method":')),
+            ("amount", body.replace(b'"amount":', b'"amount":"9","amount":')),
+        ):
+            with self.subTest(field=field):
+                self.raw_body = response
+                result = self.invoke()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("invalid JSON", result.stderr)
                 self.assertEqual(result.stdout, "")
                 self.assert_only_quote_requested()
 

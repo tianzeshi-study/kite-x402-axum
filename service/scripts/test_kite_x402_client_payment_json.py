@@ -104,6 +104,17 @@ class ClientPaymentJsonTests(unittest.TestCase):
             "nonce": NONCE,
         })
 
+    def test_summary_accepts_matching_receipt_fields_with_surrounding_whitespace(self):
+        for fields in ({"network": f" \t{NETWORK}\n"}, {"payer": f" \t{PAYER}\n"}):
+            with self.subTest(fields=fields):
+                reply = response(200, {**RECEIPT, **fields})
+                status, out, _ = self.invoke(self.challenge, reply)
+                self.assertEqual(status, 0)
+                summary = json.loads(out)
+                self.assertEqual(summary["transaction"], TRANSACTION)
+                self.assertEqual(summary["network"], NETWORK)
+                self.assertEqual(summary["payer"], PAYER)
+
     def test_failures_after_signing_leave_stdout_empty_and_keep_recovery(self):
         for reply in (
             response(500),

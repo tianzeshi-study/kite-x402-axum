@@ -273,6 +273,23 @@ impl IdempotencyCache {
             }
         }
 
+        if !self.make_room(&mut entries, now) {
+            return TryAcquire::CapacityBusy;
+        }
+
+        let generation = Arc::new(());
+        entries.insert(
+            key.to_owned(),
+            Entry::InProgress {
+                started_at: now,
+                generation: Arc::clone(&generation),
+            },
+        );
+        TryAcquire::Acquired(generation)
+    }
+
+    /// Frees one slot. Returns `false` when every slot holds a live lease.
+    fn make_room(&self, entries: &mut HashMap<String, Entry>, now: Instant) -> bool {
         // Clean up expired entries if reaching capacity limit
         if entries.len() >= self.config.max_entries {
             entries.retain(|_, entry| entry.is_live(now, &self.config));
@@ -297,20 +314,11 @@ impl IdempotencyCache {
                 .min_by_key(|(_, entry)| entry.timestamp())
                 .map(|(key, _)| key.clone());
             let Some(oldest_completed) = oldest_completed else {
-                return TryAcquire::CapacityBusy;
+                return false;
             };
             entries.remove(&oldest_completed);
         }
-
-        let generation = Arc::new(());
-        entries.insert(
-            key.to_owned(),
-            Entry::InProgress {
-                started_at: now,
-                generation: Arc::clone(&generation),
-            },
-        );
-        TryAcquire::Acquired(generation)
+        true
     }
 
     /// Removes `key`'s lease only if `generation` still identifies its holder.
@@ -367,6 +375,11 @@ impl IdempotencyCache {
     /// `in_progress_timeout`.
     pub fn complete(&self, key: &str, status: u16, headers: Vec<(String, String)>, body: Vec<u8>) {
         let mut entries = self.entries.lock().expect("idempotency cache poisoned");
+        // A key that was never acquired (or was evicted) needs its own slot.
+        // When all slots are in flight the response is not cached.
+        if !entries.contains_key(key) && !self.make_room(&mut entries, Instant::now()) {
+            return;
+        }
         entries.insert(
             key.to_owned(),
             Entry::Completed {
@@ -515,5 +528,98 @@ mod tests {
         // "a" is gone, and what remains are two live leases, so a fresh
         // acquire is refused rather than served from a resurrected cache.
         assert_eq!(cache.acquire("a"), AcquireResult::CapacityBusy);
+    }
+
+    #[test]
+    fn random_operations_never_exceed_the_capacity() {
+        let mut rng = crate::test_util::Rng::new(0x1de0);
+        for max_entries in 1..=4 {
+            let cache = IdempotencyCache::with_config(IdempotencyConfig {
+                max_entries,
+                ..IdempotencyConfig::default()
+            });
+            for step in 0..3000 {
+                let key = format!("key-{}", rng.below(12));
+                match rng.below(3) {
+                    0 => {
+                        let _ = cache.acquire(&key);
+                    }
+                    1 => cache.complete(&key, 200, Vec::new(), Vec::new()),
+                    _ => cache.release(&key),
+                }
+                assert!(cache.len() <= max_entries, "step {step}: {}", cache.len());
+            }
+        }
+    }
+
+    #[test]
+    fn complete_for_an_unknown_key_never_evicts_a_live_lease() {
+        // The randomized test above reaches this branch only by luck; pin it.
+        // Every slot holds a live execution lease, so a response for a key that
+        // never acquired one has no slot: it must be dropped, not bought by
+        // evicting a lease (which would let the same payment run twice).
+        let cache = IdempotencyCache::with_config(IdempotencyConfig {
+            max_entries: 2,
+            ..IdempotencyConfig::default()
+        });
+        assert_eq!(cache.acquire("a"), AcquireResult::Acquired);
+        assert_eq!(cache.acquire("b"), AcquireResult::Acquired);
+
+        cache.complete("never-acquired", 200, Vec::new(), b"x".to_vec());
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.acquire("a"), AcquireResult::InProgress);
+        assert_eq!(cache.acquire("b"), AcquireResult::InProgress);
+    }
+
+    #[test]
+    fn complete_for_an_unknown_key_evicts_the_oldest_cached_response() {
+        // The other branch of the same call: a slot can be bought from a live
+        // `Completed` entry, and only from the oldest one. The lease is never
+        // the thing evicted, and the response that pays for the slot is then
+        // served for its own key.
+        let cache = IdempotencyCache::with_config(IdempotencyConfig {
+            max_entries: 2,
+            ..IdempotencyConfig::default()
+        });
+        assert_eq!(cache.acquire("a"), AcquireResult::Acquired);
+        cache.complete("a", 200, Vec::new(), b"a".to_vec());
+        assert_eq!(cache.acquire("b"), AcquireResult::Acquired);
+
+        cache.complete("c", 201, Vec::new(), b"c".to_vec());
+
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.acquire("b"), AcquireResult::InProgress);
+        match cache.acquire("c") {
+            AcquireResult::Cached(response) => {
+                assert_eq!(response.status, 201);
+                assert_eq!(response.body, b"c".to_vec());
+            }
+            other => panic!("the freshly completed response was not cached: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn racing_threads_get_exactly_one_lease_per_key() {
+        let cache = IdempotencyCache::new();
+        for round in 0..200 {
+            let key = format!("payment-{round}");
+            let barrier = std::sync::Barrier::new(8);
+            let winners = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            matches!(cache.acquire(&key), AcquireResult::Acquired)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| usize::from(handle.join().unwrap()))
+                    .sum::<usize>()
+            });
+            assert_eq!(winners, 1, "round {round}");
+        }
     }
 }
