@@ -2896,6 +2896,62 @@ async fn route_prices_control_challenges_and_settlement() {
 }
 
 #[tokio::test]
+async fn route_resource_metadata_describes_the_result_in_payment_challenges() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        ("SERVICE_DESCRIPTION".into(), "Paid reports".into()),
+        (
+            "ROUTE_PRICES_USD".into(),
+            json!([
+                {"method": "GET", "path": "/v1/reports/{id}", "price": "0.05",
+                 "description": "Download the PDF report", "mime_type": "Application/PDF",
+                 "extra_payment_options": [{"network": "mainnet", "price": "0.06"}]},
+                {"method": "GET", "path": "/v1/reports/sample", "price": "0.01",
+                 "description": "View a sample report"},
+            ])
+            .to_string(),
+        ),
+    ]);
+    let svc = Service::start(env).await;
+    for (path, description, mime_type, options) in [
+        (
+            "/v1/reports/42",
+            "Download the PDF report",
+            "application/pdf",
+            2,
+        ),
+        (
+            "/v1/reports/sample",
+            "View a sample report",
+            "application/json",
+            1,
+        ),
+        ("/v1/forecast", "Paid reports", "application/json", 1),
+    ] {
+        let response = svc.get(path).await;
+        assert_eq!(response.status(), 402);
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let challenge = header_json(&response, "payment-required");
+        assert_eq!(challenge["resource"]["description"], description);
+        assert_eq!(challenge["resource"]["mimeType"], mime_type);
+        assert_eq!(challenge["accepts"].as_array().unwrap().len(), options);
+    }
+    let response = svc
+        .http
+        .get(svc.url("/v1/reports/42"))
+        .header("PAYMENT-SIGNATURE", "invalid")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 402);
+    let challenge = header_json(&response, "payment-required");
+    assert_eq!(challenge["error"], "Invalid payment signature");
+    assert_eq!(challenge["resource"]["mimeType"], "application/pdf");
+    assert!(mocks.timeline().is_empty());
+}
+
+#[tokio::test]
 async fn route_prices_apply_path_templates_to_challenges_and_settlement() {
     let mocks = Mocks::start().await;
     let mut env = Service::base_env(&mocks, free_port());
@@ -3480,7 +3536,7 @@ fn check_config_accepts_defaults_and_strict_route_overrides() {
             ("ROUTE_PRICES_REQUIRE_MATCH", "true"),
             (
                 "ROUTE_PRICES_USD",
-                r#"[{"method":"GET","path":"/v1/reports/{id}","price":"0.02","extra_payment_options":[]}]"#,
+                r#"[{"method":"GET","path":"/v1/reports/{id}","price":"0.02","extra_payment_options":[],"description":"Download the report","mime_type":"application/pdf"}]"#,
             ),
         ],
     ] {
@@ -3494,6 +3550,26 @@ fn check_config_accepts_defaults_and_strict_route_overrides() {
             String::from_utf8_lossy(&output.stdout).trim(),
             "Payment configuration is valid"
         );
+    }
+}
+
+#[test]
+fn check_config_rejects_invalid_route_resource_metadata() {
+    for (field, value) in [
+        ("description", "   ".to_owned()),
+        ("description", "line\nbreak".to_owned()),
+        ("description", "x".repeat(501)),
+        ("mime_type", "application/*".to_owned()),
+        ("mime_type", "text/plain; charset=utf-8".to_owned()),
+        ("mime_type", "not-a-media-type".to_owned()),
+    ] {
+        let mut rule = json!({"method": "GET", "path": "/v1/report", "price": "0.05"});
+        rule[field] = json!(value);
+        let rules = json!([rule]).to_string();
+        let output = check_payment_config(&[("PAY_TO", PAY_TO), ("ROUTE_PRICES_USD", &rules)]);
+        assert!(!output.status.success(), "{rule}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(&format!("rule 1 {field}")), "{error}");
     }
 }
 

@@ -8,6 +8,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Route pricing rules can describe the paid resource and its MIME type in the
+  x402 challenge, for example to advertise a PDF download.
+
 - `X402_DISCOVERY_ROUTES` lets operators list selected paid operations in
   `/.well-known/x402`. Agents can send those method and path pairs to the route
   quote endpoint.

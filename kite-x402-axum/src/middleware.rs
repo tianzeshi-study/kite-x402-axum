@@ -153,20 +153,41 @@ impl PaymentConfig {
     }
 }
 
+/// Overrides the resource MIME type advertised by the payment gate.
+///
+/// Insert this into the request extensions before the gate, for example with
+/// [`axum::Extension`]. The HTTP challenge itself remains JSON.
+#[derive(Clone, Debug)]
+pub struct ResourceMimeType(String);
+
+impl ResourceMimeType {
+    /// Creates a concrete media type from a type and subtype without parameters.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        fn valid_name(name: &str) -> bool {
+            name.as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+                && name.len() <= 127
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&byte))
+        }
+
+        let (kind, subtype) = value.split_once('/')?;
+        (valid_name(kind) && valid_name(subtype)).then(|| Self(value.to_ascii_lowercase()))
+    }
+}
+
 fn payment_required_response(
     requirements: &[PaymentRequirements],
-    resource_url: String,
-    description: String,
+    resource: ResourceInfo,
     error: Option<String>,
 ) -> Response {
     let body = PaymentRequired {
         x402_version: 2,
         error,
-        resource: ResourceInfo {
-            url: resource_url,
-            description: Some(description),
-            mime_type: Some("application/json".to_owned()),
-        },
+        resource,
         accepts: requirements.to_vec(),
     };
 
@@ -487,6 +508,21 @@ async fn payment_gate_inner(
     let log_resource_url = crate::diagnostics::url_for_log(&resource_url);
     let method = req.method().clone();
 
+    let mime_type = req.extensions().get::<ResourceMimeType>().cloned();
+    let challenge = move |error| {
+        payment_required_response(
+            options,
+            ResourceInfo {
+                url: resource_url,
+                description: Some(cfg.description.clone()),
+                mime_type: Some(
+                    mime_type.map_or_else(|| "application/json".to_owned(), |value| value.0),
+                ),
+            },
+            error,
+        )
+    };
+
     if let Some(metrics) = &cfg.metrics {
         metrics.record_request();
     }
@@ -517,7 +553,7 @@ async fn payment_gate_inner(
         if let Some(metrics) = &cfg.metrics {
             metrics.record_challenge();
         }
-        return payment_required_response(options, resource_url, cfg.description.clone(), None);
+        return challenge(None);
     };
 
     tracing::debug!(
@@ -533,12 +569,7 @@ async fn payment_gate_inner(
         if let Some(metrics) = &cfg.metrics {
             metrics.record_challenge();
         }
-        return payment_required_response(
-            options,
-            resource_url,
-            cfg.description.clone(),
-            Some("Invalid payment signature".to_owned()),
-        );
+        return challenge(Some("Invalid payment signature".to_owned()));
     };
 
     // Find which advertised option the client chose. Single-option callers
@@ -555,12 +586,7 @@ async fn payment_gate_inner(
         if let Some(metrics) = &cfg.metrics {
             metrics.record_challenge();
         }
-        return payment_required_response(
-            options,
-            resource_url,
-            cfg.description.clone(),
-            Some("No matching payment requirements".to_owned()),
-        );
+        return challenge(Some("No matching payment requirements".to_owned()));
     };
 
     if let Some(guard) = &cfg.expiration_guard {
@@ -592,12 +618,9 @@ async fn payment_gate_inner(
                 if let Some(metrics) = &cfg.metrics {
                     metrics.record_challenge();
                 }
-                return payment_required_response(
-                    options,
-                    resource_url,
-                    cfg.description.clone(),
-                    Some("Payment authorization is missing a valid time window".to_owned()),
-                );
+                return challenge(Some(
+                    "Payment authorization is missing a valid time window".to_owned(),
+                ));
             };
 
             if let Err(e) = guard.validate_now(valid_after, valid_before) {
@@ -606,12 +629,7 @@ async fn payment_gate_inner(
                     error = %e,
                     "Payment authorization rejected by expiration guard; returning 402"
                 );
-                return payment_required_response(
-                    options,
-                    resource_url,
-                    cfg.description.clone(),
-                    Some(e.to_string()),
-                );
+                return challenge(Some(e.to_string()));
             }
         }
     }
@@ -624,12 +642,9 @@ async fn payment_gate_inner(
         let details = reconciliation_details(&payload, requirements)
             .filter(|details| details.amount_atomic == requirements.amount);
         let Some(details) = details else {
-            return payment_required_response(
-                options,
-                resource_url,
-                cfg.description.clone(),
-                Some("A matching Kite EIP-3009 authorization is required".to_owned()),
-            );
+            return challenge(Some(
+                "A matching Kite EIP-3009 authorization is required".to_owned(),
+            ));
         };
         match store.reserve(&details).await {
             Ok(Some(id)) => Some(DurablePayment { store, id, details }),
@@ -661,12 +676,7 @@ async fn payment_gate_inner(
                     if let Some(metrics) = &cfg.metrics {
                         metrics.record_challenge();
                     }
-                    return payment_required_response(
-                        options,
-                        resource_url,
-                        cfg.description.clone(),
-                        Some(error.to_string()),
-                    );
+                    return challenge(Some(error.to_string()));
                 }
             }
         } else {
@@ -700,12 +710,7 @@ async fn payment_gate_inner(
                 metrics.record_verification(false);
                 metrics.record_challenge();
             }
-            return payment_required_response(
-                options,
-                resource_url,
-                cfg.description.clone(),
-                Some(format!("facilitator verify unavailable: {e}")),
-            );
+            return challenge(Some(format!("facilitator verify unavailable: {e}")));
         }
     };
 
@@ -726,12 +731,7 @@ async fn payment_gate_inner(
             metrics.record_verification(false);
             metrics.record_challenge();
         }
-        return payment_required_response(
-            options,
-            resource_url,
-            cfg.description.clone(),
-            Some(reason),
-        );
+        return challenge(Some(reason));
     }
 
     if let Some(metrics) = &cfg.metrics {
@@ -1673,8 +1673,11 @@ mod tests {
     async fn payment_required_response_has_status_headers_and_empty_body() {
         let resp = payment_required_response(
             std::slice::from_ref(&requirements()),
-            "/v1/x".into(),
-            "desc".into(),
+            ResourceInfo {
+                url: "/v1/x".into(),
+                description: Some("desc".into()),
+                mime_type: Some("application/json".into()),
+            },
             None,
         );
         assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
@@ -1700,8 +1703,11 @@ mod tests {
     fn payment_required_response_includes_the_error_when_given() {
         let resp = payment_required_response(
             std::slice::from_ref(&requirements()),
-            "/v1/x".into(),
-            "d".into(),
+            ResourceInfo {
+                url: "/v1/x".into(),
+                description: Some("d".into()),
+                mime_type: Some("application/json".into()),
+            },
             Some("because".into()),
         );
         assert_eq!(decode_header(&resp, "PAYMENT-REQUIRED")["error"], "because");
@@ -1715,8 +1721,11 @@ mod tests {
         // base64 output is always a valid header value, whatever the inputs.
         let resp = payment_required_response(
             std::slice::from_ref(&requirements()),
-            "/v1/ünï?q=\n\t\"x\"".into(),
-            "line1\nline2 — \u{1F4B8}".into(),
+            ResourceInfo {
+                url: "/v1/ünï?q=\n\t\"x\"".into(),
+                description: Some("line1\nline2 — \u{1F4B8}".into()),
+                mime_type: Some("application/json".into()),
+            },
             Some("err\r\nInjected: header".into()),
         );
         assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);

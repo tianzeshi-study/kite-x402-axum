@@ -119,6 +119,21 @@ The switch accepts only `true` or `false` and defaults to `false`. Enabling it
 with an empty or unset rule list fails at startup. Use it to limit the proxy's
 published routes and keep upstream authorization for user-specific permissions.
 
+To tell buyers what a route returns before they pay, add a `description` and
+`mime_type` to its rule:
+
+```dotenv
+ROUTE_PRICES_USD='[{"method":"GET","path":"/v1/reports/{id}","price":"0.05","description":"Download the PDF report","mime_type":"application/pdf"}]'
+```
+
+These optional fields set `resource.description` and `resource.mimeType` in
+the `PAYMENT-REQUIRED` header. Omit either field to keep its default
+(`SERVICE_DESCRIPTION` or `application/json`). Descriptions must be nonblank,
+at most 500 UTF-8 bytes, and free of control characters. Use a concrete media
+type such as `application/pdf` or `text/csv`, without parameters or wildcards.
+This is metadata for buyers; the paid response still uses the upstream
+response's content type.
+
 Use `extra_payment_options` in a rule to set the alternatives for that route.
 Omit the field to inherit `EXTRA_PAYMENT_OPTIONS`, use `[]` to offer only the
 primary option, or provide an array of `{"network":"mainnet","price":"0.06"}`
