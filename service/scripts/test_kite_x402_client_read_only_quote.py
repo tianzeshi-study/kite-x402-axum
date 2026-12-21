@@ -217,6 +217,20 @@ class ReadOnlyQuoteTests(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assert_only_quote_requested()
 
+    def test_duplicate_fields_are_rejected_even_when_the_last_value_matches(self):
+        body = json.dumps(self.payload).encode()
+        for field, response in (
+            ("method", body.replace(b'"method":', b'"method":"GET","method":')),
+            ("amount", body.replace(b'"amount":', b'"amount":"9","amount":')),
+        ):
+            with self.subTest(field=field):
+                self.raw_body = response
+                result = self.invoke()
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("invalid JSON", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assert_only_quote_requested()
+
     def test_invalid_arguments_stop_before_http(self):
         for args, kwargs in (
             (["--body", "{}"], {}),
