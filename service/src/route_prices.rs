@@ -13,7 +13,9 @@ use axum::{
 };
 use kite_x402_axum::{
     kite::kite_chain_by_name,
-    middleware::{x402_payment, x402_payment_multi, MultiPaymentConfig, PaymentConfig},
+    middleware::{
+        x402_payment, x402_payment_multi, MultiPaymentConfig, PaymentConfig, ResourceMimeType,
+    },
     payment_options::{requirements_all, PaymentOption},
     PaymentMetrics,
 };
@@ -28,6 +30,8 @@ struct Rule {
     method: String,
     path: String,
     price: String,
+    description: Option<String>,
+    mime_type: Option<String>,
     #[serde(default, deserialize_with = "deserialize_extra_options")]
     extra_payment_options: Option<Vec<ExtraOption>>,
 }
@@ -50,7 +54,14 @@ fn deserialize_extra_options<'de, D: Deserializer<'de>>(
 struct RoutePrice {
     primary: Arc<PaymentConfig>,
     extras: Option<Vec<PaymentOption>>,
+    mime_type: Option<ResourceMimeType>,
     metric_labels: Option<String>,
+}
+
+struct ResolvedPrice<'a> {
+    config: &'a Arc<PaymentConfig>,
+    extras: &'a [PaymentOption],
+    mime_type: Option<&'a ResourceMimeType>,
 }
 
 #[derive(Debug)]
@@ -158,6 +169,30 @@ impl RoutePrices {
                     .parse_price(&rule.price)
                     .map_err(|err| format!("rule {} has an invalid USD price: {err}", index + 1))?;
 
+                let description = match rule.description {
+                    Some(description)
+                        if description.trim().is_empty()
+                            || description.len() > 500
+                            || description.chars().any(char::is_control) =>
+                    {
+                        return Err(format!(
+                            "rule {} description must be nonblank, up to 500 UTF-8 bytes, and free of control characters",
+                            index + 1
+                        ));
+                    }
+                    Some(description) => description,
+                    None => default.description.clone(),
+                };
+                let mime_type = if let Some(value) = rule.mime_type {
+                    Some(ResourceMimeType::parse(&value).ok_or_else(|| {
+                        format!(
+                            "rule {} mime_type must be a concrete type/subtype without parameters",
+                            index + 1
+                        )
+                    })?)
+                } else {
+                    None
+                };
                 let extras = rule
                     .extra_payment_options
                     .map(|extras| parse_extra_options(extras, index + 1))
@@ -171,6 +206,7 @@ impl RoutePrices {
                 };
                 let primary = Arc::new(PaymentConfig {
                     price_usd: rule.price,
+                    description,
                     metrics,
                     ..default.as_ref().clone()
                 });
@@ -190,6 +226,7 @@ impl RoutePrices {
                 let price = RoutePrice {
                     primary,
                     extras,
+                    mime_type,
                     metric_labels,
                 };
                 if let Some(segments) = segments {
@@ -323,11 +360,7 @@ impl RoutePrices {
         Ok(targets)
     }
 
-    fn resolve(
-        &self,
-        method: &Method,
-        path: &str,
-    ) -> Option<(&Arc<PaymentConfig>, &[PaymentOption])> {
+    fn resolve(&self, method: &Method, path: &str) -> Option<ResolvedPrice<'_>> {
         let route = self.price_for(method, path);
         if self.require_match && route.is_none() {
             return None;
@@ -336,7 +369,11 @@ impl RoutePrices {
         let extras = route
             .and_then(|route| route.extras.as_deref())
             .unwrap_or(&self.extras);
-        Some((config, extras))
+        Some(ResolvedPrice {
+            config,
+            extras,
+            mime_type: route.and_then(|route| route.mime_type.as_ref()),
+        })
     }
 
     fn price_for(&self, method: &Method, path: &str) -> Option<&RoutePrice> {
@@ -555,7 +592,7 @@ pub(super) async fn route_quote(
     let Some(method) = target.validated_method() else {
         return invalid_quote_target();
     };
-    let Some((config, extras)) = prices.resolve(&method, &target.path) else {
+    let Some(ResolvedPrice { config, extras, .. }) = prices.resolve(&method, &target.path) else {
         return (no_store, super::not_found().await).into_response();
     };
     match requirements_all(&payment_options(config, extras), &config.pay_to) {
@@ -600,7 +637,7 @@ fn payment_options(config: &PaymentConfig, extras: &[PaymentOption]) -> Vec<Paym
 pub(super) async fn route_payment(
     State(prices): State<Arc<RoutePrices>>,
     OriginalUri(uri): OriginalUri,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     // Reject raw paths the proxy would rewrite before forwarding.
@@ -612,9 +649,17 @@ pub(super) async fn route_payment(
             .into_response();
     }
     // Match the full public path before Axum strips the /v1 prefix.
-    let Some((config, extras)) = prices.resolve(req.method(), uri.path()) else {
+    let Some(ResolvedPrice {
+        config,
+        extras,
+        mime_type,
+    }) = prices.resolve(req.method(), uri.path())
+    else {
         return super::not_found().await.into_response();
     };
+    if let Some(mime_type) = mime_type {
+        req.extensions_mut().insert(mime_type.clone());
+    }
     if extras.is_empty() {
         return x402_payment(State(Arc::clone(config)), req, next).await;
     }
