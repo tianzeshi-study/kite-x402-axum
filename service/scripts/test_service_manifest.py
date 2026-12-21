@@ -90,6 +90,30 @@ class ServiceManifestTests(unittest.TestCase):
             "PAY_TO": self.manifest["pay_to"], "KITE_NETWORK": "testnet", "ROUTE_PRICES_REQUIRE_MATCH": "true",
         })
 
+    def test_generate_env_rejects_equivalent_exact_price_paths(self):
+        for first, alias in (
+            ("/v1/forecast", "/v1//forecast/"),
+            ("/v1/forecast", "/v1/%66orecast"),
+            ("/v1/a%2Fb", "/v1/a%2fb"),
+        ):
+            with self.subTest(alias=alias), tempfile.TemporaryDirectory() as directory:
+                self.endpoint["path"] = first
+                self.manifest["endpoints"][1]["path"] = alias
+                status, output, errors = self.run_generate_env(Path(directory))
+                self.assertEqual(status, 1)
+                self.assertEqual(output, "")
+                self.assertIn(f"GET {alias} duplicates", errors)
+                self.assertIn(first, errors)
+
+    def test_generate_env_keeps_distinct_exact_prices(self):
+        self.endpoint["path"] = "/v1/a/b"
+        for method, path in (("POST", "/v1//a/b"), ("GET", "/v1/a%2Fb")):
+            with self.subTest(method=method, path=path), tempfile.TemporaryDirectory() as directory:
+                self.manifest["endpoints"][1].update(method=method, path=path)
+                status, output, errors = self.run_generate_env(Path(directory))
+                self.assertEqual(status, 0, errors)
+                self.assertIn(path, output)
+
     def test_generate_env_rejects_overlapping_templates_even_with_distinct_examples(self):
         self.endpoint.update(path="/v1/users/{id}/posts", example_request={"path_params": {"id": "42"}})
         other = self.manifest["endpoints"][1]
