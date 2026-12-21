@@ -116,6 +116,7 @@ class PassportReleaseTests(unittest.TestCase):
         responses = {
             "eth_chainId": hex(2368), "eth_blockNumber": "0x13", "eth_call": f"0x{1:064x}",
             "eth_getTransactionReceipt": receipt,
+            "eth_getBlockByNumber": {"number": "0x12", "hash": BLOCK_HASH},
         }
 
         def post(url, *, json, timeout, allow_redirects, stream):
@@ -125,6 +126,8 @@ class PassportReleaseTests(unittest.TestCase):
             method = json["method"]
             if method == "eth_getTransactionReceipt":
                 self.assertEqual(json["params"], (TX,))
+            elif method == "eth_getBlockByNumber":
+                self.assertEqual(json["params"], ("0x12", False))
             # 用纯内存Requests响应保留流读取及context manager契约，不访问RPC。
             reply = Response()
             reply.status_code = 200

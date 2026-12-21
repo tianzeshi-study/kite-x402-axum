@@ -345,8 +345,12 @@ even when `Content-Length` is missing, inaccurate, or describes a gzip body.
 Oversized, incomplete, and invalid responses close the response and cannot
 confirm a payment. This limit also covers the testnet smoke script's RPC
 preflight and reconciliation; it does not bound paid HTTP endpoint responses.
-RPC errors exit with code 1 and print a diagnostic to stderr. Results depend
-on the RPC's chain view and can change after a reorganization. A missing match
+Before reporting a transfer or cancellation, the Python verifier uses
+`eth_getBlockByNumber` to check that the receipt's block hash matches the RPC's
+current block at that height. A missing block or a different hash leaves the
+result as `consumed_unverified`. RPC errors exit with code 1 and print a
+diagnostic to stderr. The check reflects the RPC's current chain view; a later
+reorganization can still change the result. A missing match
 does not establish that it is safe to pay again. A confirmed transfer proves the
 payment only. It does not show whether the upstream service fulfilled the request.
 
