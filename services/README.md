@@ -31,7 +31,9 @@ field declares a single payment option. For a route template like
 `/v1/reports/{id}`, set `example_request.path_params.id` to a string such as
 `"42"`. Both fields extend the upstream schema for Axum. The Open-Meteo example
 uses the upstream-compatible fields only. As in the Axum router, literal path
-segments must not be `.` or `..`, including percent-encoded forms like `.%2E`.
+segments must not be `.` or `..`, including percent-encoded forms like `.%2E`;
+the validator rejects such segments in both route templates and example paths
+before any service is started.
 
 Generate the Axum payment settings after editing a manifest:
 
@@ -71,7 +73,9 @@ Use the service directory name. The command sends a free `GET` to
 `/.well-known/x402/quote` for each documented method and example path. It
 exits with code `1` and identifies the route if the deployed quote differs in
 option order, scheme, network, asset, amount or recipient, or if the quote
-endpoint fails. No wallet or local Axum binary is required.
+endpoint fails. No wallet or local Axum binary is required. This mode checks
+quotes only; it does not require the public discovery document to list every
+manifest route.
 
 If the deployment should advertise every catalog operation to agents, enable
 the public discovery check:
