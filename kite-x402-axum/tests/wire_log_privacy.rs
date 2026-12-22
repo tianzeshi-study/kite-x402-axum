@@ -97,6 +97,16 @@ fn wire_log_privacy_rejects_top_level_string_without_echoing_it() {
 }
 
 #[test]
+fn wire_log_privacy_rejects_empty_header_without_echoing_it() {
+    let output = capture_logs(|| {
+        let failure = decode_payment_payload("").unwrap_err();
+        assert_eq!(failure.to_string(), "invalid x402 header value");
+    });
+    assert!(output.contains("Failed to base64-decode payment header"));
+    assert!(!output.contains("Failed to parse JSON payment payload"));
+}
+
+#[test]
 fn wire_log_privacy_preserves_decoder_contract() {
     let body = sample();
     let header = STANDARD.encode(serde_json::to_vec(&body).unwrap());
