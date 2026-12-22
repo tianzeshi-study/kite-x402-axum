@@ -31,6 +31,25 @@ impl Rng {
 const CREDENTIAL: &str = "Bearer proxy-credential-123";
 const CLIENT_SECRET: &str = "client-secret-xyz";
 
+/// Headers that carry proxy/upstream authentication and must never be
+/// forwarded from the client.
+fn is_auth_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+}
+
+/// Assert that no auth header forwarded upstream contains the client's secret.
+fn assert_no_client_secret_leak(headers: &[(String, String)], round: usize) {
+    for (name, value) in headers {
+        if is_auth_header(name) {
+            assert!(
+                !value.contains(CLIENT_SECRET),
+                "round {round}: leaked in {name}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn hostile_paths_and_headers_cannot_leave_the_upstream_base_or_leak_credentials() {
     let mocks = Mocks::start().await;
@@ -96,7 +115,7 @@ async fn hostile_paths_and_headers_cannot_leave_the_upstream_base_or_leak_creden
             if rng.chance(4) {
                 path.push_str(&evil_pieces[rng.index(evil_pieces.len())]);
             } else {
-                path.push_str(plain_pieces[rng.index(plain_pieces.len())]);
+                path.push_str(&plain_pieces[rng.index(plain_pieces.len())]);
             }
         }
 
@@ -151,16 +170,7 @@ async fn hostile_paths_and_headers_cannot_leave_the_upstream_base_or_leak_creden
                 seen.header("proxy-authorization").is_none(),
                 "round {round}"
             );
-            for (name, value) in &seen.headers {
-                if name.eq_ignore_ascii_case("authorization")
-                    || name.eq_ignore_ascii_case("proxy-authorization")
-                {
-                    assert!(
-                        !value.contains(CLIENT_SECRET),
-                        "round {round}: leaked in {name}"
-                    );
-                }
-            }
+            assert_no_client_secret_leak(&seen.headers, round);
             assert!(
                 seen.header("x-private").is_none(),
                 "round {round}: hop-local header forwarded"
