@@ -34,3 +34,27 @@ fn test_sliding_window_reset() {
     limiter.reset("client_reset");
     assert!(limiter.check_and_record("client_reset").is_ok());
 }
+
+#[test]
+fn test_sliding_window_zero_limit_rejects_all() {
+    let limiter = SlidingWindowLimiter::new(SlidingWindowConfig {
+        max_requests: 0,
+        window_duration: Duration::from_secs(10),
+    });
+
+    // A zero limit must reject every request rather than silently allowing them.
+    assert!(limiter.check_and_record("client_zero").is_err());
+    assert!(limiter.check_and_record("client_zero").is_err());
+}
+
+#[test]
+fn test_sliding_window_empty_key_is_tracked() {
+    let limiter = SlidingWindowLimiter::new(SlidingWindowConfig {
+        max_requests: 1,
+        window_duration: Duration::from_secs(10),
+    });
+
+    // An empty client key should still be tracked and rate limited like any other.
+    assert!(limiter.check_and_record("").is_ok());
+    assert!(limiter.check_and_record("").is_err());
+}
