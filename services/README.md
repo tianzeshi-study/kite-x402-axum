@@ -32,6 +32,9 @@ field declares a single payment option. For a route template like
 `"42"`. Both fields extend the upstream schema for Axum. The Open-Meteo example
 uses the upstream-compatible fields only. As in the Axum router, literal path
 segments must not be `.` or `..`, including percent-encoded forms like `.%2E`.
+Choose template example values that do not match an exact route for the same
+HTTP method. The checker rejects examples that would hit an exact route after
+Axum's path normalization, even when the two routes have the same price.
 
 Generate the Axum payment settings after editing a manifest:
 
