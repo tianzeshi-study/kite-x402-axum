@@ -83,6 +83,9 @@ fn native_ipv6_is_not_treated_as_ipv4() {
     });
     assert_eq!(firewall.evaluate(&loopback_v6), IpFilterAction::Deny);
     assert!(!FirewallRule::Exact(Ipv4Addr::LOCALHOST.into()).matches(&loopback_v6));
+
+    let subnet = FirewallRule::subnet_v4(Ipv4Addr::new(127, 0, 0, 0), 8);
+    assert!(!subnet.matches(&loopback_v6));
 }
 
 /// Deny rules are evaluated before allow rules, so a matching allow rule cannot
