@@ -90,35 +90,51 @@ pub mod wire;
 #[cfg(test)]
 mod test_util;
 
-pub use cache_store::{CachedVerification, VerificationCacheStore};
-pub use circuit_breaker::{
-    CircuitBreaker, CircuitBreakerConfig, CircuitBreakerError, CircuitBreakerSnapshot, CircuitState,
-};
-pub use cors_guard::{CorsGuardConfig, CorsSecurityGuard};
-pub use expiration::{ExpirationError, ExpirationGuardConfig};
+// ── Chain / pricing ────────────────────────────────────────────────────────
+pub use kite::{kite_chain_by_name, KiteChain, KiteError, KITE_MAINNET, KITE_TESTNET};
+
+// ── Facilitator client ─────────────────────────────────────────────────────
 pub use facilitator::{FacilitatorClient, FacilitatorError, RetryConfig};
-pub use firewall::{FirewallRule, IpFilterAction, IpFirewall, IpFirewallConfig};
+
+// ── Middleware & payment options ───────────────────────────────────────────
+pub use middleware::{x402_payment, x402_payment_multi, MultiPaymentConfig, PaymentConfig};
+pub use payment_options::{find_matching_requirements, requirements_all, PaymentOption};
+
+// ── Proxy ──────────────────────────────────────────────────────────────────
+pub use proxy::{proxy, UpstreamConfig};
+
+// ── Caching, idempotency & replay protection ───────────────────────────────
+pub use cache_store::{CachedVerification, VerificationCacheStore};
 pub use idempotency::{
     AcquireResult, CachedResponse, IdempotencyCache, IdempotencyConfig, IdempotencyLease,
     LeaseAcquire,
 };
-pub use kite::{kite_chain_by_name, KiteChain, KiteError, KITE_MAINNET, KITE_TESTNET};
-pub use metrics::{PaymentMetrics, PaymentMetricsSnapshot, PROMETHEUS_CONTENT_TYPE};
-pub use middleware::{x402_payment, x402_payment_multi, MultiPaymentConfig, PaymentConfig};
 pub use nonce_guard::{NonceReplayError, PaymentNonceReplayGuard, PaymentNonceReservation};
-pub use payment_options::{find_matching_requirements, requirements_all, PaymentOption};
-pub use proxy::{proxy, UpstreamConfig};
+pub use sliding_limiter::{SlidingWindowConfig, SlidingWindowLimiter};
+pub use expiration::{ExpirationError, ExpirationGuardConfig};
+
+// ── Resilience & edge protection ───────────────────────────────────────────
+pub use circuit_breaker::{
+    CircuitBreaker, CircuitBreakerConfig, CircuitBreakerError, CircuitBreakerSnapshot, CircuitState,
+};
+pub use cors_guard::{CorsGuardConfig, CorsSecurityGuard};
+pub use firewall::{FirewallRule, IpFilterAction, IpFirewall, IpFirewallConfig};
 pub use security_headers::SecurityHeadersConfig;
+
+// ── Settlement bookkeeping ─────────────────────────────────────────────────
 pub use settlement_ledger::{
     LedgerSummary, SettlementLedger, SettlementReconciliation, SettlementRecord, SettlementVolume,
 };
 pub use settlement_store::{SettlementStorageError, SettlementStore};
-pub use sliding_limiter::{SlidingWindowConfig, SlidingWindowLimiter};
+
+// ── Observability ──────────────────────────────────────────────────────────
+pub use metrics::{PaymentMetrics, PaymentMetricsSnapshot, PROMETHEUS_CONTENT_TYPE};
+
+// ── Webhooks ───────────────────────────────────────────────────────────────
 pub use webhook::{
     delivery_client, run_delivery_worker, DeliveryStatus, WebhookConfig, WebhookDeliveryRecord,
     WebhookDispatcher, WebhookEventType, WebhookMetricsSnapshot, WebhookPayload,
     DELIVERY_ID_HEADER, EVENT_ID_HEADER, MAX_RETRY_BACKOFF,
 };
 pub use webhook_signing::{
-    sign_payload, verify_signature, verify_signature_at, SIGNATURE_HEADER, TIMESTAMP_HEADER,
-};
+    sign_payload, verify_signature, verify_signature_at, SIGNATURE_HEA
