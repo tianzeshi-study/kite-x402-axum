@@ -21,6 +21,40 @@ fn options_with(ledger: &Arc<SettlementLedger>) -> AppOptions {
     }
 }
 
+/// Builds the app wired to a fresh ledger, applying any extra options on top
+/// of the ledger wiring so each test only states what it overrides.
+fn app_with_ledger(
+    facilitator_url: &str,
+    upstream_url: &str,
+    ledger: &Arc<SettlementLedger>,
+    overrides: AppOptions,
+) -> axum::Router {
+    let opts = AppOptions {
+        settlement_ledger: Some(Arc::clone(ledger)),
+        ..overrides
+    };
+    build_app(facilitator_url, upstream_url, &opts)
+}
+
+/// Returns the single ledger record a test expects, with a message naming the
+/// scenario when the attempt was not recorded at all.
+fn single_record(ledger: &SettlementLedger, context: &str) -> kite_x402_axum::SettlementRecord {
+    let recent = ledger.recent(10);
+    assert_eq!(recent.len(), 1, "{context}");
+    recent.into_iter().next().expect("length checked above")
+}
+
+fn assert_failed_record(
+    ledger: &SettlementLedger,
+    context: &str,
+    expected_reason: &str,
+) -> kite_x402_axum::SettlementRecord {
+    let record = single_record(ledger, context);
+    assert!(!record.success, "{context}");
+    assert_eq!(record.error_reason.as_deref(), Some(expected_reason));
+    record
+}
+
 #[tokio::test]
 async fn successful_payment_is_recorded_with_its_receipt() {
     let mocks = Mocks::start().await;
@@ -80,15 +114,13 @@ async fn a_receipt_with_a_malformed_transaction_id_is_not_a_paid_settlement() {
     let resp = pay_get(&app, "/v1/forecast").await;
     assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
 
-    let recent = ledger.recent(10);
-    assert_eq!(recent.len(), 1, "the attempt is still recorded");
-    assert!(!recent[0].success);
-    assert_eq!(
-        recent[0].error_reason.as_deref(),
-        Some("invalid_settlement_receipt")
+    let record = assert_failed_record(
+        &ledger,
+        "the attempt is still recorded",
+        "invalid_settlement_receipt",
     );
     assert_eq!(
-        recent[0].tx_hash, "settled",
+        record.tx_hash, "settled",
         "the reported id is kept as evidence, not silently dropped"
     );
     assert_eq!(ledger.summary().successful_count, 0);
@@ -110,15 +142,13 @@ async fn rejected_settlement_is_recorded_as_a_failure() {
     let resp = pay_get(&app, "/v1/forecast").await;
     assert_eq!(resp.status(), StatusCode::PAYMENT_REQUIRED);
 
-    let recent = ledger.recent(10);
-    assert_eq!(recent.len(), 1, "a rejected settle is still recorded");
-    assert!(!recent[0].success);
-    assert_eq!(
-        recent[0].error_reason.as_deref(),
-        Some("nonce_already_used")
+    let record = assert_failed_record(
+        &ledger,
+        "a rejected settle is still recorded",
+        "nonce_already_used",
     );
     assert_eq!(
-        recent[0].payer, PAYER,
+        record.payer, PAYER,
         "payer falls back to the verify result"
     );
     assert_eq!(ledger.summary().failed_count, 1);
@@ -129,12 +159,15 @@ async fn unreachable_facilitator_during_settle_is_recorded_as_an_uncertain_attem
     let mocks = Mocks::start().await;
     let dead = dead_url().await;
     let ledger = Arc::new(SettlementLedger::new(1000));
-    let opts = AppOptions {
-        facilitator_timeout: Some(std::time::Duration::from_millis(50)),
-        settlement_ledger: Some(Arc::clone(&ledger)),
-        ..AppOptions::default()
-    };
-    let app = build_app(dead.as_ref(), &mocks.upstream_url, &opts);
+    let app = app_with_ledger(
+        dead.as_ref(),
+        &mocks.upstream_url,
+        &ledger,
+        AppOptions {
+            facilitator_timeout: Some(std::time::Duration::from_millis(50)),
+            ..AppOptions::default()
+        },
+    );
 
     // Verify also goes to the dead facilitator, so no settle is attempted and
     // nothing is recorded: an unverified payment was never a settlement.
@@ -166,10 +199,11 @@ async fn upstream_failure_that_skips_settlement_is_not_recorded() {
     let mocks = Mocks::start().await;
     let dead = dead_url().await;
     let ledger = Arc::new(SettlementLedger::new(1000));
-    let app = build_app(
+    let app = app_with_ledger(
         &mocks.facilitator_url,
         dead.as_ref(),
-        &options_with(&ledger),
+        &ledger,
+        AppOptions::default(),
     );
 
     let resp = pay_get(&app, "/v1/forecast").await;
@@ -183,9 +217,4 @@ async fn upstream_failure_that_skips_settlement_is_not_recorded() {
 
 #[tokio::test]
 async fn gate_without_a_ledger_still_works() {
-    let mocks = Mocks::start().await;
-    let app = mocks.app();
-    let resp = pay_get(&app, "/v1/forecast").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(mocks.facilitator.settle_count(), 1);
-}
+    let mo
