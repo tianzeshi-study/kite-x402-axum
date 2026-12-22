@@ -5,8 +5,12 @@ separate testnet prices. The request examples and prices are in
 [`service.yaml`](service.yaml).
 
 From the repository root, start the wrapper using the included pricing config.
-Use an address you control in `PAY_TO` before accepting payments and update the
-manifest and pricing configuration together when publishing the service.
+
+Before accepting payments:
+
+- Set `PAY_TO` to an address you control.
+- Keep the manifest and pricing configuration in sync when publishing the
+  service.
 
 ```sh
 set -a
