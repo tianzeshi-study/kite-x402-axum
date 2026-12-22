@@ -665,6 +665,42 @@ class GenerateEnvSubprocessTests(unittest.TestCase):
                 self.assertEqual(errors, b"")
                 self.assert_configuration(output, manifest)
 
+    def test_generate_env_rejects_template_examples_shadowed_by_exact_routes(self):
+        cases = [
+            ("GET", "/v1/reports/sample", "sample", True),
+            ("GET", "/v1/reports/%73ample", "sample", True),
+            ("GET", "/v1/reports//sample/", "sample", True),
+            ("GET", "/v1/reports/%c3%a9", "\u00e9", True),
+            ("GET", "/v1/reports/%73ample", "42", False),
+            ("POST", "/v1/reports/%73ample", "sample", False),
+            ("GET", "/v1/reports/team's", "team's", False),
+        ]
+        for index, (method, path, example_id, shadowed) in enumerate(cases):
+            with self.subTest(method=method, path=path, example_id=example_id):
+                manifest = self.contract_manifest()
+                template, exact = manifest["endpoints"]
+                template.update(
+                    method="GET",
+                    path="/v1/reports/{id}",
+                    extra_payment_options=[],
+                    example_request={"path_params": {"id": example_id}, "query": {"format": "short"}},
+                )
+                exact.update(method=method, path=path, price_usd=template["price_usd"], example_request={})
+                root = self.root / f"case-{index}"
+                self.build_catalog(root, manifest)
+
+                status, output, errors = self.run_cli(root, "--generate-env", self.name)
+
+                if shadowed:
+                    self.assertEqual(status, 1)
+                    self.assertEqual(output, b"")
+                    self.assertIn(b"GET /v1/reports/{id}:", errors)
+                    self.assertIn(f"higher-priority route {path}".encode(), errors)
+                else:
+                    self.assertEqual(status, 0, errors)
+                    self.assertEqual(errors, b"")
+                    self.assert_configuration(output, manifest)
+
     def test_generate_env_reads_the_catalog_beside_the_script_not_the_working_directory(self):
         manifest = self.contract_manifest()
         root = self.root / "catalog"

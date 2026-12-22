@@ -106,6 +106,20 @@ def example_target(endpoint):
     return "/".join(segments) + (f"?{query}" if query else "")
 
 
+def canonical_price_segments(path):
+    # Match canonical_price_path in the Axum service.
+    def canonical_escape(match):
+        char = chr(int(match[1], 16))
+        if char.isascii() and (char.isalnum() or char in "-._~"):
+            return char
+        return match[0].upper()
+
+    return tuple(
+        re.sub(r"%([0-9a-fA-F]{2})", canonical_escape, part)
+        for part in path.split("/") if part
+    )
+
+
 def load_manifest(path, validator):
     manifest = yaml.load(path.read_text(encoding="utf-8"), Loader=ManifestLoader)
     error = next(validator.iter_errors(manifest), None)
@@ -118,14 +132,21 @@ def load_manifest(path, validator):
     keys = {(endpoint["method"], endpoint["path"]) for endpoint in manifest["endpoints"]}
     if len(keys) != len(manifest["endpoints"]):
         raise ManifestError("duplicate method and path in manifest endpoints")
+    exact_routes = {
+        (endpoint["method"], canonical_price_segments(endpoint["path"])): endpoint["path"]
+        for endpoint in manifest["endpoints"]
+        if "{" not in endpoint["path"] and "}" not in endpoint["path"]
+    }
     probes = []
     for endpoint in manifest["endpoints"]:
         method, path = endpoint["method"], endpoint["path"]
         try:
             target = example_target(endpoint)
             example_path = target.partition("?")[0]
-            if example_path != path and (method, example_path) in keys:
-                raise ManifestError(f"example resolves to the higher-priority route {example_path}")
+            if example_path != path:
+                exact_path = exact_routes.get((method, canonical_price_segments(example_path)))
+                if exact_path is not None:
+                    raise ManifestError(f"example resolves to the higher-priority route {exact_path}")
             options = expected_options(manifest, endpoint)
         except ManifestError as error:
             raise ManifestError(f"{method} {path}: {error}") from error
@@ -134,20 +155,13 @@ def load_manifest(path, validator):
 
 
 def check_price_path_conflicts(endpoints):
-    # Match canonical_price_path: decode only RFC 3986 unreserved bytes.
-    def canonical_escape(match):
-        char = chr(int(match[1], 16))
-        if char.isascii() and (char.isalnum() or char in "-._~"):
-            return char
-        return match[0].upper()
-
     exact = {}
     templates = {}
     for endpoint in endpoints:
         method, path = endpoint["method"], endpoint["path"]
         segments = tuple(
-            None if PLACEHOLDER.fullmatch(part) else re.sub(r"%([0-9a-fA-F]{2})", canonical_escape, part)
-            for part in path.split("/") if part
+            None if PLACEHOLDER.fullmatch(part) else part
+            for part in canonical_price_segments(path)
         )
         if None not in segments:
             key = (method, segments)
