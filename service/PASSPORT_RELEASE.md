@@ -29,7 +29,7 @@ proxied Axum call. Keep the fixture running until you have both captures.
 ## Check the fixture before paying
 
 Set `PASSPORT_TEST_URL` to the printed fixture URL. Run this command on the
-staging host with the fixture still running:
+staging host while the fixture is still running:
 
 ```sh
 python service/scripts/kite_x402_passport_release.py preflight \
