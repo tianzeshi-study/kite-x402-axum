@@ -3,6 +3,28 @@
 //! The gate is exercised through its public API against a real (mock)
 //! facilitator and upstream, and the assertions read the same
 //! `SettlementLedger` the operator would expose for reconciliation.
+//!
+//! # What the ledger is expected to record
+//!
+//! A settlement record is written only once the gate actually *attempts* to
+//! settle a verified payment. Concretely:
+//!
+//! * A successful settle records `success = true` together with the receipt's
+//!   transaction hash, network, payer, pay-to address and the matched option's
+//!   amount. The summary's successful count and per-asset volume track it.
+//! * A settle the facilitator rejects records `success = false` with the
+//!   facilitator's `error_reason`; the payer falls back to the verify result
+//!   when the settle reply omits it.
+//! * A settle reply that claims success but carries a malformed transaction id
+//!   is rejected by the shape check. The attempt is still recorded as a failure
+//!   (`invalid_settlement_receipt`) and the reported id is kept verbatim as
+//!   evidence rather than silently dropped.
+//! * Nothing is recorded when no settle was attempted: an unpaid challenge, a
+//!   payment that fails verification, or a request whose upstream call failed
+//!   before settlement. Those are not settlements and must not pollute the
+//!   operator's reconciliation view.
+//!
+//! The gate must also keep working when no ledger is configured at all.
 
 mod common;
 
@@ -14,6 +36,8 @@ use kite_x402_axum::kite::KITE_TESTNET;
 use kite_x402_axum::SettlementLedger;
 use serde_json::json;
 
+/// Build `AppOptions` that wire `ledger` into the gate, leaving every other
+/// option at its default.
 fn options_with(ledger: &Arc<SettlementLedger>) -> AppOptions {
     AppOptions {
         settlement_ledger: Some(Arc::clone(ledger)),
@@ -21,6 +45,9 @@ fn options_with(ledger: &Arc<SettlementLedger>) -> AppOptions {
     }
 }
 
+/// A paid call that settles successfully records exactly one successful
+/// settlement, carrying the receipt's identifiers and the matched option's
+/// amount, and is reflected in the summary counters and volumes.
 #[tokio::test]
 async fn successful_payment_is_recorded_with_its_receipt() {
     let mocks = Mocks::start().await;
@@ -57,6 +84,8 @@ async fn successful_payment_is_recorded_with_its_receipt() {
     );
 }
 
+/// A settle reply that reports success with a transaction id that is not a
+/// hash must not be treated as a paid settlement.
 #[tokio::test]
 async fn a_receipt_with_a_malformed_transaction_id_is_not_a_paid_settlement() {
     // The facilitator reports success, the right network, and a transaction id
@@ -94,6 +123,8 @@ async fn a_receipt_with_a_malformed_transaction_id_is_not_a_paid_settlement() {
     assert_eq!(ledger.summary().successful_count, 0);
 }
 
+/// A settle the facilitator rejects is recorded as a failed attempt, with the
+/// facilitator's reason and the payer taken from the verify result.
 #[tokio::test]
 async fn rejected_settlement_is_recorded_as_a_failure() {
     let mocks = Mocks::start().await;
@@ -124,6 +155,8 @@ async fn rejected_settlement_is_recorded_as_a_failure() {
     assert_eq!(ledger.summary().failed_count, 1);
 }
 
+/// An unreachable facilitator during settle leaves the ledger empty, because
+/// verification fails first and no settle is ever attempted.
 #[tokio::test]
 async fn unreachable_facilitator_during_settle_is_recorded_as_an_uncertain_attempt() {
     let mocks = Mocks::start().await;
@@ -143,6 +176,8 @@ async fn unreachable_facilitator_during_settle_is_recorded_as_an_uncertain_attem
     assert!(ledger.is_empty());
 }
 
+/// Issuing a 402 challenge is not a settlement attempt and must not create a
+/// record.
 #[tokio::test]
 async fn unpaid_challenge_is_not_recorded() {
     let mocks = Mocks::start().await;
@@ -161,6 +196,8 @@ async fn unpaid_challenge_is_not_recorded() {
     );
 }
 
+/// A request whose upstream call fails before settlement is never settled, so
+/// it must not appear in the ledger even though the payment was verified.
 #[tokio::test]
 async fn upstream_failure_that_skips_settlement_is_not_recorded() {
     let mocks = Mocks::start().await;
@@ -181,11 +218,8 @@ async fn upstream_failure_that_skips_settlement_is_not_recorded() {
     );
 }
 
+/// The ledger is optional: a gate configured without one must still serve paid
+/// requests.
 #[tokio::test]
 async fn gate_without_a_ledger_still_works() {
-    let mocks = Mocks::start().await;
-    let app = mocks.app();
-    let resp = pay_get(&app, "/v1/forecast").await;
-    assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(mocks.facilitator.settle_count(), 1);
-}
+    let mo
