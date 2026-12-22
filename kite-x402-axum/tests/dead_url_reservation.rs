@@ -66,3 +66,20 @@ async fn dropping_the_fixture_releases_its_port_for_the_next_test() {
     let listener = TcpListener::bind(address).await.unwrap();
     assert_eq!(listener.local_addr().unwrap(), address);
 }
+
+#[tokio::test]
+async fn the_fixture_reserves_a_loopback_address_with_a_nonzero_port() {
+    let dead = dead_url().await;
+    let url: &str = dead.as_ref();
+    let address: SocketAddr = url.strip_prefix("http://").unwrap().parse().unwrap();
+
+    assert!(
+        address.ip().is_loopback(),
+        "the fixture must reserve a loopback address, got {address}"
+    );
+    assert_ne!(
+        address.port(),
+        0,
+        "the fixture must reserve a concrete port, got {address}"
+    );
+}
