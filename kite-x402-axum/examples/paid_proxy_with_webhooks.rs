@@ -28,6 +28,11 @@ fn required(name: &str) -> String {
     env::var(name).unwrap_or_else(|_| panic!("{name} must be set"))
 }
 
+/// Reads an optional environment variable, treating unset and empty as `None`.
+fn optional(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.is_empty())
+}
+
 #[tokio::main]
 async fn main() {
     let network = env::var("KITE_NETWORK").unwrap_or_else(|_| "testnet".into());
@@ -44,10 +49,10 @@ async fn main() {
     // Webhooks are optional: without WEBHOOK_URL no dispatcher is attached.
     // Keep the shutdown sender alive for as long as the worker should run.
     let (_shutdown, stopped) = tokio::sync::watch::channel(false);
-    if let Ok(url) = env::var("WEBHOOK_URL") {
+    if let Some(url) = optional("WEBHOOK_URL") {
         let dispatcher = Arc::new(WebhookDispatcher::new(WebhookConfig {
             target_urls: vec![url],
-            signing_secret: env::var("WEBHOOK_SECRET").ok(),
+            signing_secret: optional("WEBHOOK_SECRET"),
             ..WebhookConfig::default()
         }));
         tokio::spawn(run_delivery_worker(
