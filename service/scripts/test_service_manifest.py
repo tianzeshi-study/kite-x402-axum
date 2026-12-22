@@ -114,6 +114,45 @@ class ServiceManifestTests(unittest.TestCase):
                 self.assertEqual(status, 0, errors)
                 self.assertIn(path, output)
 
+    def test_price_path_conflicts_pin_the_canonical_price_path_contract(self):
+        # `canonical_price_path` in service/src/route_prices.rs decides which
+        # spellings the price lookup treats as one resource; this generator
+        # mirrors that rule by hand. A manifest that passes here but collapses
+        # there would charge one rule for two resources, so pin both directions:
+        # the spellings the lookup unifies are refused, and the ones it keeps
+        # apart are accepted even though they look alike.
+        self.endpoint["path"] = "/v1/premium/report"
+        for alias in (
+            "/v1//premium/report/",
+            "/v1/%70remium/report",
+            "/v1/premium/%72eport",
+            "/v1/premium/repo%72t",
+        ):
+            with self.subTest(alias=alias), tempfile.TemporaryDirectory() as directory:
+                self.manifest["endpoints"][1]["path"] = alias
+                status, output, errors = self.run_generate_env(Path(directory))
+                self.assertEqual(status, 1)
+                self.assertEqual(output, "")
+                self.assertIn(
+                    f"GET {alias} duplicates earlier exact route /v1/premium/report", errors
+                )
+        # Encoded separators stay encoded, the dot is unreserved but a different
+        # resource, case is significant, a longer path is another route, and
+        # escapes outside the unreserved set are neither decoded nor dropped.
+        for alias in (
+            "/v1/premium%2Freport",
+            "/v1/premium/report%2E",
+            "/v1/Premium/report",
+            "/v1/premium/report/1",
+            "/v1/premium/report%00",
+            "/v1/premium/report%E3%80%82",
+        ):
+            with self.subTest(alias=alias), tempfile.TemporaryDirectory() as directory:
+                self.manifest["endpoints"][1]["path"] = alias
+                status, output, errors = self.run_generate_env(Path(directory))
+                self.assertEqual(status, 0, errors)
+                self.assertIn(alias, output)
+
     def test_generate_env_rejects_overlapping_templates_even_with_distinct_examples(self):
         self.endpoint.update(path="/v1/users/{id}/posts", example_request={"path_params": {"id": "42"}})
         other = self.manifest["endpoints"][1]
