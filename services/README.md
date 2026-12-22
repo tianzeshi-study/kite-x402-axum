@@ -30,8 +30,11 @@ order, as `{network: 'eip155:2366', price_usd: '0.002'}` entries. Omitting the
 field declares a single payment option. For a route template like
 `/v1/reports/{id}`, set `example_request.path_params.id` to a string such as
 `"42"`. Both fields extend the upstream schema for Axum. The Open-Meteo example
-uses the upstream-compatible fields only. As in the Axum router, literal path
-segments must not be `.` or `..`, including percent-encoded forms like `.%2E`.
+uses the upstream-compatible fields only. Use percent encoding in literal
+segments of both exact paths and templates, for example `/v1/caf%C3%A9`
+for `/v1/café` and `%25` for a literal `%`. Leave placeholders such as `{id}`
+unencoded; the checker encodes their example values. As in the Axum router,
+literal segments must not be `.` or `..`, including encodings like `.%2E`.
 
 Generate the Axum payment settings after editing a manifest:
 

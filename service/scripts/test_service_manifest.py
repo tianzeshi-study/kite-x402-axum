@@ -740,6 +740,40 @@ class GenerateEnvSubprocessTests(unittest.TestCase):
                 self.assertIn(expected_error, errors)
                 self.assert_untouched(root, before)
 
+    def test_generate_env_rejects_unencoded_literals_in_exact_and_template_paths(self):
+        for index, path in enumerate((
+            "/v1/café", "/v1/discount%", "/v1/reports%2/{id}", "/v1/reports%GG/{id}",
+            "/v1/reports*/{id}", "/v1/reports\\archive",
+        )):
+            with self.subTest(path=path), patch.dict(os.environ, PYTHONIOENCODING="utf-8"):
+                manifest = self.contract_manifest()
+                endpoint = manifest["endpoints"][0]
+                endpoint["path"] = path
+                if "{id}" not in path:
+                    endpoint["example_request"].pop("path_params")
+                root = self.root / str(index)
+                self.build_catalog(root, manifest)
+
+                status, output, errors = self.run_cli(root, "--generate-env", self.name)
+
+                self.assertEqual(status, 1)
+                self.assertEqual(output, b"")
+                self.assertIn(b"requires percent-encoding", errors)
+                self.assertIn(f"POST {path}".encode("utf-8"), errors)
+
+    def test_generate_env_preserves_percent_encoded_exact_and_template_paths(self):
+        manifest = self.contract_manifest()
+        manifest["endpoints"][0]["path"] = "/v1/caf%C3%A9%25/{id}"
+        manifest["endpoints"][1]["path"] = "/v1/reports%2farchive%2A"
+        root = self.root / "encoded"
+        self.build_catalog(root, manifest)
+
+        status, output, errors = self.run_cli(root, "--generate-env", self.name)
+
+        self.assertEqual(status, 0, errors)
+        self.assertEqual(errors, b"")
+        self.assert_configuration(output, manifest)
+
     def test_generate_env_validates_help_and_mode_selection(self):
         root = self.root / "catalog"
         root.mkdir()
