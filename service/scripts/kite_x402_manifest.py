@@ -32,6 +32,7 @@ PRICING_ENV = {
     "ROUTE_PRICES_USD", "ROUTE_PRICES_REQUIRE_MATCH",
 }
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+INVALID_LITERAL_PATH = re.compile(r'[^!-~]|["<>`\\?#*]|%(?![0-9a-fA-F]{2})')
 QUOTE_PATH = "/.well-known/x402/quote"
 DISCOVERY_PATH = "/.well-known/x402"
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -96,6 +97,11 @@ def example_target(endpoint):
             segment = quote(value, safe="")
         elif "{" in segment or "}" in segment:
             raise ManifestError(f"invalid placeholder segment {segment!r} in {path}")
+        # 与 Axum 一致：模板中的字面路径也必须已完成百分号编码。
+        elif INVALID_LITERAL_PATH.search(segment):
+            raise ManifestError(
+                f"literal segment {segment!r} requires percent-encoding; use %HH escapes, e.g. %25 for %"
+            )
         # Match the service's is_paid_path check without recursively decoding.
         elif segment.replace("%2e", ".").replace("%2E", ".") in {".", ".."}:
             raise ManifestError(f"invalid dot segment {segment!r}")
