@@ -182,18 +182,31 @@ class ServiceManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(catalog.ManifestError, "malformed PAYMENT-REQUIRED header"):
             catalog.check_quote(402, header, [{"amount": "1"}])
 
-    def test_deployed_responses_reject_duplicate_fields(self):
+    def test_deployed_responses_reject_duplicate_fields_and_non_json_constants(self):
         origin = urlsplit("https://catalog.example")
         for endpoint, body in [
             ("quote", b'{"method":"POST","method":"GET"}'),
             ("discovery", b'{"routes":[],"routes":[{"method":"GET","path":"/weather"}]}'),
+            ("quote", b'{"method":"GET","extra":NaN}'),
+            ("discovery", b'{"routes":[],"extra":Infinity}'),
         ]:
-            with self.subTest(endpoint=endpoint), patch.object(catalog, "HTTPSConnection") as connect:
+            with self.subTest(endpoint=endpoint, body=body), patch.object(catalog, "HTTPSConnection") as connect:
                 response = connect.return_value.getresponse.return_value
                 response.status = 200
                 response.read.return_value = body
                 with self.assertRaisesRegex(catalog.ManifestError, f"{endpoint} endpoint returned invalid JSON"):
                     catalog.fetch_deployed_json(origin, "/", endpoint)
+
+    def test_quote_header_rejects_non_json_constants_in_metadata(self):
+        for token in (b"NaN", b"Infinity", b"-Infinity"):
+            with self.subTest(token=token):
+                body = b'{"x402Version":2,"accepts":[{"amount":"1","extra":{"rate":' + token + b'}}]}'
+                with self.assertRaisesRegex(catalog.ManifestError, "malformed PAYMENT-REQUIRED header"):
+                    catalog.check_quote(402, base64.b64encode(body).decode(), [{"amount": "1"}])
+
+    def test_quote_header_allows_constant_names_as_strings(self):
+        body = b'{"x402Version":2,"accepts":[{"amount":"1","extra":{"label":"NaN","rate":1.5}}]}'
+        catalog.check_quote(402, base64.b64encode(body).decode(), [{"amount": "1"}])
 
     def test_rejects_deeply_nested_quote_header(self):
         header = base64.b64encode(DEEP_JSON.encode()).decode()
