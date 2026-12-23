@@ -396,8 +396,8 @@ impl RoutePrices {
 /// Reject duplicate wire-level payment requirements before serving a 402 challenge.
 ///
 /// Prices are normalized to asset units so equivalent values such as `"0.05"`
-/// and `"$0.05"` cannot appear as separate choices. Invalid prices are left to
-/// the request-time validation used by the existing payment middleware.
+/// and `"$0.05"` cannot appear as separate choices. Callers validate prices
+/// separately.
 pub(super) fn validate_payment_options(
     primary: &PaymentOption,
     extras: &[PaymentOption],

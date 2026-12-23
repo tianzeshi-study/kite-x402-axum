@@ -2583,64 +2583,6 @@ async fn facilitator_url_is_used_verbatim_including_its_version_prefix() {
 }
 
 #[tokio::test]
-async fn an_invalid_price_starts_fine_but_fails_every_metered_request_with_500() {
-    // Documents current behaviour: PRICE_USD is validated per request, not at
-    // startup, so a typo is only noticed on the first call. /healthz stays green.
-    let mocks = Mocks::start().await;
-    let mut env = Service::base_env(&mocks, free_port());
-    env.push(("PRICE_USD".into(), "cheap".into()));
-    let svc = Service::start(env).await;
-
-    assert_eq!(svc.get("/healthz").await.status(), 200);
-    let resp = svc.get("/v1/x").await;
-    assert_eq!(resp.status(), 500);
-    assert!(resp.json::<Value>().await.unwrap()["error"]
-        .as_str()
-        .unwrap()
-        .contains("invalid PRICE_USD"));
-
-    let quote = svc
-        .get("/.well-known/x402/quote?method=GET&path=/v1/x")
-        .await;
-    assert_eq!(quote.status(), 500);
-    assert_eq!(
-        quote.json::<Value>().await.unwrap()["error"],
-        "invalid_payment_configuration"
-    );
-    assert!(mocks.timeline().is_empty());
-}
-
-#[tokio::test]
-async fn a_price_no_authorization_could_carry_is_a_500_not_a_challenge() {
-    // One unit above the uint256 an EIP-3009 `value` can hold, written as a
-    // USD price with mainnet's six decimals. Nothing is wrong with it as a
-    // decimal, so without the bound it went into every challenge: a price no
-    // buyer could sign.
-    let mocks = Mocks::start().await;
-    let mut env = Service::base_env(&mocks, free_port());
-    env.push(("KITE_NETWORK".into(), "mainnet".into()));
-    let max = kite_x402_axum::kite::MAX_UINT256_DECIMAL;
-    let fraction = max[max.len() - 6..].parse::<u32>().unwrap() + 1;
-    env.push((
-        "PRICE_USD".into(),
-        format!("{}.{fraction:06}", &max[..max.len() - 6]),
-    ));
-    let svc = Service::start(env).await;
-
-    assert_eq!(svc.get("/healthz").await.status(), 200);
-    let resp = svc.get("/v1/x").await;
-    assert_eq!(resp.status(), 500);
-    let error = resp.json::<Value>().await.unwrap()["error"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(
-        error.contains("invalid PRICE_USD") && error.contains("more than a uint256 can hold"),
-        "{error}"
-    );
-}
-
-#[tokio::test]
 async fn route_prices_require_match_rejects_unlisted_requests_before_payment() {
     let mocks = Mocks::start().await;
     let mut env = Service::base_env(&mocks, free_port());
@@ -3693,6 +3635,39 @@ fn check_config_rejects_invalid_payment_settings_before_serving() {
         assert_eq!(output.status.code(), Some(1), "{expected}: {stderr}");
         assert!(stderr.contains(expected), "{expected}: {stderr}");
         assert!(output.stdout.is_empty());
+    }
+}
+
+#[test]
+fn rejects_invalid_global_payment_prices_at_startup() {
+    // 将比 uint256 上限多一个最小单位的金额表示为主网六位小数价格。
+    let max = kite_x402_axum::kite::MAX_UINT256_DECIMAL;
+    let (whole, fraction) = max.split_at(max.len() - 6);
+    let fraction = fraction.parse::<u32>().unwrap() + 1;
+    let overflow_price = format!("{whole}.{fraction:06}");
+
+    for (setting, price, expected_error) in [
+        ("PRICE_USD", "cheap", "invalid PRICE_USD"),
+        ("PRICE_USD", overflow_price.as_str(), "invalid PRICE_USD"),
+        (
+            "EXTRA_PAYMENT_OPTIONS",
+            "testnet:0.01,mainnet:0",
+            "invalid EXTRA_PAYMENT_OPTIONS entry 2",
+        ),
+    ] {
+        // 预占端口，避免校验失效时子进程一直运行。
+        let listener = StdListener::bind("0.0.0.0:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let (status, stderr) = run_expecting_failure(vec![
+            ("PORT", &port),
+            ("PAY_TO", PAY_TO),
+            ("UPSTREAM_URL", "http://localhost:1"),
+            ("RUST_LOG", "off"),
+            ("KITE_NETWORK", "mainnet"),
+            (setting, price),
+        ]);
+        assert!(!status.success());
+        assert!(stderr.contains(expected_error), "{setting}: {stderr}");
     }
 }
 
