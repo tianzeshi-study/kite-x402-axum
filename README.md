@@ -464,9 +464,10 @@ cargo run --locked -p kite-x402-service -- --check-config
 
 The command checks the receiving address, Kite network, default and alternate
 prices, route pricing rules, and public discovery routes. It applies the same
-strict matching and option inheritance rules as the service. Global prices
-must be valid even if every route overrides them, because `/.well-known/x402`
-publishes the default pricing.
+strict matching and option inheritance rules as the service. Normal startup
+also rejects invalid `PRICE_USD` and `EXTRA_PAYMENT_OPTIONS` prices before
+listening. Global prices must be valid even if every route overrides them,
+because `/.well-known/x402` publishes the default pricing.
 
 Exit code `0` confirms valid payment settings. Exit code `1` reports an invalid
 setting or route rule on stderr. This check runs offline without binding a port
