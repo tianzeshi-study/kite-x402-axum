@@ -12,6 +12,7 @@ use kite_x402_axum::{SettlementLedger, SettlementReconciliation, SettlementRecor
 
 use crate::durable_settlement::{Attempt, DurableStore, QuerySummary, StatusCounts};
 use serde::{Deserialize, Serialize};
+use sqlx::types::chrono::{DateTime, Utc};
 
 pub(crate) fn configured_port(main_port: u16) -> Result<Option<u16>, String> {
     parse_port(
@@ -140,7 +141,7 @@ impl From<Attempt> for Entry {
             payer: payment.payer.clone(),
             pay_to: payment.pay_to.clone(),
             amount_atomic: Some(payment.amount_atomic.clone()),
-            timestamp_secs: u64::try_from(attempt.timestamp_secs).unwrap_or_default(),
+            timestamp_secs: u64::try_from(attempt.updated_at.timestamp()).unwrap_or_default(),
             reconciliation: (attempt.state == "settling").then_some(payment),
             status: attempt.state,
         }
@@ -181,12 +182,48 @@ struct RecentQuery {
     status: Option<String>,
     since: Option<u64>,
     before: Option<u64>,
+    cursor: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Cursor {
+    Local(u64),
+    Durable(DateTime<Utc>, i64),
+}
+
+impl Cursor {
+    fn parse(value: &str) -> Option<Self> {
+        // PostgreSQL's earliest finite timestamp, expressed in Unix microseconds.
+        const MIN_POSTGRES_MICROS: i64 = -210_866_803_200_000_000;
+        if value.len() > 64 {
+            return None;
+        }
+        if let Some(sequence) = value.strip_prefix("v1.m.") {
+            let sequence = sequence.parse::<u64>().ok()?;
+            return (sequence > 0).then_some(Self::Local(sequence));
+        }
+        let (micros, id) = value.strip_prefix("v1.p.")?.split_once('.')?;
+        let micros = micros.parse::<i64>().ok()?;
+        let id = id.parse::<i64>().ok()?;
+        if micros < MIN_POSTGRES_MICROS || id <= 0 {
+            return None;
+        }
+        Some(Self::Durable(DateTime::from_timestamp_micros(micros)?, id))
+    }
+
+    fn header_value(self) -> HeaderValue {
+        let token = match self {
+            Self::Local(sequence) => format!("v1.m.{sequence}"),
+            Self::Durable(updated_at, id) => format!("v1.p.{}.{id}", updated_at.timestamp_micros()),
+        };
+        HeaderValue::from_str(&token).expect("cursor contains only ASCII digits and delimiters")
+    }
 }
 
 async fn recent(
     State(source): State<Source>,
     Query(query): Query<RecentQuery>,
-) -> Result<Json<Vec<Entry>>, StatusCode> {
+) -> Result<Response, StatusCode> {
     // Bound timestamps to the final second of year 9999, within PostgreSQL's
     // supported range and exactly representable by to_timestamp's float input.
     const MAX_UNIX_SECONDS: u64 = 253_402_300_799;
@@ -215,41 +252,84 @@ async fn recent(
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let entries = match source {
-        Source::Local(ledger) => ledger
-            .recent_with_reconciliation_matching(limit, |record| {
-                status.is_none_or(|status| status == local_status(record))
-                    && query
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(|value| Cursor::parse(value).ok_or(StatusCode::BAD_REQUEST))
+        .transpose()?;
+    let fetch_limit = limit + 1;
+    let mut entries: Vec<(Cursor, Entry)> = match source {
+        Source::Local(ledger) => {
+            let before_sequence = match cursor {
+                Some(Cursor::Local(sequence)) => Some(sequence),
+                Some(Cursor::Durable(..)) => return Err(StatusCode::BAD_REQUEST),
+                None => None,
+            };
+            ledger
+                .recent_with_sequence(fetch_limit, before_sequence, |record| {
+                    status.is_none_or(|status| status == local_status(record))
+                        && query
+                            .since
+                            .is_none_or(|since| record.timestamp_secs >= since)
+                        && query
+                            .before
+                            .is_none_or(|before| record.timestamp_secs < before)
+                })
+                .into_iter()
+                .map(|(sequence, record, reconciliation)| {
+                    (
+                        Cursor::Local(sequence),
+                        Entry {
+                            reconciliation,
+                            ..Entry::from(record)
+                        },
+                    )
+                })
+                .collect()
+        }
+        Source::Durable(store) => {
+            let position = match cursor {
+                Some(Cursor::Durable(updated_at, id)) => Some((updated_at, id)),
+                Some(Cursor::Local(_)) => return Err(StatusCode::BAD_REQUEST),
+                None => None,
+            };
+            store
+                .recent(
+                    i64::try_from(fetch_limit).expect("validated limit plus one"),
+                    status,
+                    query
                         .since
-                        .is_none_or(|since| record.timestamp_secs >= since)
-                    && query
+                        .map(|value| i64::try_from(value).expect("validated since")),
+                    query
                         .before
-                        .is_none_or(|before| record.timestamp_secs < before)
-            })
-            .into_iter()
-            .map(|(record, reconciliation)| Entry {
-                reconciliation,
-                ..Entry::from(record)
-            })
-            .collect(),
-        Source::Durable(store) => store
-            .recent(
-                i64::try_from(limit).expect("validated limit"),
-                status,
-                query
-                    .since
-                    .map(|value| i64::try_from(value).expect("validated since")),
-                query
-                    .before
-                    .map(|value| i64::try_from(value).expect("validated before")),
-            )
-            .await
-            .map_err(|error| query_error(&error))?
-            .into_iter()
-            .map(Entry::from)
-            .collect(),
+                        .map(|value| i64::try_from(value).expect("validated before")),
+                    position,
+                )
+                .await
+                .map_err(|error| query_error(&error))?
+                .into_iter()
+                .map(|attempt| {
+                    (
+                        Cursor::Durable(attempt.updated_at, attempt.id),
+                        Entry::from(attempt),
+                    )
+                })
+                .collect()
+        }
     };
-    Ok(Json(entries))
+    let next = (entries.len() > limit).then(|| entries[limit - 1].0.header_value());
+    entries.truncate(limit);
+    let mut response = Json(
+        entries
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect::<Vec<_>>(),
+    )
+    .into_response();
+    if let Some(next) = next {
+        response.headers_mut().insert("x-next-cursor", next);
+    }
+    Ok(response)
 }
 
 async fn by_id(
@@ -300,6 +380,84 @@ async fn by_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn local_cursor_resumes_after_the_boundary_record_is_replaced() {
+        use axum::body::{to_bytes, Body};
+        use serde_json::Value;
+        use tower::ServiceExt;
+
+        let addr = SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 8412);
+        let ledger = Arc::new(SettlementLedger::default());
+        let record = |tx: &str, timestamp_secs, success| SettlementRecord {
+            tx_hash: tx.into(),
+            payer: "payer".into(),
+            pay_to: "recipient".into(),
+            amount: Some("7".into()),
+            asset: "token".into(),
+            network: "eip155:2368".into(),
+            timestamp_secs,
+            success,
+            error_reason: None,
+        };
+        for (tx, time, success) in [
+            ("excluded-by-since", 99, false),
+            ("oldest", 100, false),
+            ("middle", 100, false),
+            ("excluded-by-status", 100, true),
+            ("boundary", 100, false),
+            ("excluded-by-before", 101, false),
+        ] {
+            ledger.record(record(tx, time, success));
+        }
+        let app = router(Source::Local(ledger.clone()), addr);
+        let get = |query: String| {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri(format!("/settlements?{query}"))
+                    .header(header::HOST, addr.to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let filters = "status=unconfirmed&since=100&before=101";
+        let first = get(format!("{filters}&limit=1")).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        assert_eq!(first.headers()[header::CACHE_CONTROL], "no-store");
+        let cursor = first.headers()["x-next-cursor"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let first: Vec<Value> =
+            serde_json::from_slice(&to_bytes(first.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0]["transaction"], "boundary");
+        assert!(first[0].get("id").is_none());
+
+        ledger.record(record("boundary", 100, true));
+        ledger.record(record("arrived-between-pages", 100, false));
+        let last = get(format!("{filters}&limit=2&cursor={cursor}"))
+            .await
+            .unwrap();
+        assert_eq!(last.status(), StatusCode::OK);
+        assert!(!last.headers().contains_key("x-next-cursor"));
+        let last: Vec<Value> =
+            serde_json::from_slice(&to_bytes(last.into_body(), usize::MAX).await.unwrap()).unwrap();
+        assert_eq!(last.len(), 2);
+        assert_eq!(last[0]["transaction"], "middle");
+        assert_eq!(last[1]["transaction"], "oldest");
+
+        let empty = get("since=102".into()).await.unwrap();
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert!(!empty.headers().contains_key("x-next-cursor"));
+        assert_eq!(to_bytes(empty.into_body(), usize::MAX).await.unwrap(), "[]");
+
+        for cursor in ["", "bogus", "v1.m.0", "v1.p.100000000.1"] {
+            let invalid = get(format!("cursor={cursor}")).await.unwrap();
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST, "{cursor}");
+        }
+    }
 
     #[test]
     fn entry_preserves_amounts_above_u64_max() {
