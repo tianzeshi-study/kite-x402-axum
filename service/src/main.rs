@@ -1523,13 +1523,15 @@ fn parse_listen_port(raw: &str) -> Result<u16, String> {
 ///
 /// A blank value or one without an `http`/`https` scheme would otherwise start a service that looks healthy and fails every
 /// paid request. The error never repeats the value, which may hold credentials.
-/// A query or fragment is left to the proxy, which already refuses it.
 fn parse_upstream_url(raw: &str) -> Result<String, String> {
     const INVALID: &str = "UPSTREAM_URL must be an http or https URL";
     let value = raw.trim().trim_end_matches('/');
     let url = reqwest::Url::parse(value).map_err(|_| INVALID.to_owned())?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(INVALID.to_owned());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("UPSTREAM_URL must not contain a query or fragment".to_owned());
     }
     Ok(value.to_owned())
 }
@@ -1713,6 +1715,10 @@ mod tests {
                 "https://api.example.com/public",
             ),
             ("HTTP://[::1]:8080/v2", "HTTP://[::1]:8080/v2"),
+            (
+                "https://api.example.com/public%3Fpart%23section/",
+                "https://api.example.com/public%3Fpart%23section",
+            ),
         ] {
             assert_eq!(parse_upstream_url(raw).unwrap(), expected, "{raw:?}");
         }
@@ -1733,6 +1739,21 @@ mod tests {
         ] {
             let error = parse_upstream_url(raw).expect_err(raw);
             assert!(!error.contains("secret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn upstream_url_refuses_query_and_fragment_components() {
+        for raw in [
+            "https://api.example.com/public?token=fixture",
+            "https://api.example.com/public#fixture",
+            "https://api.example.com/public?",
+            "https://api.example.com/public#",
+        ] {
+            assert_eq!(
+                parse_upstream_url(raw),
+                Err("UPSTREAM_URL must not contain a query or fragment".to_owned()),
+            );
         }
     }
 

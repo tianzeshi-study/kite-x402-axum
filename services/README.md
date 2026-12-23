@@ -11,6 +11,19 @@ shape. Use `source: custom` for Axum. Use `draft` for code-only services and
 provide a public HTTPS `base_url` for `testnet` or `live` entries. Keep
 credentials and deployment secrets out of the example configuration.
 
+## Manifest fields
+
+Quote addresses and USD prices in YAML. For Axum routes with additional payment
+choices, list their effective alternatives in `extra_payment_options`, in quote
+order, as `{network: 'eip155:2366', price_usd: '0.002'}` entries. Omitting the
+field declares a single payment option. For a route template like
+`/v1/reports/{id}`, set `example_request.path_params.id` to a string such as
+`"42"`. Both fields extend the upstream schema for Axum. The Open-Meteo example
+uses the upstream-compatible fields only. As in the Axum router, literal path
+segments must not be `.` or `..`, including percent-encoded forms like `.%2E`.
+
+## What the checker validates
+
 `ROUTE_PRICES_REQUIRE_MATCH=true` makes the proxy expose only the routes in
 `ROUTE_PRICES_USD`. The checker reports malformed dotenv lines in
 `.env.example` by line number, without printing their contents. For
@@ -24,14 +37,7 @@ and body are documentation. The checker also expects HTTP 404 for ordinary
 `OPTIONS` requests to each distinct example target and for an undeclared path
 under each distinct method in the manifest. It uses loopback and makes no payment.
 
-Quote addresses and USD prices in YAML. For Axum routes with additional payment
-choices, list their effective alternatives in `extra_payment_options`, in quote
-order, as `{network: 'eip155:2366', price_usd: '0.002'}` entries. Omitting the
-field declares a single payment option. For a route template like
-`/v1/reports/{id}`, set `example_request.path_params.id` to a string such as
-`"42"`. Both fields extend the upstream schema for Axum. The Open-Meteo example
-uses the upstream-compatible fields only. As in the Axum router, literal path
-segments must not be `.` or `..`, including percent-encoded forms like `.%2E`.
+## Generating payment settings
 
 Generate the Axum payment settings after editing a manifest:
 
@@ -51,6 +57,8 @@ The generator validates the manifest without starting a service. Run the
 service's `--check-config` and the quote check below to validate the settings
 with Axum before deploying.
 
+## Local validation
+
 Run the same check as the required CI job from the repository root. Use a Python
 virtual environment for the validator dependencies.
 
@@ -59,6 +67,11 @@ python -m pip install -r service/scripts/manifest-requirements.txt
 cargo build -p kite-x402-service --locked
 python service/scripts/kite_x402_manifest.py --service-bin target/debug/kite-x402-service
 ```
+
+The local check exits with code `1` and names the offending route or field when
+the manifest, the generated env, or the `402` challenge disagree.
+
+## Deployed validation
 
 After deploying a `testnet` or `live` service, compare the manifest with the
 quotes returned by its HTTPS `base_url`.

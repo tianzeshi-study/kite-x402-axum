@@ -43,9 +43,12 @@ def padded_address(address):
 
 
 def quantity(value, method):
-    if not isinstance(value, str) or not re.fullmatch(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]*)", value):
-        raise QueryError(f"{method} returned an invalid quantity")
-    return int(value, 16)
+    # Match the Rust scanner's nonnegative i64 range before using RPC values in queries or JSON.
+    if isinstance(value, str) and re.fullmatch(r"0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,15})", value):
+        number = int(value, 16)
+        if number < 2**63:
+            return number
+    raise QueryError(f"{method} returned an invalid quantity")
 
 
 def unique_fields(pairs):

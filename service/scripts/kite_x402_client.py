@@ -71,6 +71,7 @@ import secrets
 import shlex
 import sys
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit, urlunsplit
@@ -303,6 +304,19 @@ def build_payment_header(
 
 def pretty(obj) -> str:
     return json.dumps(obj, indent=2, sort_keys=False)
+
+
+def _write_payment_json(record: dict) -> bool:
+    try:
+        print(json.dumps(record), flush=True)
+        return True
+    except OSError:
+        # A second flush at interpreter shutdown can replace exit code 1 with 120.
+        # Only close the CLI's own stream, never a caller's redirected stdout.
+        if __name__ == "__main__" and sys.stdout is sys.__stdout__:
+            with suppress(OSError):
+                sys.stdout.close()
+        return False
 
 
 def _validate_payment_option(version, requirements: dict, *, allow_integer_amount=False) -> None:
@@ -827,12 +841,11 @@ def main() -> int:
         "payTo": authorization["to"],
         "nonce": authorization["nonce"],
     }
-    if args.payment_events_json:
-        try:
-            print(json.dumps({"event": "authorization_prepared", **payment_identity}), flush=True)
-        except OSError:
-            print("error: could not write the authorization event; no signed request was sent", file=sys.stderr)
-            return 1
+    if args.payment_events_json and not _write_payment_json(
+        {"event": "authorization_prepared", **payment_identity}
+    ):
+        print("error: could not write the authorization event; no signed request was sent", file=sys.stderr)
+        return 1
     reconcile_command = [
         sys.executable,
         str(Path(__file__).resolve().with_name("kite_x402_reconcile.py")),
@@ -973,17 +986,15 @@ def main() -> int:
             **payment_identity,
         }
         if args.payment_events_json:
-            try:
-                print(json.dumps({"event": "payment_completed", **summary}), flush=True)
-            except OSError:
-                print(
-                    f"error: could not write the completion event for {transaction}. "
-                    f"Reconcile the original payment before retrying\n{transaction_hint}",
-                    file=sys.stderr,
-                )
-                return 1
-        else:
-            print(json.dumps(summary))
+            summary = {"event": "payment_completed", **summary}
+        if not _write_payment_json(summary):
+            label = "completion event" if args.payment_events_json else "payment summary"
+            print(
+                f"error: could not write the {label} for {transaction}. "
+                f"Reconcile the original payment before retrying\n{transaction_hint}",
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 

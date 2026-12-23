@@ -36,17 +36,17 @@ what happens when the facilitator itself can't be reached.
 ## Upstream base URL
 
 `UPSTREAM_URL` accepts an origin and optional path prefix, for example
-`https://api.example.com/public`. It must not contain a query (`?`, even
-empty) or fragment (`#`, even empty): appending a request path there would
-change query data or discard the requested path. The proxy returns `502`
-before contacting that upstream, so the payment gate does not settle the
-request. Configure upstream authentication with `UPSTREAM_AUTH_HEADER` and
+`https://api.example.com/public`. The service refuses to start if the URL
+contains a query (`?`, even empty) or fragment (`#`, even empty): appending
+a request path there would change query data or discard the requested path.
+Configure upstream authentication with `UPSTREAM_AUTH_HEADER` and
 `UPSTREAM_AUTH_VALUE`.
 
 Query parameters on the incoming request are still forwarded unchanged.
 Percent-encoded `%3F` and `%23` in a configured path remain path data.
-This guard also applies to library callers that construct `UpstreamConfig`
-directly; it does not add startup validation or verify a real chain payment.
+For library callers that construct `UpstreamConfig` directly, the proxy
+still returns `502` for a base URL with a query or fragment before
+contacting that upstream or settling the payment.
 
 ## Service manifests and quote checks
 
@@ -408,7 +408,7 @@ sum by (method, route) (
 | Variable | Default | Description |
 | --- | --- | --- |
 | `PAY_TO` | Required | Receiving wallet address on Kite (`0x` plus 40 hex characters). |
-| `UPSTREAM_URL` | Required | Protected upstream `http` or `https` URL; other values stop startup. |
+| `UPSTREAM_URL` | Required | Protected upstream `http` or `https` base URL without a query or fragment; invalid values stop startup. |
 | `KITE_NETWORK` | `mainnet` | `mainnet` or `testnet`. |
 | `PRICE_USD` | `0.001` | Default price per call in USD, e.g. `0.001` or `$0.001`. It may use at most the asset's decimals and must be an amount a uint256 can hold. |
 | `ROUTE_PRICES_USD` | Empty | Optional JSON array of [route price overrides](#pricing-by-route). |
@@ -484,7 +484,7 @@ JSON decoder diagnostics log only the error category and line/column, because a 
 
 Facilitator transport, non-success HTTP and malformed-response diagnostics omit URL credentials and remote body values. `FacilitatorClient` Debug and the example service's facilitator startup metadata use an endpoint copy without userinfo, query or fragment. Request errors retain their classification and source while omitting the request URL. `FacilitatorError` Display/Debug preserve the operation, HTTP status or transport category without including the remote body; the resulting unavailable-payment errors also avoid copying those values into buyer responses. Display retains the local readiness capability diagnostic when it contains only the fixed message and valid CAIP-2 network identifiers, so missing-network configuration remains actionable. Decoder logs retain category, line/column and byte count. The public `BadResponse.body` remains available for explicit inspection and may contain sensitive data: review it before logging or forwarding it. These changes preserve verification retries, single-attempt settlement and receipt checks. They do not sanitize valid protocol reason strings, path segments, arbitrary caller/source-chain logs or third-party logs.
 
-The service startup event uses `upstream` with the existing safe `UpstreamConfig` Debug representation instead of a raw `upstream_url` string. It omits URL userinfo, query and fragment and redacts the configured auth value while retaining endpoint/path and non-secret configuration metadata. The complete URL and credentials still reach the upstream client; path segments and third-party logs remain outside this protection.
+The service startup event uses `upstream` with the existing safe `UpstreamConfig` Debug representation instead of a raw `upstream_url` string. It omits URL userinfo and redacts the configured auth value while retaining endpoint/path and non-secret configuration metadata. Startup rejects URLs with queries or fragments before this event and reports a fixed error without echoing the URL. The validated URL and credentials still reach the upstream client; path segments and third-party logs remain outside this protection.
 
 The log level is configured via the standard `RUST_LOG` environment variable (defaults to `info` if unset):
 
@@ -1236,6 +1236,11 @@ signed request was attempted, use the reconciliation command printed on
 stderr before trying again. An empty result does not mean you were not charged.
 The client sends no additional paid request in this mode. Omit
 `--payment-json` to see the usual human-readable output and response body.
+
+If the client cannot write or flush the summary after receiving a valid
+receipt, it exits with an error and prints a reconciliation command with
+`--transaction` on stderr. Discard any partial output and check that
+transaction before retrying.
 
 ### Recover an uncertain payment in automation
 
