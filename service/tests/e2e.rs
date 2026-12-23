@@ -6023,30 +6023,33 @@ async fn upstream_startup_privacy_omits_userinfo_at_info_level() {
     );
 }
 
-#[tokio::test]
-async fn upstream_startup_privacy_omits_query_and_fragment_at_info_level() {
-    let mocks = Mocks::start().await;
-    let mut env = Service::base_env(&mocks, free_port());
-    env.extend([
-        (
-            "UPSTREAM_URL".into(),
-            format!(
-                "{}/api?token=synthetic-upstream-query#synthetic-upstream-fragment",
-                mocks.upstream_url
-            ),
-        ),
-        ("RUST_LOG".into(), "kite_x402_service=info".into()),
-        ("NO_COLOR".into(), "1".into()),
-    ]);
-    let service = Service::start(env).await;
-    assert_eq!(service.get("/healthz").await.status(), 200);
-    assert!(mocks.timeline().is_empty());
-    let logs = service.stop_and_read_logs();
-    assert!(
-        !logs.contains("synthetic-upstream-query") && !logs.contains("synthetic-upstream-fragment"),
-        "configured upstream secret appeared in startup logs"
-    );
-    assert!(logs.contains("Configured kite-x402 wrapper") && logs.contains("/api"));
+#[test]
+fn upstream_startup_rejects_query_and_fragment_without_echoing_them() {
+    // 占用端口，确保 URL 校验失效时子进程也会退出。
+    let listener = StdListener::bind("0.0.0.0:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let output = isolated_service_command()
+        .env("PORT", port.to_string())
+        .env("PAY_TO", PAY_TO)
+        .env(
+            "UPSTREAM_URL",
+            "http://127.0.0.1:1/api?token=synthetic-upstream-query#synthetic-upstream-fragment",
+        )
+        .env("RUST_LOG", "kite_x402_service=info")
+        .output()
+        .expect("spawn service binary");
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for logs in [&stdout, &stderr] {
+        assert!(
+            !logs.contains("synthetic-upstream-query")
+                && !logs.contains("synthetic-upstream-fragment"),
+            "configured upstream secret appeared in startup logs"
+        );
+    }
+    assert!(stderr.contains("UPSTREAM_URL must not contain a query or fragment"));
+    assert!(!stderr.contains("could not bind"));
 }
 
 #[tokio::test]
