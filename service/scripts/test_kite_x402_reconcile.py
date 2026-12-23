@@ -95,6 +95,22 @@ class ReconciliationTests(unittest.TestCase):
         self.assertEqual(errors, "error: eth_chainId request failed (RecursionError)\n")
         self.assertEqual(set(self.calls), {"eth_chainId"})
 
+    def test_oversized_block_number_stops_before_authorization_lookup(self):
+        self.responses["eth_call"]["result"] = "0x" + "0" * 64
+        for head in ("0x8000000000000000", "0x" + "f" * 5000):
+            with self.subTest(digits=len(head) - 2):
+                self.responses["eth_blockNumber"]["result"] = head
+                status, result, errors = self.run_query()
+                self.assertEqual((status, result), (1, None))
+                self.assertIn("eth_blockNumber returned an invalid quantity", errors)
+                self.assertNotIn("eth_call", self.calls)
+
+    def test_largest_supported_block_number_can_be_reported(self):
+        self.responses["eth_blockNumber"]["result"] = "0x7FFFFFFFFFFFFFFF"
+        self.responses["eth_call"]["result"] = "0x" + "0" * 64
+        status, result, errors = self.run_query()
+        self.assertEqual((status, result["observed_block"], errors), (2, 2**63 - 1, ""))
+
     def test_duplicate_rpc_fields_cannot_confirm_payment(self):
         for field, duplicate, method in (
             (b'"id": 1', b'"id": 2, "id": 1', "eth_chainId"),
