@@ -258,12 +258,20 @@ def unique_response_fields(pairs):
     return fields
 
 
+def parse_response_json(body):
+    # Python accepts NaN and +/-Infinity by default, even in nested metadata.
+    def reject_constant(token):
+        raise ValueError(f"invalid JSON constant: {token}")
+
+    return json.loads(body, object_pairs_hook=unique_response_fields, parse_constant=reject_constant)
+
+
 def check_quote(status, header, expected):
     if status != 402:
         raise ManifestError(f"expected HTTP 402, got {status}")
     try:
         body = base64.b64decode(header or "", validate=True)
-        challenge = json.loads(body, object_pairs_hook=unique_response_fields)
+        challenge = parse_response_json(body)
     except (ValueError, RecursionError):
         raise ManifestError("missing or malformed PAYMENT-REQUIRED header") from None
     check_quote_payload(challenge, expected)
@@ -364,7 +372,7 @@ def fetch_deployed_json(origin, target, endpoint):
     if len(body) > MAX_RESPONSE_BYTES:
         raise ManifestError(f"{endpoint} response exceeds 256 KiB")
     try:
-        return json.loads(body, object_pairs_hook=unique_response_fields)
+        return parse_response_json(body)
     except (ValueError, RecursionError):
         raise ManifestError(f"{endpoint} endpoint returned invalid JSON") from None
 
