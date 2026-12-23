@@ -86,14 +86,14 @@ finally:
 
 
 class ClientDependencyTests(unittest.TestCase):
-    def invoke(self, *args, sdk="absent"):
+    def invoke(self, *args, sdk="absent", stdout=subprocess.PIPE):
         env = os.environ.copy()
         env.pop("X402_PRIVATE_KEY", None)
         env.pop("X402_MAX_PAYMENT_USD", None)
         reply = subprocess.run(
             [sys.executable, "-I", "-B", "-X", "utf8", "-c", RUN_CLIENT,
              str(Path(__file__).with_name("kite_x402_client.py")), sdk, *args],
-            env=env, capture_output=True, text=True, encoding="utf-8", timeout=30,
+            env=env, stdout=stdout, stderr=subprocess.PIPE, text=True, encoding="utf-8", timeout=30,
         )
         marker = "DEPENDENCY_EVIDENCE "
         lines = [line for line in reply.stderr.splitlines() if line.startswith(marker)]
@@ -157,6 +157,32 @@ class ClientDependencyTests(unittest.TestCase):
             {"method": "GET", "body": None, "signed": False, "redirects": False},
             {"method": "GET", "body": None, "signed": True, "redirects": False},
         ])
+
+    def invoke_with_closed_pipe(self, mode):
+        # A real pipe also catches errors deferred until Python flushes stdout at exit.
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, "wb") as output:
+            reply, evidence = self.invoke(
+                mode, "--url", "http://localhost/v1/example",
+                "--private-key", "synthetic-key-placeholder", sdk="fake", stdout=output,
+            )
+        self.assertEqual(reply.returncode, 1, reply.stderr)
+        self.assertNotIn("Traceback", reply.stderr)
+        self.assertNotIn("BrokenPipeError", reply.stderr)
+        return reply.stderr, [request["signed"] for request in evidence["requests"]]
+
+    def test_closed_pipe_after_payment_preserves_transaction_without_retrying(self):
+        errors, signed = self.invoke_with_closed_pipe("--payment-json")
+        self.assertEqual(signed, [False, True])
+        self.assertIn("could not write the payment summary", errors)
+        self.assertIn("Reconcile the original payment before retrying", errors)
+        self.assertIn("--transaction 0x" + "ab" * 32, errors)
+
+    def test_closed_pipe_before_payment_stops_the_signed_request(self):
+        errors, signed = self.invoke_with_closed_pipe("--payment-events-json")
+        self.assertEqual(signed, [False])
+        self.assertIn("no signed request was sent", errors)
 
 
 if __name__ == "__main__":

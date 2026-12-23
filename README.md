@@ -1177,6 +1177,11 @@ stderr before trying again. An empty result does not mean you were not charged.
 The client sends no additional paid request in this mode. Omit
 `--payment-json` to see the usual human-readable output and response body.
 
+If the client cannot write or flush the summary after receiving a valid
+receipt, it exits with an error and prints a reconciliation command with
+`--transaction` on stderr. Discard any partial output and check that
+transaction before retrying.
+
 ### Recover an uncertain payment in automation
 
 Use `--payment-events-json` for a JSON Lines stream on stdout. The client
