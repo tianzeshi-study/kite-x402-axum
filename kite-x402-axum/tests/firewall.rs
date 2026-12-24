@@ -114,3 +114,44 @@ fn deny_rules_win_over_allow_rules_in_either_order() {
         assert_eq!(firewall.evaluate(&allowed), IpFilterAction::Allow);
     }
 }
+
+/// Subnet rules must apply the same mapping as exact rules: a `/24` written for
+/// IPv4 should admit the mapped form of its members, and must never widen to
+/// native IPv6 addresses that merely share the trailing bits.
+#[test]
+fn ipv4_mapped_peers_respect_subnet_boundaries() {
+    let subnet = FirewallRule::subnet_v4(Ipv4Addr::new(192, 0, 2, 0), 24);
+    let mapped_member: IpAddr = "::ffff:192.0.2.7".parse().unwrap();
+    let mapped_outside: IpAddr = "::ffff:198.51.100.7".parse().unwrap();
+    let native_v6: IpAddr = "2001:db8::192.0.2.7".parse().unwrap();
+
+    assert!(subnet.matches(&mapped_member));
+    assert!(!subnet.matches(&mapped_outside));
+    assert!(!subnet.matches(&native_v6));
+
+    let firewall = IpFirewall::new(IpFirewallConfig {
+        allow_rules: vec![subnet],
+        ..Default::default()
+    });
+    assert_eq!(firewall.evaluate(&mapped_member), IpFilterAction::Allow);
+    assert_eq!(firewall.evaluate(&mapped_outside), IpFilterAction::Deny);
+    assert_eq!(firewall.evaluate(&native_v6), IpFilterAction::Deny);
+}
+
+/// A deny rule written for an IPv4 host must also block that host when it
+/// arrives through a dual-stack listener, otherwise the carve-out is bypassed
+/// simply by binding `[::]`.
+#[test]
+fn deny_rules_apply_to_ipv4_mapped_peers() {
+    let mapped_blocked: IpAddr = "::ffff:10.0.0.7".parse().unwrap();
+    let mapped_allowed: IpAddr = "::ffff:10.0.0.8".parse().unwrap();
+
+    let firewall = IpFirewall::new(IpFirewallConfig {
+        allow_rules: vec![FirewallRule::subnet_v4(Ipv4Addr::new(10, 0, 0, 0), 24)],
+        deny_rules: vec![FirewallRule::Exact(Ipv4Addr::new(10, 0, 0, 7).into())],
+        ..Default::default()
+    });
+
+    assert_eq!(firewall.evaluate(&mapped_blocked), IpFilterAction::Deny);
+    assert_eq!(firewall.evaluate(&mapped_allowed), IpFilterAction::Allow);
+}
