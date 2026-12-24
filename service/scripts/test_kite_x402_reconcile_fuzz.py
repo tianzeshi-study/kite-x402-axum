@@ -16,16 +16,17 @@ import kite_x402_reconcile as reconcile
 from test_kite_x402_reconcile import ASSET, BLOCK, NETWORK, NONCE, PAYEE, PAYER, TX
 
 REPLY_HEAD = 0xBF4
+RECEIPT_BLOCK = "0xbe0"
 
 
-def valid_receipt():
+def valid_receipt(*, block_hash=BLOCK):
     padded = reconcile.padded_address
     event = {
         "address": ASSET,
         "topics": [reconcile.AUTHORIZATION_USED, padded(PAYER), NONCE],
         "transactionHash": TX,
-        "blockHash": BLOCK,
-        "blockNumber": "0xbe0",
+        "blockHash": block_hash,
+        "blockNumber": RECEIPT_BLOCK,
         "logIndex": "0x0",
     }
     transfer = {
@@ -35,8 +36,8 @@ def valid_receipt():
     }
     receipt = {
         "transactionHash": TX,
-        "blockHash": BLOCK,
-        "blockNumber": "0xbe0",
+        "blockHash": block_hash,
+        "blockNumber": RECEIPT_BLOCK,
         "status": "0x1",
         "logs": [event, transfer],
     }
@@ -51,7 +52,7 @@ def random_value(rng):
 
 
 class Reply:
-    """Answers the five RPC methods from a table, like a node would."""
+    """Answers the reconciler's RPC calls from a fixed table."""
 
     def __init__(self, event, receipt):
         self.results = {
@@ -60,6 +61,8 @@ class Reply:
             "eth_call": f"0x{1:064x}",
             "eth_getLogs": [event],
             "eth_getTransactionReceipt": receipt,
+            # Keep the canonical block independent of any damage to the event or receipt.
+            "eth_getBlockByNumber": {"number": RECEIPT_BLOCK, "hash": BLOCK},
         }
 
     def post(self, url, *, json, timeout, allow_redirects, stream):
@@ -85,6 +88,10 @@ class ReceiptDamageTests(unittest.TestCase):
     def test_the_undamaged_receipt_confirms(self):
         event, receipt = valid_receipt()
         self.assertEqual(reconcile_once(event, receipt), 0)
+
+    def test_matching_event_and_receipt_from_an_orphaned_block_stay_unverified(self):
+        event, receipt = valid_receipt(block_hash="0x" + "66" * 32)
+        self.assertEqual(reconcile_once(event, receipt), 2)
 
     def test_damage_never_confirms_a_different_transfer_or_escapes_as_a_traceback(self):
         rng = random.Random(0xDA11A9E)
