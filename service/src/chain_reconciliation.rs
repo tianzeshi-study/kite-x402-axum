@@ -860,4 +860,49 @@ mod tests {
             assert!(outcome.is_err(), "{reply:.80}");
         }
     }
+
+    /// The reported-receipt path needs the same care as the scanner: damage one
+    /// field of an otherwise confirmed receipt and it must not stay confirmed
+    /// unless the field is irrelevant to the transfer.
+    #[tokio::test]
+    async fn damaged_reported_receipts_never_confirm_a_different_transfer() {
+        let (_, valid) = payloads(false);
+        let transaction = valid["transactionHash"].as_str().unwrap().to_owned();
+        let canonical = json!({ "number": "0x111", "hash": valid["blockHash"] });
+        let mut rng = crate::test_util::Rng::new(0x4e90);
+        let fields = [
+            "address",
+            "topics",
+            "data",
+            "removed",
+            "logIndex",
+            "blockHash",
+        ];
+        for round in 0..400 {
+            let mut receipt = valid.clone();
+            let field = fields[rng.index(fields.len())];
+            // Well-formed but wrong values reach the comparison itself; the
+            // random ones only test the parsing in front of it.
+            let value = match (field, rng.below(3)) {
+                ("data", 0) => json!(format!("0x{:064x}", rng.below(5000))),
+                ("topics", 0) => json!([
+                    TRANSFER,
+                    padded_address(&payment().payer),
+                    format!("0x{:064x}", rng.below(9))
+                ]),
+                ("address", 0) => json!(format!("0x{:040x}", rng.below(9))),
+                _ => random_json(&mut rng),
+            };
+            receipt["logs"][1][field] = value.clone();
+            let url = mock_rpc_with_block(None, receipt.clone(), "0x11d", canonical.clone()).await;
+            let rpc = ChainRpc::new(&url, &url).unwrap();
+            let verdict = rpc.check_reported(&payment(), &transaction).await;
+            if ["address", "topics", "data"].contains(&field) {
+                assert!(
+                    !matches!(verdict, Ok(Some("confirmed"))),
+                    "round {round}: {field} = {value}"
+                );
+            }
+        }
+    }
 }
