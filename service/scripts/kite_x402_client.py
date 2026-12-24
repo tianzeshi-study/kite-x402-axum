@@ -78,7 +78,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-from kite_x402_reconcile import NETWORKS, QueryError, hex_field, reconcile
+from kite_x402_reconcile import NETWORKS, QueryError, hex_field, reconcile, unique_fields
 
 # EIP-712 type definition for EIP-3009's transferWithAuthorization, exactly
 # as the official @x402/evm SDK's `constants.ts` defines it (field names,
@@ -125,7 +125,7 @@ def b64_encode_json(obj: dict) -> str:
 
 
 def b64_decode_json(value: str) -> dict:
-    decoded = json.loads(base64.b64decode(value, validate=True))
+    decoded = json.loads(base64.b64decode(value, validate=True), object_pairs_hook=unique_fields)
     if not isinstance(decoded, dict):
         raise ValueError("payment header must contain a JSON object")
     return decoded
@@ -379,13 +379,6 @@ def print_quote(version, requirements: dict, *, json_only=False, request_sha256:
     return 0
 
 
-def _unique_quote_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("duplicate keys")
-    return fields
-
-
 def read_only_quote(
     url: str, method: str, network: Optional[str], asset: Optional[str] = None,
     *, request_sha256: Optional[str] = None,
@@ -438,7 +431,7 @@ def read_only_quote(
         return 1
 
     try:
-        quote = json.loads(body, object_pairs_hook=_unique_quote_fields)
+        quote = json.loads(body, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
         print("error: quote endpoint returned invalid JSON", file=sys.stderr)
         return 1
@@ -462,7 +455,7 @@ def load_expected_quote(path: Path) -> dict:
     if len(data) > MAX_QUOTE_FILE_BYTES:
         raise ValueError(f"file exceeds {MAX_QUOTE_FILE_BYTES} bytes")
     try:
-        quote = json.loads(data, object_pairs_hook=_unique_quote_fields)
+        quote = json.loads(data, object_pairs_hook=unique_fields)
     except (ValueError, RecursionError):
         raise ValueError("expected a valid JSON object with unique keys") from None
     if not isinstance(quote, dict) or quote.keys() - {QUOTE_REQUEST_FIELD} != set(QUOTE_FIELDS):
