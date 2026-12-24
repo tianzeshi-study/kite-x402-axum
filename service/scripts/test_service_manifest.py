@@ -486,6 +486,21 @@ class ServiceManifestTests(unittest.TestCase):
                 ("[invalid-token]", "ROUTE_PRICES_USD contains invalid JSON at line 1, column 2"),
                 (DEEP_JSON, "ROUTE_PRICES_USD JSON is nested too deeply"),
                 ("{}", "ROUTE_PRICES_USD must be a JSON array"),
+                # Python's `json` accepts these three; JSON and `serde_json` do
+                # not, so a file that reached the service would stop it at
+                # startup with the same value the loader called valid.
+                (
+                    '[{"method":"GET","path":"/v1/forecast","price":NaN}]',
+                    "ROUTE_PRICES_USD contains the non-JSON constant NaN",
+                ),
+                (
+                    '[{"method":"GET","path":"/v1/forecast","price":Infinity}]',
+                    "ROUTE_PRICES_USD contains the non-JSON constant Infinity",
+                ),
+                (
+                    '[{"method":"GET","path":"/v1/forecast","price":-Infinity}]',
+                    "ROUTE_PRICES_USD contains the non-JSON constant -Infinity",
+                ),
                 (f"[{valid_rule}, null]", "ROUTE_PRICES_USD rule 2 must be an object"),
                 (f'[{valid_rule}, {{"method":"POST"}}]', "ROUTE_PRICES_USD rule 2 needs a string path"),
                 ('[{"method":1,"path":"/v1/forecast"}]', "ROUTE_PRICES_USD rule 1 needs a string method"),
