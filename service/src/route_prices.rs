@@ -1062,4 +1062,48 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn hostile_paths_never_reach_the_prometheus_labels() {
+        let mut rng = crate::test_util::Rng::new(0x1abe1);
+        let atoms = [
+            "a", "7", "/", "{id}", "{", "}", "\"", "\\", "\n", "%22", "%5C", "%0A", "%", "é", " ",
+            "?", "#", "..", "%2e", "v1",
+        ];
+        let mut accepted = 0;
+        for _ in 0..20_000 {
+            let tail: String = (0..rng.below(6))
+                .map(|_| atoms[rng.index(atoms.len())])
+                .collect();
+            let rules =
+                json!([{ "method": "GET", "path": format!("/v1/{tail}"), "price": "0.01" }]);
+            let default = Arc::new(
+                default_config()
+                    .as_ref()
+                    .clone()
+                    .with_metrics(Arc::new(PaymentMetrics::new())),
+            );
+            let Ok(prices) =
+                RoutePrices::parse(&rules.to_string(), false, default, Vec::new(), true)
+            else {
+                continue;
+            };
+            accepted += 1;
+            let mut out = String::new();
+            prices.append_prometheus(&mut out);
+            // One challenge sample and two settlement samples, each on one line,
+            // with only the quotes that delimit the label values.
+            let samples: Vec<_> = out.lines().filter(|l| !l.starts_with('#')).collect();
+            assert_eq!(samples.len(), 3, "{tail:?}: {out}");
+            for line in &samples {
+                let quotes = line.matches('"').count();
+                assert!(quotes == 4 || quotes == 6, "{tail:?}: {line}");
+                assert!(!line.contains('\\'), "{tail:?}: {line}");
+            }
+        }
+        assert!(
+            accepted > 100,
+            "the generator must reach the accepted cases"
+        );
+    }
 }
