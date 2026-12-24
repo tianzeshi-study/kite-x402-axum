@@ -1,4 +1,11 @@
 //! Payment versions are validated locally for both supported header names.
+//!
+//! The middleware accepts `x402Version == 2` only. Any other value (including
+//! missing, non-integer, negative, or out-of-range values) must be rejected with
+//! a `402 Payment Required` challenge before the facilitator or upstream is
+//! contacted. These tests also pin header precedence: `PAYMENT-SIGNATURE` is the
+//! preferred header and must not fall back to `X-PAYMENT` when present but
+//! invalid.
 
 mod common;
 
@@ -8,12 +15,16 @@ use common::*;
 use kite_x402_axum::types::ResourceInfo;
 use serde_json::json;
 
+/// Rejects every unsupported `x402Version` shape for both header names without
+/// invoking the facilitator, upstream, or settlement path.
 #[tokio::test]
 async fn invalid_versions_are_rejected_before_any_downstream_call() {
     let mocks = Mocks::start().await;
     let app = mocks.app();
     let requirements = probe_requirements(&app, "/v1/forecast").await;
 
+    // Covers integer boundaries, missing/null fields, string and float types,
+    // negative values, and values above the `u32` range.
     let versions = [
         Some(json!(0)),
         Some(json!(1)),
@@ -65,6 +76,8 @@ async fn invalid_versions_are_rejected_before_any_downstream_call() {
     }
 }
 
+/// A valid version-2 payload completes the full verify -> upstream -> settle
+/// flow regardless of which supported header name carries it.
 #[tokio::test]
 async fn version_two_completes_payment_flow_with_either_header_name() {
     for header_name in ["PAYMENT-SIGNATURE", "X-PAYMENT"] {
@@ -106,6 +119,8 @@ async fn version_two_completes_payment_flow_with_either_header_name() {
     }
 }
 
+/// When `PAYMENT-SIGNATURE` is present but invalid, the middleware must not
+/// silently fall back to a valid `X-PAYMENT` header.
 #[tokio::test]
 async fn invalid_preferred_header_does_not_fall_back_to_valid_legacy_payment() {
     let mocks = Mocks::start().await;
@@ -134,6 +149,8 @@ async fn invalid_preferred_header_does_not_fall_back_to_valid_legacy_payment() {
     assert!(mocks.timeline().is_empty());
 }
 
+/// A valid `PAYMENT-SIGNATURE` takes precedence, so an unsupported legacy
+/// `X-PAYMENT` header is ignored rather than causing rejection.
 #[tokio::test]
 async fn valid_preferred_header_ignores_unsupported_legacy_payment() {
     let mocks = Mocks::start().await;
@@ -160,5 +177,4 @@ async fn valid_preferred_header_ignores_unsupported_legacy_payment() {
         true
     );
     assert_eq!(body_json(response).await, json!({ "upstream": true }));
-    assert_eq!(mocks.timeline(), vec!["verify", "upstream", "settle"]);
-}
+    assert_eq!(mocks.tim
