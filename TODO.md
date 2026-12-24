@@ -99,3 +99,8 @@ the upstream base path — is fixed and covered there too. See the root README's
 `EXTRA_PAYMENT_OPTIONS` env) and matches the client's `accepted` on the
 semantic fields with TypeScript-SDK semantics (`maxTimeoutSeconds` and
 `extra` are advisory). See PRs #72 and #75.
+
+Unit tests in `payment_options.rs` exercise `requirements_all()` and
+`find_matching_requirements()` directly, including the advisory-field
+edge cases (`maxTimeoutSeconds`/`extra` mismatches still match) and the
+no-overlap case (returns `None`).
