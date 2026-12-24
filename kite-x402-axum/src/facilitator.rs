@@ -194,8 +194,8 @@ async fn read_bounded_body(
 }
 
 /// HTTP client for one facilitator base URL (e.g.
-/// `https://facilitator.pieverse.io/v2`, keeping the `/v2`: the facilitator
-/// appends `/verify` and `/settle` to whatever base URL it is given).
+/// `https://facilitator.pieverse.io/v2`). Operation names are appended to
+/// the URL path, preserving the query and ignoring the fragment.
 #[derive(Clone)]
 pub struct FacilitatorClient {
     http: reqwest::Client,
@@ -266,9 +266,13 @@ impl FacilitatorClient {
             .redirect(crate::proxy::same_origin_redirect_policy())
             .build()
             .expect("reqwest client with default TLS backend");
+        let mut base_url = base_url.into();
+        if !base_url.contains(['?', '#']) {
+            base_url.truncate(base_url.trim_end_matches('/').len());
+        }
         Self {
             http,
-            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            base_url,
             retry_config: RetryConfig::default(),
         }
     }
@@ -282,7 +286,7 @@ impl FacilitatorClient {
         Self::with_timeout(base_url, timeout).with_retry_config(retry_config)
     }
 
-    /// Calls `POST {base_url}/verify`.
+    /// Posts to the facilitator's `/verify` endpoint.
     pub async fn verify(
         &self,
         payload: &PaymentPayload,
@@ -291,7 +295,7 @@ impl FacilitatorClient {
         self.call("verify", payload, requirements).await
     }
 
-    /// Calls `POST {base_url}/settle`.
+    /// Posts to the facilitator's `/settle` endpoint.
     pub async fn settle(
         &self,
         payload: &PaymentPayload,
@@ -325,7 +329,7 @@ impl FacilitatorClient {
             scheme: String,
             network: String,
         }
-        let url = format!("{}/supported", self.base_url);
+        let url = self.endpoint_url("supported");
         let response = self.http.get(&url).send().await?;
         let status = response.status();
         let bytes = read_bounded_body(response, "probe").await?;
@@ -370,6 +374,17 @@ impl FacilitatorClient {
             status: status.as_u16(),
             body,
         })
+    }
+
+    fn endpoint_url(&self, op: &str) -> String {
+        let Ok(mut url) = reqwest::Url::parse(&self.base_url) else {
+            // 交给 reqwest 按现有方式报告请求构建错误。
+            return self.base_url.clone();
+        };
+        let path = format!("{}/{op}", url.path().trim_end_matches('/'));
+        url.set_path(&path);
+        url.set_fragment(None);
+        url.into()
     }
 
     async fn call<T: serde::de::DeserializeOwned>(
@@ -431,7 +446,7 @@ impl FacilitatorClient {
             payment_requirements: requirements,
         };
 
-        let url = format!("{}/{op}", self.base_url);
+        let url = self.endpoint_url(op);
         let log_url = crate::diagnostics::url_for_log(&url);
         tracing::debug!(op = %op, url = %log_url, "Sending HTTP request to facilitator");
 
@@ -510,6 +525,7 @@ mod tests {
     #[derive(Clone, Debug)]
     struct Seen {
         path: String,
+        query: Option<String>,
         content_type: Option<String>,
         body: Value,
     }
@@ -558,6 +574,7 @@ mod tests {
         let path = parts.uri.path().to_owned();
         fake.seen.lock().unwrap().push(Seen {
             path: path.clone(),
+            query: parts.uri.query().map(str::to_owned),
             content_type: parts
                 .headers
                 .get(header::CONTENT_TYPE)
@@ -715,6 +732,39 @@ mod tests {
 
         let paths: Vec<_> = fake.seen().into_iter().map(|s| s.path).collect();
         assert_eq!(paths, vec!["/v2/verify", "/v2/settle"]);
+    }
+
+    #[tokio::test]
+    async fn facilitator_endpoints_extend_the_path_and_preserve_the_query() {
+        let query = "tenant=a%2Fb&tenant=&token=fixture/";
+        for (suffix, expected_query) in [
+            (format!("?{query}"), Some(query)),
+            (format!("?{query}#note"), Some(query)),
+            ("#note".to_owned(), None),
+        ] {
+            let (url, fake) = start().await;
+            let client = FacilitatorClient::new(format!("{url}/v2/tenant%2Fid///{suffix}"));
+            let probe = client.probe_network("eip155:2368").await;
+            let verify = client.verify(&payload(), &requirements()).await;
+            let settle = client.settle(&payload(), &requirements()).await;
+
+            let seen = fake.seen();
+            let targets: Vec<_> = seen
+                .iter()
+                .map(|request| (request.path.as_str(), request.query.as_deref()))
+                .collect();
+            assert_eq!(
+                targets,
+                [
+                    ("/v2/tenant%2Fid/supported", expected_query),
+                    ("/v2/tenant%2Fid/verify", expected_query),
+                    ("/v2/tenant%2Fid/settle", expected_query),
+                ],
+            );
+            probe.unwrap();
+            assert!(verify.unwrap().is_valid);
+            assert!(settle.unwrap().success);
+        }
     }
 
     #[tokio::test]
