@@ -124,6 +124,20 @@ class ReconciliationTests(unittest.TestCase):
                 self.assertEqual((status, result), (1, None))
                 self.assertEqual(errors, f"error: {method} request failed (ValueError)\n")
 
+    def test_non_json_constants_in_rpc_metadata_cannot_confirm_payment(self):
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                self.receipt["metadata"] = {"score": float(token)}
+                status, result, errors = self.run_query()
+                self.assertEqual((status, result), (1, None))
+                self.assertEqual(errors, "error: eth_getTransactionReceipt request failed (ValueError)\n")
+                self.assertNotIn("eth_getBlockByNumber", self.calls)
+
+    def test_rpc_metadata_accepts_quoted_constants_and_finite_numbers(self):
+        self.receipt["metadata"] = {"label": "NaN", "score": 0.5}
+        status, result, errors = self.run_query()
+        self.assertEqual((status, result["status"], errors), (0, "confirmed", ""))
+
     def test_boolean_rpc_response_ids_are_rejected_for_every_method(self):
         methods = (
             "eth_chainId",

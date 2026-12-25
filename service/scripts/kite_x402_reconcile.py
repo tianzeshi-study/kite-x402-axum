@@ -58,6 +58,11 @@ def unique_fields(pairs):
     return fields
 
 
+def reject_constant(token):
+    # Python otherwise accepts bare NaN and +/-Infinity even inside unused RPC fields.
+    raise ValueError
+
+
 def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
     try:
         with http.post(
@@ -76,7 +81,7 @@ def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
                     raise QueryError(f"{method} response exceeded its size limit")
                 body.extend(chunk)
             # 完整读取后才解释RPC结果；截断、超时或超限都不能成为付款确认依据。
-            message = json.loads(body, object_pairs_hook=unique_fields)
+            message = json.loads(body, object_pairs_hook=unique_fields, parse_constant=reject_constant)
     except (requests.RequestException, ValueError, RecursionError) as error:
         raise QueryError(f"{method} request failed ({type(error).__name__})") from None
     if (
