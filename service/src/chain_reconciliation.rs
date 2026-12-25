@@ -759,6 +759,21 @@ mod tests {
         }
     }
 
+    /// Well-formed but wrong values reach the comparisons themselves; the
+    /// random ones only test the parsing in front of them.
+    fn damaged_value(field: &str, rng: &mut crate::test_util::Rng) -> Value {
+        match (field, rng.below(3)) {
+            ("data", 0) => json!(format!("0x{:064x}", rng.below(5000))),
+            ("topics", 0) => json!([
+                TRANSFER,
+                padded_address(&payment().payer),
+                format!("0x{:064x}", rng.below(9))
+            ]),
+            ("address", 0) => json!(format!("0x{:040x}", rng.below(9))),
+            _ => random_json(rng),
+        }
+    }
+
     /// Damage one field of a valid receipt at a time: parsing must never
     /// panic, and "confirmed" must keep requiring the exact transfer.
     #[test]
@@ -782,7 +797,7 @@ mod tests {
             let mut receipt = valid.clone();
             let log = rng.index(2);
             let field = FIELDS[rng.index(FIELDS.len())];
-            receipt["logs"][log][field] = random_json(&mut rng);
+            receipt["logs"][log][field] = damaged_value(field, &mut rng);
             let verdict = check(&receipt);
             // These fields identify the money movement: no other value passes.
             if log == 1 && ["address", "topics", "data"].contains(&field) {
@@ -881,18 +896,7 @@ mod tests {
         for round in 0..400 {
             let mut receipt = valid.clone();
             let field = fields[rng.index(fields.len())];
-            // Well-formed but wrong values reach the comparison itself; the
-            // random ones only test the parsing in front of it.
-            let value = match (field, rng.below(3)) {
-                ("data", 0) => json!(format!("0x{:064x}", rng.below(5000))),
-                ("topics", 0) => json!([
-                    TRANSFER,
-                    padded_address(&payment().payer),
-                    format!("0x{:064x}", rng.below(9))
-                ]),
-                ("address", 0) => json!(format!("0x{:040x}", rng.below(9))),
-                _ => random_json(&mut rng),
-            };
+            let value = damaged_value(field, &mut rng);
             receipt["logs"][1][field] = value.clone();
             let url = mock_rpc_with_block(None, receipt.clone(), "0x11d", canonical.clone()).await;
             let rpc = ChainRpc::new(&url, &url).unwrap();
