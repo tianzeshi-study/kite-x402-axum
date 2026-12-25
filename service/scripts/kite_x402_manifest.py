@@ -32,6 +32,11 @@ PRICING_ENV = {
     "ROUTE_PRICES_USD", "ROUTE_PRICES_REQUIRE_MATCH",
 }
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# The fields of the service's `route_prices::Rule` and `ExtraOption`, both of
+# which are `#[serde(deny_unknown_fields)]`.
+RULE_FIELDS = {"method", "path", "price", "description", "mime_type", "extra_payment_options"}
+OPTION_FIELDS = {"network", "price"}
+
 QUOTE_PATH = "/.well-known/x402/quote"
 DISCOVERY_PATH = "/.well-known/x402"
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -226,9 +231,41 @@ def load_pricing(path, manifest_routes):
     for index, rule in enumerate(rules, start=1):
         if not isinstance(rule, dict):
             raise ManifestError(f"ROUTE_PRICES_USD rule {index} must be an object")
-        for key in ("method", "path"):
+        # `#[serde(deny_unknown_fields)]` on the service's `Rule`: a misspelled
+        # key is a startup failure there and ignored here, so a typo would read
+        # as "the check passed and the service will not start".
+        unknown = sorted(set(rule) - RULE_FIELDS)
+        if unknown:
+            raise ManifestError(
+                f"ROUTE_PRICES_USD rule {index} has fields the service refuses: {', '.join(unknown)}"
+            )
+        for key in ("method", "path", "price"):
             if not isinstance(rule.get(key), str):
                 raise ManifestError(f"ROUTE_PRICES_USD rule {index} needs a string {key}")
+        for key in ("description", "mime_type"):
+            if key in rule and not isinstance(rule[key], str):
+                raise ManifestError(f"ROUTE_PRICES_USD rule {index} needs a string {key} when present")
+        options = rule.get("extra_payment_options")
+        if options is not None:
+            if not isinstance(options, list):
+                raise ManifestError(
+                    f"ROUTE_PRICES_USD rule {index} extra_payment_options must be a JSON array"
+                )
+            for position, option in enumerate(options, start=1):
+                if not isinstance(option, dict):
+                    raise ManifestError(
+                        f"ROUTE_PRICES_USD rule {index} extra_payment_options {position} must be an object"
+                    )
+                unknown = sorted(set(option) - OPTION_FIELDS)
+                if unknown:
+                    raise ManifestError(
+                        f"ROUTE_PRICES_USD rule {index} extra_payment_options {position} has fields the service refuses: {', '.join(unknown)}"
+                    )
+                for key in ("network", "price"):
+                    if not isinstance(option.get(key), str):
+                        raise ManifestError(
+                            f"ROUTE_PRICES_USD rule {index} extra_payment_options {position} needs a string {key}"
+                        )
         route = (rule["method"], rule["path"])
         if route in configured_routes:
             raise ManifestError(f"ROUTE_PRICES_USD rule {index} duplicates {route[0]} {route[1]}")
