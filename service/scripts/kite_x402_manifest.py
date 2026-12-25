@@ -46,6 +46,15 @@ class ManifestError(ValueError):
     """The manifest, pricing configuration, or service response is invalid."""
 
 
+def _reject_json_constant(field):
+    """`parse_constant` for `json.loads` that names the field, not just the token."""
+
+    def reject(token):
+        raise ManifestError(f"{field} contains the non-JSON constant {token}")
+
+    return reject
+
+
 class ManifestLoader(yaml.SafeLoader):
     """Reject repeated YAML keys instead of silently using the last value."""
 
@@ -218,7 +227,14 @@ def load_pricing(path, manifest_routes):
     if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
         raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
     try:
-        rules = json.loads(env.get("ROUTE_PRICES_USD", "[]"))
+        # `json.loads` accepts `NaN`, `Infinity` and `-Infinity`, which are not
+        # JSON and which `serde_json` refuses, so a pricing file this loader
+        # blessed would stop the service at startup instead of being reported
+        # here. Same rule as `parse_response_json` for the responses.
+        rules = json.loads(
+            env.get("ROUTE_PRICES_USD", "[]"),
+            parse_constant=_reject_json_constant("ROUTE_PRICES_USD"),
+        )
     except RecursionError:
         raise ManifestError("ROUTE_PRICES_USD JSON is nested too deeply") from None
     except json.JSONDecodeError as error:
