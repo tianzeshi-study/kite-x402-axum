@@ -36,6 +36,13 @@ PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 # which are `#[serde(deny_unknown_fields)]`.
 RULE_FIELDS = {"method", "path", "price", "description", "mime_type", "extra_payment_options"}
 OPTION_FIELDS = {"network", "price"}
+# The chains `kite_chain_by_name` resolves, with the stablecoin decimals
+# `KiteChain::parse_price` pads a USD price to. The same text is therefore a
+# valid price on one Kite chain and too precise on the other.
+CHAIN_DECIMALS = {"mainnet": 6, "testnet": 18}
+# `KiteChain::parse_price` accepts only digits with at most one decimal point.
+PLAIN_DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+MAX_UINT256_DECIMAL = "115792089237316195423570985008687907853269984665640564039457584007913129639935"
 
 QUOTE_PATH = "/.well-known/x402/quote"
 DISCOVERY_PATH = "/.well-known/x402"
@@ -207,6 +214,46 @@ def dotenv_line(original):
     return original.line + original.string.count("\n", 0, leading)
 
 
+def known_chain(name, location):
+    """The chain the service resolves for `name`, or why it will not start."""
+    chain = name.strip() or "mainnet"
+    if chain not in CHAIN_DECIMALS:
+        raise ManifestError(
+            f"{location} names {name!r}, which the service does not know: use mainnet or testnet"
+        )
+    return chain
+
+
+def check_price(price, chain, location):
+    """Reject a price the service cannot turn into an integer amount.
+
+    The service parses every price once at startup, so a text it refuses is a
+    service that stops after this check reported nothing wrong. The rules are
+    `KiteChain::parse_price`'s: an optional leading `$`, digits with at most one
+    decimal point, no more fractional digits than the chain's stablecoin has, at
+    least one smallest unit, and no more than a uint256 amount of them.
+    """
+    decimals = CHAIN_DECIMALS[chain]
+    text = price.strip()
+    if text.startswith("$"):
+        text = text[1:]
+    if not PLAIN_DECIMAL.fullmatch(text):
+        raise ManifestError(
+            f"{location} has an invalid USD price {price!r}: the service accepts digits "
+            "with at most one decimal point and no sign or exponent"
+        )
+    whole, _, fraction = text.partition(".")
+    if len(fraction) > decimals:
+        raise ManifestError(f"{location} price {price!r} exceeds {decimals} decimal places on {chain}")
+    units = (whole + fraction.ljust(decimals, "0")).lstrip("0") or "0"
+    if units == "0":
+        raise ManifestError(f"{location} price {price!r} is below one unit of the {chain} stablecoin")
+    if len(units) > len(MAX_UINT256_DECIMAL) or (
+        len(units) == len(MAX_UINT256_DECIMAL) and units > MAX_UINT256_DECIMAL
+    ):
+        raise ManifestError(f"{location} price {price!r} is above the uint256 amount on {chain}")
+
+
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
@@ -226,6 +273,9 @@ def load_pricing(path, manifest_routes):
             env[binding.key] = binding.value
     if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
         raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
+    # A rule has no network of its own: its price is quoted on the default
+    # chain, and the decimals a price may carry follow from that chain.
+    default_chain = known_chain(env.get("KITE_NETWORK", ""), "KITE_NETWORK")
     try:
         # `json.loads` accepts `NaN`, `Infinity` and `-Infinity`, which are not
         # JSON and which `serde_json` refuses, so a pricing file this loader
@@ -258,6 +308,7 @@ def load_pricing(path, manifest_routes):
         for key in ("method", "path", "price"):
             if not isinstance(rule.get(key), str):
                 raise ManifestError(f"ROUTE_PRICES_USD rule {index} needs a string {key}")
+        check_price(rule["price"], default_chain, f"ROUTE_PRICES_USD rule {index}")
         for key in ("description", "mime_type"):
             if key in rule and not isinstance(rule[key], str):
                 raise ManifestError(f"ROUTE_PRICES_USD rule {index} needs a string {key} when present")
@@ -282,6 +333,13 @@ def load_pricing(path, manifest_routes):
                         raise ManifestError(
                             f"ROUTE_PRICES_USD rule {index} extra_payment_options {position} needs a string {key}"
                         )
+                # The service refuses an option without a network before it
+                # looks at its price, and prices an option on *its* chain, so
+                # the decimals to enforce are the option's, not the rule's.
+                location = f"ROUTE_PRICES_USD rule {index} extra_payment_options {position}"
+                if not option["network"].strip():
+                    raise ManifestError(f"{location} needs a network")
+                check_price(option["price"], known_chain(option["network"], location), location)
         route = (rule["method"], rule["path"])
         if route in configured_routes:
             raise ManifestError(f"ROUTE_PRICES_USD rule {index} duplicates {route[0]} {route[1]}")

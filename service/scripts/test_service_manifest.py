@@ -545,6 +545,115 @@ class ServiceManifestTests(unittest.TestCase):
                         catalog.load_pricing(path, routes)
                     self.assertEqual(str(error.exception), message)
 
+    def test_pricing_mirrors_the_price_parser_on_the_chain_a_price_is_quoted_on(self):
+        # The service parses every price once at startup, on the chain the price
+        # is quoted for: 18 decimals on testnet, 6 on mainnet. A price the check
+        # accepts and the service refuses is a config that reads as valid and
+        # stops the service on boot, so the loader has to apply the same rules.
+        routes = {("GET", "/v1/forecast")}
+
+        def config(price, extra="", network="mainnet"):
+            rule = f'{{"method":"GET","path":"/v1/forecast","price":"{price}"{extra}}}'
+            lines = ["ROUTE_PRICES_REQUIRE_MATCH=true"]
+            if network is not None:
+                lines.append(f"KITE_NETWORK={network}")
+            lines.append(f"ROUTE_PRICES_USD='[{rule}]'")
+            return "\n".join(lines) + "\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for text, message in (
+                (
+                    config("0.0000005"),
+                    "ROUTE_PRICES_USD rule 1 price '0.0000005' exceeds 6 decimal places on mainnet",
+                ),
+                # The same text is payable on the other chain: the decimals are
+                # the chain's, not a property of the price text.
+                (config("0.0000005", network="testnet"), None),
+                # An absent KITE_NETWORK is the service's mainnet default.
+                (config("0.0000005", network=None), "ROUTE_PRICES_USD rule 1 price '0.0000005' exceeds 6 decimal places on mainnet"),
+                (
+                    config("0"),
+                    "ROUTE_PRICES_USD rule 1 price '0' is below one unit of the mainnet stablecoin",
+                ),
+                (
+                    config("1e-3"),
+                    "ROUTE_PRICES_USD rule 1 has an invalid USD price '1e-3': the service accepts digits with at most one decimal point and no sign or exponent",
+                ),
+                (
+                    config("-1"),
+                    "ROUTE_PRICES_USD rule 1 has an invalid USD price '-1': the service accepts digits with at most one decimal point and no sign or exponent",
+                ),
+                (
+                    config("1."),
+                    "ROUTE_PRICES_USD rule 1 has an invalid USD price '1.': the service accepts digits with at most one decimal point and no sign or exponent",
+                ),
+                (
+                    config(".5"),
+                    "ROUTE_PRICES_USD rule 1 has an invalid USD price '.5': the service accepts digits with at most one decimal point and no sign or exponent",
+                ),
+                (
+                    config("1" + "0" * 72),
+                    "ROUTE_PRICES_USD rule 1 price '1" + "0" * 72 + "' is above the uint256 amount on mainnet",
+                ),
+                # `parse_price` strips, then takes one leading `$`.
+                (config("$0.001"), None),
+                (config(" 0.001 "), None),
+                (
+                    config("0.001", network="kitenet"),
+                    "KITE_NETWORK names 'kitenet', which the service does not know: use mainnet or testnet",
+                ),
+                (config("0.001", network=" mainnet "), None),
+            ):
+                with self.subTest(message=message, text=text):
+                    path.write_text(text, encoding="utf-8")
+                    if message is None:
+                        self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
+                        continue
+                    with self.assertRaises(catalog.ManifestError) as error:
+                        catalog.load_pricing(path, routes)
+                    self.assertEqual(str(error.exception), message)
+
+    def test_pricing_checks_each_extra_option_on_its_own_chain(self):
+        routes = {("GET", "/v1/forecast")}
+
+        def config(options):
+            rule = '{"method":"GET","path":"/v1/forecast","price":"0.001","extra_payment_options":' + options + "}"
+            return f"KITE_NETWORK=mainnet\nROUTE_PRICES_REQUIRE_MATCH=true\nROUTE_PRICES_USD='[{rule}]'\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for text, message in (
+                (
+                    config('[{"network":"testnet","price":"0.0000005"}]'),
+                    None,
+                ),
+                (
+                    config('[{"network":"mainnet","price":"0.0000005"}]'),
+                    "ROUTE_PRICES_USD rule 1 extra_payment_options 1 price '0.0000005' exceeds 6 decimal places on mainnet",
+                ),
+                (
+                    config('[{"network":"testnett","price":"0.1"}]'),
+                    "ROUTE_PRICES_USD rule 1 extra_payment_options 1 names 'testnett', which the service does not know: use mainnet or testnet",
+                ),
+                (
+                    config('[{"network":"","price":"0.1"}]'),
+                    "ROUTE_PRICES_USD rule 1 extra_payment_options 1 needs a network",
+                ),
+                (
+                    config('[{"network":"testnet","price":"0.1"},{"network":"testnet","price":"0"}]'),
+                    "ROUTE_PRICES_USD rule 1 extra_payment_options 2 price '0' is below one unit of the testnet stablecoin",
+                ),
+            ):
+                with self.subTest(message=message, text=text):
+                    path.write_text(text, encoding="utf-8")
+                    if message is None:
+                        self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
+                        continue
+                    with self.assertRaises(catalog.ManifestError) as error:
+                        catalog.load_pricing(path, routes)
+                    self.assertEqual(str(error.exception), message)
+
     def test_pricing_rejects_duplicate_method_and_path(self):
         for route in ("/v1/forecast", "/v1/reports/{id}"):
             with self.subTest(route=route), tempfile.TemporaryDirectory() as directory:
