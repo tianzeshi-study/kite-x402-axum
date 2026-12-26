@@ -6,6 +6,7 @@ import codecs
 import json
 import re
 import sys
+from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
 import requests
@@ -81,8 +82,11 @@ def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
                     raise QueryError(f"{method} response exceeded its size limit")
                 body.extend(chunk)
             # 完整读取后才解释RPC结果；截断、超时或超限都不能成为付款确认依据。
-            message = json.loads(body, object_pairs_hook=unique_fields, parse_constant=reject_constant)
-    except (requests.RequestException, ValueError, RecursionError) as error:
+            # A fractional RPC id can round to 1.0 as a float. Keep 1.0 valid, but compare exactly.
+            message = json.loads(
+                body, object_pairs_hook=unique_fields, parse_constant=reject_constant, parse_float=Decimal
+            )
+    except (requests.RequestException, ValueError, RecursionError, InvalidOperation) as error:
         raise QueryError(f"{method} request failed ({type(error).__name__})") from None
     if (
         not isinstance(message, dict)
