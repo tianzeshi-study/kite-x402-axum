@@ -170,6 +170,16 @@ identically.
 This addition is fully additive: `PaymentConfig` and `x402_payment` are
 unchanged, so existing single-option services keep working as before.
 
+## CORS helper methods
+
+`CorsSecurityGuard::get_cors_headers` advertises the same GET, POST, PUT,
+DELETE, PATCH, HEAD and OPTIONS methods as the example service. This lets
+allowed browser clients complete preflight requests for routes that update
+or delete a resource. Origin matching, credential handling and exposed
+payment headers keep their existing policy. The helper only supplies CORS
+headers: register the actual routes and apply authorization/payment checks
+in the application; advertising a method does not create or authorize it.
+
 ## Error semantics — please read
 
 The payment gate accepts only payloads with `x402Version: 2`, through either
