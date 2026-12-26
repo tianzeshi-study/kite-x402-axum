@@ -73,6 +73,14 @@ gh workflow run release.yml --ref "$RELEASE_TAG" \
   --field passport_evidence=@passport-evidence.json
 ```
 
+The recorder and verifier accept UTF-8 JSON files, including a leading BOM,
+and UTF-16/UTF-32 exports in either byte order. This includes Windows PowerShell
+5's default UTF-16 `Out-File` output. JSON object requirements and the existing
+commit, fixture, payment and chain checks still apply. The scripts do not convert
+the original files. Prefer UTF-8 when preparing `passport-evidence.json` for
+other tools such as `gh workflow run`; this compatibility applies to the three
+Python file inputs (`--capture`, `--passport-output`, and `--evidence`).
+
 Keep the original CLI response local. GitHub stores the verified commit, fixture
 response, `PAYMENT-RESPONSE` fields and chain proof in
 `passport-testnet-acceptance.json`. The proof includes the transaction hash,
