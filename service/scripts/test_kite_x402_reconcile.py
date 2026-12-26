@@ -155,6 +155,28 @@ class ReconciliationTests(unittest.TestCase):
                 self.assertEqual((status, result), (1, None))
                 self.assertIn(f"{method} returned an invalid RPC response", errors)
 
+    def test_fractional_rpc_ids_cannot_round_to_the_requested_id(self):
+        for token in (b"1.0000000000000001", b"0.99999999999999999"):
+            with self.subTest(token=token):
+                def rewrite(method, body):
+                    if method == "eth_getTransactionReceipt":
+                        return body.replace(b'"id": 1', b'"id": ' + token, 1)
+                    return body
+
+                status, result, errors = self.run_query(rewrite_response=rewrite)
+                self.assertEqual((status, result), (1, None))
+                self.assertIn("eth_getTransactionReceipt returned an invalid RPC response", errors)
+                self.assertNotIn("eth_getBlockByNumber", self.calls)
+
+    def test_unrepresentable_rpc_exponent_is_a_query_error(self):
+        def rewrite(method, body):
+            return body.replace(b'"id": 1', b'"id": 1e999999999999999999999', 1)
+
+        status, result, errors = self.run_query(rewrite_response=rewrite)
+        self.assertEqual((status, result), (1, None))
+        self.assertIn("eth_chainId request failed", errors)
+        self.assertEqual(set(self.calls), {"eth_chainId"})
+
     def test_integral_numeric_rpc_response_ids_remain_compatible(self):
         for response_id in (1, 1.0):
             with self.subTest(response_id=response_id):
