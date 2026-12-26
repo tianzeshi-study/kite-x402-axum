@@ -289,7 +289,9 @@ class ClientSettlementTests(unittest.TestCase):
             self.assertNotIn(signed["payload"]["signature"], output)
             raise requests.ReadTimeout()
 
+        # 此授权绑定用例使用POSIX解析器；Windows实际命令由专门回归验证。
         with (
+            patch.object(sys, "platform", "linux"),
             patch.object(sys, "argv", ["kite_x402_client.py", "--url", URL]),
             patch.dict(os.environ, {"X402_PRIVATE_KEY": self.payer_key}),
             patch.object(requests, "request", side_effect=send) as request,
