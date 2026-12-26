@@ -13,7 +13,12 @@
 //! while that request is still running: one payment, two executions.
 //!
 //! `IdempotencyLease` carries the generation of the entry it created and
-//! compares it, the same way `PaymentNonceReservation::drop` does.
+//! compares it, the same way `PaymentNonceReservation::drop` does. The tests
+//! below cover the three ways a stale holder can act after a reclaim:
+//!
+//! - `release` must not clear the current holder's lease;
+//! - `complete` must not publish a result over the current holder's;
+//! - `drop` must still release the key while the holder owns it.
 
 use kite_x402_axum::{
     AcquireResult, IdempotencyCache, IdempotencyConfig, IdempotencyLease, LeaseAcquire,
@@ -28,8 +33,12 @@ use std::time::Duration;
 /// parallel load. 400 ms of slack after a 500 ms sleep keeps the test about a
 /// half second per case without depending on scheduler timing.
 const LEASE_TIMEOUT: Duration = Duration::from_millis(400);
+
+/// Sleep duration guaranteed to exceed [`LEASE_TIMEOUT`], so the original
+/// holder's lease has expired before the retry acquires the key.
 const PAST_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Builds a cache whose lease expires quickly enough to test reclaim behavior.
 fn cache_with_short_lease() -> IdempotencyCache {
     IdempotencyCache::with_config(IdempotencyConfig {
         ttl: Duration::from_secs(300),
@@ -38,6 +47,7 @@ fn cache_with_short_lease() -> IdempotencyCache {
     })
 }
 
+/// Acquires a lease for `key`, panicking if the key is not immediately free.
 fn lease<'a>(cache: &'a IdempotencyCache, key: &str) -> IdempotencyLease<'a> {
     match cache.acquire_lease(key) {
         LeaseAcquire::Acquired(lease) => lease,
@@ -45,6 +55,7 @@ fn lease<'a>(cache: &'a IdempotencyCache, key: &str) -> IdempotencyLease<'a> {
     }
 }
 
+/// A stale `release` must not clear the lease of the holder that reclaimed it.
 #[test]
 fn a_release_from_an_expired_holder_keeps_the_current_lease() {
     let cache = cache_with_short_lease();
@@ -74,6 +85,7 @@ fn a_release_from_an_expired_holder_keeps_the_current_lease() {
     assert_eq!(cache.len(), 0);
 }
 
+/// A stale `complete` must not publish a result over the current holder's.
 #[test]
 fn a_stale_complete_does_not_overwrite_the_current_holder() {
     let cache = cache_with_short_lease();
@@ -98,6 +110,7 @@ fn a_stale_complete_does_not_overwrite_the_current_holder() {
     }
 }
 
+/// Dropping a live lease releases the key so the next request can acquire it.
 #[test]
 fn dropping_a_lease_releases_it_while_the_holder_still_owns_it() {
     let cache = cache_with_short_lease();
