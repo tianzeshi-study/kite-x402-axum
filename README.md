@@ -798,6 +798,43 @@ needs):
 cargo test -p kite-x402-axum
 ```
 
+### Optional vLLM smoke test with local Qwen weights
+
+This test exercises the Axum payment gate and proxy against a real
+[vLLM chat server](https://docs.vllm.ai/en/stable/serving/online_serving/openai_compatible_server/).
+The Axum router runs in process. A loopback mock handles verification and
+settlement with a synthetic signature and receipt. No wallet, chain RPC or
+public gateway is involved. Inference uses local GPU resources.
+
+In a Linux shell with vLLM installed, choose **one** local Qwen2.5 Instruct
+checkpoint with a chat template. Replace the path below. The public model
+alias stays `qwen` when you switch checkpoints.
+
+```bash
+export VLLM_API_KEY="$(openssl rand -hex 32)"
+vllm serve /path/to/Qwen2.5-1.5B-Instruct \
+  --host 127.0.0.1 --port 8000 --served-model-name qwen \
+  --max-model-len 2048 --max-num-seqs 4 --enforce-eager &
+vllm_pid=$!
+```
+
+After startup, run these commands from the repository root in the same
+shell so the test inherits the temporary key.
+
+```bash
+curl --fail http://127.0.0.1:8000/health
+cargo test --locked -p kite-x402-axum --test vllm_chat -- --ignored
+kill "$vllm_pid"
+unset VLLM_API_KEY
+```
+
+The test sends a non-streaming POST, reads the 402 challenge and submits
+a mock payment. It checks the model alias, assistant message, token counts
+and payment receipt without comparing the generated answer to a fixed string.
+The upstream base URL includes `/v1` because the router strips that prefix
+before forwarding. A 401 generally means the keys differ. For a 404 check
+the served alias and the endpoint path. This test is skipped by default.
+
 ### Proxy regression tests
 
 `kite-x402-axum/tests/proxy_regressions.rs` pins down defects that were found
