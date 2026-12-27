@@ -1935,6 +1935,73 @@ async fn durable_settlement_survives_timeout_and_crash_across_replicas() {
 }
 
 #[tokio::test]
+async fn paid_chat_completion_uses_the_post_quote_and_a_single_version_prefix() {
+    let mocks = Mocks::start().await;
+    let path = "/v1/chat/completions";
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        ("UPSTREAM_URL".into(), format!("{}/v1", mocks.upstream_url)),
+        ("UPSTREAM_AUTH_VALUE".into(), "Bearer operator-key".into()),
+        ("ROUTE_PRICES_REQUIRE_MATCH".into(), "true".into()),
+        (
+            "ROUTE_PRICES_USD".into(),
+            json!([{"method":"POST","path":path,"price":"0.003"}]).to_string(),
+        ),
+    ]);
+    let svc = Service::start(env).await;
+    let prompt = json!({
+        "model": "qwen", "messages": [{"role":"user","content":"你好"}],
+        "stream": false, "max_tokens": 32,
+    });
+    let completion = json!({
+        "object": "chat.completion",
+        "choices": [{"message":{"role":"assistant","content":"Hello"}}],
+        "usage": {"prompt_tokens": 9, "completion_tokens": 1, "total_tokens": 10}
+    });
+    let mut reply = UpstreamReply::json(200);
+    reply.body = serde_json::to_vec(&completion).unwrap();
+    mocks.upstream.set_reply(reply);
+
+    // Service::pay probes with GET, which is deliberately not priced here.
+    assert_eq!(svc.get(path).await.status(), 404);
+    assert_eq!(svc.get("/v1/models").await.status(), 404);
+    let quote = svc
+        .get("/.well-known/x402/quote?method=POST&path=/v1/chat/completions")
+        .await;
+    assert_eq!(quote.status(), 200);
+    let quote: Value = quote.json().await.unwrap();
+    let post = || svc.http.post(svc.url(path)).json(&prompt);
+    let unpaid = post().send().await.unwrap();
+    assert_eq!(unpaid.status(), 402);
+    let challenge = header_json(&unpaid, "payment-required");
+    assert_eq!(challenge["accepts"], quote["accepts"]);
+    let terms: PaymentRequirements =
+        serde_json::from_value(challenge["accepts"][0].clone()).unwrap();
+    assert_eq!(terms.amount, "3000000000000000");
+    assert!(mocks.timeline().is_empty());
+
+    let paid = post()
+        .header("authorization", "Bearer caller-key")
+        .header("payment-signature", payment_header(&terms))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paid.status(), 200);
+    assert_eq!(
+        header_json(&paid, "payment-response")["transaction"],
+        TX_HASH
+    );
+    assert_eq!(paid.json::<Value>().await.unwrap(), completion);
+    assert_eq!(mocks.timeline(), ["verify", "upstream", "settle"]);
+    let seen = mocks.upstream.last();
+    assert_eq!(seen.method, "POST");
+    assert_eq!(seen.path_and_query, path);
+    assert_eq!(seen.header_all("authorization"), ["Bearer operator-key"]);
+    assert_eq!(seen.header("payment-signature"), None);
+    assert_eq!(serde_json::from_slice::<Value>(&seen.body).unwrap(), prompt);
+}
+
+#[tokio::test]
 async fn post_bodies_and_headers_travel_through_the_whole_stack() {
     let mocks = Mocks::start().await;
     let svc = Service::start_with(&mocks).await;
