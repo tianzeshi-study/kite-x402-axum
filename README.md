@@ -164,6 +164,42 @@ An upstream `101 Switching Protocols` returns HTTP `502` without settlement or a
 payment receipt; its upgrade headers are not passed to the buyer. This applies
 to flat and route-specific pricing and to the library proxy used on its own.
 
+### Fixed-price token packages
+
+If the upstream enforces model and output limits by path, the offline
+`service/scripts/kite_x402_token_pricing.py` helper can generate a matching
+price table and public discovery list. Specify a fixed base price per
+request (including prompt processing) and a rate per million **output**
+tokens. Prices are illustrative. Create `packages.json` with content like this.
+
+```json
+[
+  {"model":"small","base_usd":"0.001","output_usd_per_million":"2","limits":[128,512]},
+  {"model":"large","base_usd":"0.002","output_usd_per_million":"4","limits":[128,512]}
+]
+```
+
+```sh
+python service/scripts/kite_x402_token_pricing.py packages.json
+```
+
+Review the three generated settings before adding them to the gateway
+environment. They replace the route pricing and discovery lists and enable
+strict matching. Run `cargo run --locked -p kite-x402-service -- --check-config`
+with the deployment's payment configuration before starting the service.
+
+For example, `POST /v1/small/128/chat/completions` costs
+`0.001 + 128 × 2 / 1000000 = 0.001256` USD. The compiler uses integer
+microdollars and rounds the package price up once to six decimal places.
+USD inputs must be plain decimal strings with up to six fractional digits.
+Each model accepts distinct integer limits from 1 through 4096.
+
+The client pays the quoted package price even if generation finishes
+early. Route pricing alone cannot enforce body fields. Use an upstream that
+checks the requested model and output cap, restricts the prompt context and
+allows one completion per call. Do not point these package paths directly
+at a stock OpenAI-compatible server expecting only `/v1/chat/completions`.
+
 ## Rate Limiting
 
 The service includes an in-memory token-bucket rate limiter that guards `/v1/*`
