@@ -392,6 +392,20 @@ Requests using the default price contribute only to the service-wide counters.
 Quote lookups do not emit challenges. The metrics endpoint is unauthenticated,
 so restrict access at your proxy if configured route names are private.
 
+For OpenAI-compatible chat responses, enable `X402_ROUTE_METRICS=true`
+and add `"chat_usage":true` to the relevant `ROUTE_PRICES_USD` rules.
+`kite_x402_chat_tokens_total{method,route,kind}` counts upstream-reported
+`prompt` and `completion` tokens **before settlement**, including generation
+followed by a failed payment. These figures measure model work. They do
+not determine the price or prove a payment. Labels come from configured
+routes only. The service never exports prompts or response model names.
+
+`kite_x402_chat_usage_unavailable_total{method,route}` counts HTTP 200
+responses with content encoding, bodies above 1 MiB or missing, malformed
+or inconsistent usage. Only unencoded `chat.completion` JSON with nonnegative
+32-bit counts summing to `total_tokens` contributes tokens. The response
+bytes and settlement policy are unchanged. Other statuses are ignored.
+
 To see failed settlements per route over the last five minutes:
 
 ```promql
