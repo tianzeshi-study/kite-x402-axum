@@ -565,6 +565,54 @@ class ServiceManifestTests(unittest.TestCase):
                         catalog.load_pricing(path, routes)
                     self.assertEqual(str(error.exception), message)
 
+    def test_pricing_mirrors_the_description_and_mime_type_limits(self):
+        # `route_prices::parse` refuses these values at startup. The description
+        # limit is 500 UTF-8 bytes, so 250 two-byte characters already sit on it;
+        # the mime type must be one concrete type/subtype, which is what makes a
+        # parameter (`;`) and a second `/` impossible.
+        routes = {("GET", "/v1/forecast")}
+        bad_description = (
+            "ROUTE_PRICES_USD rule 1 description must be nonblank, up to 500 UTF-8 bytes, "
+            "and free of control characters"
+        )
+        bad_mime_type = "ROUTE_PRICES_USD rule 1 mime_type must be a concrete type/subtype without parameters"
+
+        def config(field, value):
+            rule = {"method": "GET", "path": "/v1/forecast", "price": "0.001", field: value}
+            encoded = json.dumps(rule, separators=(",", ":"))
+            return f"KITE_NETWORK=mainnet\nROUTE_PRICES_REQUIRE_MATCH=true\nROUTE_PRICES_USD='[{encoded}]'\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for field, value, message in (
+                ("description", "daily weather", None),
+                ("description", "   ", bad_description),
+                ("description", "x" * 500, None),
+                ("description", "x" * 501, bad_description),
+                ("description", "é" * 250, None),
+                ("description", "é" * 251, bad_description),
+                ("description", "forecast\u0007", bad_description),
+                ("description", "forecast\u0085", bad_description),
+                ("mime_type", "application/vnd.api+json", None),
+                ("mime_type", "Text/Plain", None),
+                ("mime_type", "text/plain; charset=utf-8", bad_mime_type),
+                ("mime_type", "text", bad_mime_type),
+                ("mime_type", "text/", bad_mime_type),
+                ("mime_type", "/plain", bad_mime_type),
+                ("mime_type", "text/" + "x" * 127, None),
+                ("mime_type", "text/" + "x" * 128, bad_mime_type),
+                ("mime_type", "text/pl ain", bad_mime_type),
+                ("mime_type", "text/pl/ain", bad_mime_type),
+            ):
+                with self.subTest(field=field, value=value):
+                    path.write_text(config(field, value), encoding="utf-8")
+                    if message is None:
+                        self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
+                        continue
+                    with self.assertRaises(catalog.ManifestError) as error:
+                        catalog.load_pricing(path, routes)
+                    self.assertEqual(str(error.exception), message)
+
     def test_pricing_rejects_duplicate_method_and_path(self):
         for route in ("/v1/forecast", "/v1/reports/{id}"):
             with self.subTest(route=route), tempfile.TemporaryDirectory() as directory:
