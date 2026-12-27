@@ -207,6 +207,17 @@ def dotenv_line(original):
     return original.line + original.string.count("\n", 0, leading)
 
 
+def _unique_pricing_fields(pairs):
+    # Serde rejects repeated fields in both Rule and ExtraOption. Do not let
+    # a later value silently replace an earlier one during offline checks.
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ManifestError(f"ROUTE_PRICES_USD contains duplicate JSON field {key!r}")
+        fields[key] = value
+    return fields
+
+
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
@@ -233,6 +244,7 @@ def load_pricing(path, manifest_routes):
         # here. Same rule as `parse_response_json` for the responses.
         rules = json.loads(
             env.get("ROUTE_PRICES_USD", "[]"),
+            object_pairs_hook=_unique_pricing_fields,
             parse_constant=_reject_json_constant("ROUTE_PRICES_USD"),
         )
     except RecursionError:

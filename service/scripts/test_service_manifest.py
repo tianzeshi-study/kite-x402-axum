@@ -457,6 +457,26 @@ class ServiceManifestTests(unittest.TestCase):
                     with self.assertRaisesRegex(catalog.ManifestError, f"duplicate {key} assignment at line {line}"):
                         catalog.load_pricing(path, routes)
 
+    def test_pricing_rejects_duplicate_json_fields(self):
+        routes = {("GET", "/v1/forecast")}
+        config = "ROUTE_PRICES_REQUIRE_MATCH=true\nROUTE_PRICES_USD="
+        rule = '{"method":"GET","path":"/v1/forecast","price":"0.001",'
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            # A rule and its nested option each have their own price.
+            option = '"extra_payment_options":[{"network":"mainnet","price":"0.1"}]'
+            path.write_text(config + "'[" + rule + option + "}]'\n", encoding="utf-8")
+            catalog.load_pricing(path, routes)
+            for fields, key in (
+                ('"price":"0.002"', "price"),
+                (r'"m\u0065thod":"GET"', "method"),
+                ('"extra_payment_options":[{"network":"mainnet","network":"testnet","price":"0.1"}]', "network"),
+            ):
+                with self.subTest(key=key):
+                    path.write_text(config + "'[" + rule + fields + "}]'\n", encoding="utf-8")
+                    with self.assertRaisesRegex(catalog.ManifestError, f"ROUTE_PRICES_USD.*duplicate.*{key}"):
+                        catalog.load_pricing(path, routes)
+
     def test_pricing_rejects_malformed_dotenv_lines(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / ".env.example"
