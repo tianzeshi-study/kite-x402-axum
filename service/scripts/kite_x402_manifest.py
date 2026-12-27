@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from urllib.parse import quote, urlencode, urlsplit
 
 from dotenv.parser import parse_stream
@@ -218,6 +219,58 @@ def _unique_pricing_fields(pairs):
     return fields
 
 
+# The bytes `ResourceMimeType::parse` allows in a type or subtype name: the
+# RFC 6838 token set. Parameters cannot be part of a name, so the `;` of
+# `text/plain; charset=utf-8` is refused, as is a second `/`.
+MIME_NAME_BYTES = frozenset(b"!#$&^_.+-")
+
+
+def check_description(description, location):
+    """Reject a description the service refuses at startup.
+
+    `route_prices::parse` refuses a description that is blank, longer than 500
+    UTF-8 bytes, or carries a control character. The limit is bytes, not
+    characters: 250 two-byte characters already sit on it and 251 exceed it.
+    """
+    if (
+        not description.strip()
+        or len(description.encode("utf-8")) > 500
+        or any(unicodedata.category(char) == "Cc" for char in description)
+    ):
+        raise ManifestError(
+            f"{location} description must be nonblank, up to 500 UTF-8 bytes, "
+            "and free of control characters"
+        )
+
+
+def check_mime_type(value, location):
+    """Reject a mime type the service refuses at startup.
+
+    `ResourceMimeType::parse` takes one `/`, then requires each side to start
+    with an ASCII alphanumeric, stay within 127 bytes, and use only the RFC 6838
+    token bytes.
+    """
+
+    def valid_name(name):
+        return (
+            bool(name)
+            and name[0:1].isalnum()
+            and len(name) <= 127
+            and all(
+                byte in MIME_NAME_BYTES or 48 <= byte <= 57 or 65 <= byte <= 90
+                or 97 <= byte <= 122
+                for byte in name
+            )
+        )
+
+    raw = value.encode("utf-8")
+    kind, separator, subtype = raw.partition(b"/")
+    if not separator or not (valid_name(kind) and valid_name(subtype)):
+        raise ManifestError(
+            f"{location} mime_type must be a concrete type/subtype without parameters"
+        )
+
+
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
@@ -273,6 +326,13 @@ def load_pricing(path, manifest_routes):
         for key in ("description", "mime_type"):
             if key in rule and not isinstance(rule[key], str):
                 raise ManifestError(f"ROUTE_PRICES_USD rule {index} needs a string {key} when present")
+            if key in rule:
+                # `route_prices::parse` refuses both at startup, so a value it
+                # rejects has to be rejected here instead of reading as "the
+                # check passed and the service will not start".
+                (check_description if key == "description" else check_mime_type)(
+                    rule[key], f"ROUTE_PRICES_USD rule {index}"
+                )
         options = rule.get("extra_payment_options")
         if options is not None:
             if not isinstance(options, list):
