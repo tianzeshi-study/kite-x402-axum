@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import requests
 from eth_account import Account
 
-from kite_x402_client import b64_decode_json, build_payment_header
+from kite_x402_client import b64_decode_json, build_payment_header, settlement_details_match
 from kite_x402_reconcile import NETWORKS, QueryError, hex_field, padded_address, quantity, reconcile, rpc_call
 
 
@@ -91,7 +91,8 @@ def check_payment(http, args, private_key):
         # 授权构造尚未产生签名 HTTP 请求；与发送后需要先对账的未知付款状态区分。
         # 签名库异常可能包含输入值，只报告固定诊断，不回显底层异常。
         raise SmokeError("could not construct payment authorization; no signed request was sent") from None
-    args.nonce = b64_decode_json(header)["payload"]["authorization"]["nonce"]
+    authorization = b64_decode_json(header)["payload"]["authorization"]
+    args.nonce = authorization["nonce"]
     print(json.dumps({
         "stage": "signed_request", "network": NETWORK, "asset": ASSET,
         "payer": args.payer, "pay_to": args.pay_to, "amount": str(args.amount), "nonce": args.nonce,
@@ -106,6 +107,8 @@ def check_payment(http, args, private_key):
         args.transaction = hex_field(settlement.get("transaction"), 32)
         if settlement.get("success") is not True or settlement.get("network") != NETWORK or not args.transaction:
             raise SmokeError("PAYMENT-RESPONSE does not confirm a valid Kite testnet transaction")
+        if not settlement_details_match(settlement, authorization):
+            raise SmokeError("PAYMENT-RESPONSE payer or amount does not match the signed authorization")
         print(json.dumps({"stage": "settlement_receipt", "transaction": args.transaction}), file=sys.stderr, flush=True)
         for attempt in range(5):
             proof = reconcile(http, args)

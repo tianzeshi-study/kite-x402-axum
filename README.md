@@ -1256,6 +1256,8 @@ python service/scripts/kite_x402_testnet_smoke.py \
 ```
 
 The script checks the challenge and payer's pieUSD balance before signing.
+If `PAYMENT-RESPONSE` includes a non-null `payer` or `amount`, the script
+checks it against the signed authorization before looking up the transaction.
 Exit code `0` and `upstream_verified: true` mean the paid HTTP response matched
 the fixture and the transaction in `PAYMENT-RESPONSE` proved the expected
 transfer on Kite testnet. Save the transaction hash from the JSON output as
