@@ -25,6 +25,9 @@ RECIPIENT = "0x" + "22" * 20
 NONCE = "0x" + "33" * 32
 TRANSACTION = "0x" + "44" * 32
 RECEIPT = {"success": True, "network": NETWORK, "transaction": TRANSACTION}
+UNCONFIRMED_RECEIPT = {
+    **RECEIPT, "success": False, "errorReason": "settlement_outcome_unconfirmed",
+}
 OPTION = {
     "scheme": "exact", "network": NETWORK, "asset": ASSET,
     "amount": "1000", "payTo": RECIPIENT,
@@ -165,6 +168,47 @@ class ClientHttpStatusTests(unittest.TestCase):
                 status, _, errors = self.run_client("http://localhost/v1/fixture", responses=paid_response)
                 self.assertEqual(status, 1)
                 self.assertIn("HTTP 304 Not Modified", errors)
+                self.assertIn("Reconcile the original payment before retrying", errors)
+                self.assertNotIn("--transaction", errors)
+
+    def test_unconfirmed_settlement_402_reports_transaction_without_claiming_success(self):
+        receipt = {**UNCONFIRMED_RECEIPT, "payer": PAYER, "amount": "1000"}
+        for mode in ("--payment-json", "--payment-events-json"):
+            with self.subTest(mode=mode), patch.object(client, "reconcile") as reconcile:
+                status, output, errors = self.run_client(
+                    "http://localhost/v1/fixture",
+                    responses=response(402, receipt),
+                    args=(mode, "--verify-on-chain"),
+                )
+                self.assertEqual(status, 1)
+                self.assertIn("Reconcile the original payment before retrying", errors)
+                self.assertIn("To reconcile this transaction:", errors)
+                self.assertIn(f"--nonce {NONCE} --transaction {TRANSACTION}", errors)
+                if mode == "--payment-events-json":
+                    self.assertIn("authorization_prepared", output)
+                    self.assertNotIn("payment_completed", output)
+                    self.assertNotIn(TRANSACTION, output)
+                else:
+                    self.assertEqual(output, "")
+                reconcile.assert_not_called()
+
+    def test_unusable_unconfirmed_receipt_keeps_the_authorization_only(self):
+        for code, overrides in (
+            (402, {"errorReason": "invalid_settlement_receipt"}),
+            (402, {"success": True}),
+            (402, {"network": "eip155:2366"}),
+            (402, {"payer": RECIPIENT}),
+            (402, {"amount": "1001"}),
+            (402, {"transaction": "0x1234"}),
+            (503, {}),
+        ):
+            with self.subTest(code=code, overrides=overrides):
+                status, output, errors = self.run_client(
+                    "http://localhost/v1/fixture",
+                    responses=response(code, {**UNCONFIRMED_RECEIPT, **overrides}),
+                    args=("--payment-json",),
+                )
+                self.assertEqual((status, output), (1, ""))
                 self.assertIn("Reconcile the original payment before retrying", errors)
                 self.assertNotIn("--transaction", errors)
 
