@@ -595,4 +595,44 @@ mod tests {
         assert_eq!(summary.successful_count, successes);
         assert_eq!(summary.failed_count, model.len() as u64 - successes);
     }
+
+    #[test]
+    fn concurrent_writers_keep_the_bound_and_every_surviving_record_findable() {
+        let ledger = SettlementLedger::new(100);
+        std::thread::scope(|scope| {
+            for writer in 0..8u64 {
+                let ledger = &ledger;
+                scope.spawn(move || {
+                    for n in 0..400u64 {
+                        ledger.record(SettlementRecord {
+                            tx_hash: format!("0x{writer:x}{n:04x}"),
+                            payer: format!("0xpayer{}", writer % 3),
+                            pay_to: "0xpayee".to_owned(),
+                            amount: Some("1".to_owned()),
+                            asset: "0xasset".to_owned(),
+                            network: "eip155:1".to_owned(),
+                            timestamp_secs: n,
+                            success: true,
+                            error_reason: None,
+                        });
+                    }
+                });
+            }
+        });
+        let recent = ledger.recent(usize::MAX);
+        assert_eq!(recent.len(), 100);
+        for record in &recent {
+            assert_eq!(
+                ledger
+                    .get_by_network_tx(&record.network, &record.tx_hash)
+                    .as_ref(),
+                Some(record)
+            );
+        }
+        let by_payer: usize = (0..3)
+            .map(|p| ledger.find_by_payer(&format!("0xpayer{p}")).len())
+            .sum();
+        assert_eq!(by_payer, 100);
+        assert_eq!(ledger.summary().successful_count, 100);
+    }
 }

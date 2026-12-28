@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import sys
@@ -114,6 +115,28 @@ class ClientPaymentJsonTests(unittest.TestCase):
                 self.assertEqual(summary["transaction"], TRANSACTION)
                 self.assertEqual(summary["network"], NETWORK)
                 self.assertEqual(summary["payer"], PAYER)
+
+    def test_duplicate_receipt_fields_keep_recovery_without_a_summary(self):
+        receipt_json = json.dumps(RECEIPT)
+        cases = (
+            ("success", receipt_json.replace('"success":', '"success": false, "success":')),
+            (
+                "transaction",
+                receipt_json.replace(
+                    '"transaction":',
+                    f'"transaction": "0x{"99" * 32}", "transaction":',
+                ),
+            ),
+        )
+        for field, raw in cases:
+            with self.subTest(field=field):
+                reply = response(200, None)
+                reply.headers["PAYMENT-RESPONSE"] = base64.b64encode(raw.encode()).decode()
+                status, out, err = self.invoke(self.challenge, reply)
+                self.assertEqual((status, out), (1, ""))
+                self.assertIn("invalid PAYMENT-RESPONSE header", err)
+                self.assertIn("--nonce " + NONCE, err)
+                self.assertIn("Reconcile the original payment before retrying", err)
 
     def test_failures_after_signing_leave_stdout_empty_and_keep_recovery(self):
         for reply in (

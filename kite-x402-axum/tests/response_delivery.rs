@@ -79,3 +79,21 @@ async fn complete_body_is_preserved_before_settlement() {
     assert_eq!(mocks.facilitator.settle_count(), 1);
     assert_eq!(body_bytes(response).await, br#"{"upstream":true}"#);
 }
+
+#[tokio::test]
+async fn non_success_upstream_status_is_not_settled() {
+    let mocks = Mocks::start().await;
+    let mut reply = UpstreamReply::json(500);
+    reply.body = br#"{"error":"upstream failed"}"#.to_vec();
+    mocks.upstream.set_reply(reply);
+    let app = build_app(
+        &mocks.facilitator_url,
+        &mocks.upstream_url,
+        &AppOptions::default(),
+    );
+    let response = pay_get(&app, "/v1/data").await;
+    assert_eq!(response.status(), 500);
+    assert_eq!(mocks.facilitator.verify_count(), 1);
+    assert_eq!(mocks.facilitator.settle_count(), 0);
+    assert!(!response.headers().contains_key("payment-response"));
+}

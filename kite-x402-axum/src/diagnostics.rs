@@ -36,12 +36,27 @@ mod tests {
     fn relative_targets_keep_only_the_path() {
         assert_eq!(url_for_log("/v1/pay?token=fixture#fixture"), "/v1/pay");
         assert_eq!(url_for_log("/healthz"), "/healthz");
+        assert_eq!(url_for_log("/"), "/");
+        assert_eq!(url_for_log("/?token=fixture#frag"), "/");
+    }
+
+    #[test]
+    fn credentials_only_absolute_targets_keep_the_endpoint() {
+        assert_eq!(
+            url_for_log("https://fixture:fixture@api.example"),
+            "https://api.example/"
+        );
+        assert_eq!(
+            url_for_log("http://fixture@api.example:8080?token=fixture#fixture"),
+            "http://api.example:8080/"
+        );
     }
 
     #[test]
     fn unsupported_or_malformed_targets_do_not_echo_input() {
         assert_eq!(url_for_log("not an http URL fixture"), "[invalid URL]");
         assert_eq!(url_for_log("mailto:fixture@example.com"), "[invalid URL]");
+        assert_eq!(url_for_log(""), "[invalid URL]");
     }
 
     #[test]
