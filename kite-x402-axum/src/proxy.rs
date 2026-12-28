@@ -126,9 +126,11 @@ fn is_same_origin_hop(from: &reqwest::Url, to: &reqwest::Url) -> bool {
         return false;
     }
     let upgrade = from.scheme() == "http" && to.scheme() == "https";
+    let ports_match_for_upgrade = from.port_or_known_default() == to.port_or_known_default()
+        || (from.port_or_known_default() == Some(80) && to.port_or_known_default() == Some(443));
     let same_origin =
         from.scheme() == to.scheme() && from.port_or_known_default() == to.port_or_known_default();
-    same_origin || upgrade
+    same_origin || (upgrade && ports_match_for_upgrade)
 }
 
 /// Strips one leading `/v1` path segment from `path_and_query`, but only
@@ -532,10 +534,19 @@ mod tests {
             &u("http://127.0.0.1:8080/a"),
             &u("http://127.0.0.1:8080/b")
         ));
-        // an upgrade of the same host is fine, whatever the ports
+        // The conventional HTTP-to-HTTPS upgrade is fine, including explicit
+        // default ports.
         assert!(is_same_origin_hop(
             &u("http://api.example.com/a"),
             &u("https://api.example.com/a")
+        ));
+        assert!(is_same_origin_hop(
+            &u("http://api.example.com:80/a"),
+            &u("https://api.example.com:443/a")
+        ));
+        assert!(is_same_origin_hop(
+            &u("http://api.example.com:8080/a"),
+            &u("https://api.example.com:8080/a")
         ));
         // everything else is a different origin
         assert!(!is_same_origin_hop(
@@ -557,6 +568,14 @@ mod tests {
         assert!(!is_same_origin_hop(
             &u("http://127.0.0.1:8080/a"),
             &u("http://127.0.0.1:9090/a")
+        ));
+        assert!(!is_same_origin_hop(
+            &u("http://api.example.com:8080/a"),
+            &u("https://api.example.com:8443/a")
+        ));
+        assert!(!is_same_origin_hop(
+            &u("http://api.example.com/a"),
+            &u("https://api.example.com:8443/a")
         ));
     }
 
