@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import sys
@@ -73,6 +74,24 @@ class ClientQuoteLockTests(unittest.TestCase):
         self.assertEqual(send.call_count, 2)
         self.assertEqual(send.call_args_list[0].kwargs["headers"], {})
         self.assertEqual(send.call_args_list[1].kwargs["headers"], {"PAYMENT-SIGNATURE": self.sign.return_value})
+
+    def test_duplicate_challenge_fields_block_quote_export_and_payment(self):
+        option = json.dumps({"scheme": "exact", **self.quote})
+        nested_duplicate = option.replace('"amount":', '"amount": "1", "amount":')
+        cases = (
+            ("x402Version", '{"x402Version": 1, "x402Version": 2, "accepts": [' + option + ']}'),
+            ("amount", '{"x402Version": 2, "accepts": [' + nested_duplicate + ']}'),
+        )
+        self.sign.side_effect = AssertionError("ambiguous quote reached the signer")
+        for field, raw in cases:
+            challenge = response(402, **{"Payment-Required": base64.b64encode(raw.encode()).decode()})
+            for args in (["--quote-json"], [*self.payment_args, "--payment-json"]):
+                with self.subTest(field=field, mode=args[-1]):
+                    status, output, errors, send = self.invoke(args, challenge)
+                    self.assertEqual((status, output), (1, ""))
+                    self.assertIn("invalid PAYMENT-REQUIRED header", errors)
+                    send.assert_called_once()
+                    self.sign.assert_not_called()
 
     def test_each_changed_term_stops_before_signing(self):
         for field, value in {

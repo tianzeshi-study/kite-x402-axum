@@ -8,12 +8,19 @@ use axum::{http::StatusCode, Router};
 use common::{build_app, dead_url, pay_get, AppOptions, Mocks};
 use tokio::net::TcpListener;
 
+fn reserved_address(url: &str) -> SocketAddr {
+    url.strip_prefix("http://")
+        .expect("dead URL fixture must use http://")
+        .parse()
+        .expect("dead URL fixture must contain a valid socket address")
+}
+
 #[tokio::test]
 async fn a_competing_server_cannot_turn_an_unreachable_upstream_into_a_404() {
     let mocks = Mocks::start().await;
     let dead = dead_url().await;
     let url: &str = dead.as_ref();
-    let address: SocketAddr = url.strip_prefix("http://").unwrap().parse().unwrap();
+    let address = reserved_address(url);
 
     // 显式模拟旧夹具释放端口后，另一个并行测试绑定同一地址的时序。
     let competing = match TcpListener::bind(address).await {
@@ -61,7 +68,7 @@ async fn the_reserved_endpoint_refuses_connections_instead_of_accepting_them() {
 async fn dropping_the_fixture_releases_its_port_for_the_next_test() {
     let dead = dead_url().await;
     let url: &str = dead.as_ref();
-    let address: SocketAddr = url.strip_prefix("http://").unwrap().parse().unwrap();
+    let address = reserved_address(url);
     drop(dead);
     let listener = TcpListener::bind(address).await.unwrap();
     assert_eq!(listener.local_addr().unwrap(), address);

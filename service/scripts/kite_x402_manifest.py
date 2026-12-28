@@ -32,6 +32,11 @@ PRICING_ENV = {
     "ROUTE_PRICES_USD", "ROUTE_PRICES_REQUIRE_MATCH",
 }
 PLACEHOLDER = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
+# The fields of the service's `route_prices::Rule` and `ExtraOption`, both of
+# which are `#[serde(deny_unknown_fields)]`.
+RULE_FIELDS = {"method", "path", "price", "description", "mime_type", "extra_payment_options"}
+OPTION_FIELDS = {"network", "price"}
+
 QUOTE_PATH = "/.well-known/x402/quote"
 DISCOVERY_PATH = "/.well-known/x402"
 MAX_RESPONSE_BYTES = 256 * 1024
@@ -39,6 +44,15 @@ MAX_RESPONSE_BYTES = 256 * 1024
 
 class ManifestError(ValueError):
     """The manifest, pricing configuration, or service response is invalid."""
+
+
+def _reject_json_constant(field):
+    """`parse_constant` for `json.loads` that names the field, not just the token."""
+
+    def reject(token):
+        raise ManifestError(f"{field} contains the non-JSON constant {token}")
+
+    return reject
 
 
 class ManifestLoader(yaml.SafeLoader):
@@ -193,6 +207,17 @@ def dotenv_line(original):
     return original.line + original.string.count("\n", 0, leading)
 
 
+def _unique_pricing_fields(pairs):
+    # Serde rejects repeated fields in both Rule and ExtraOption. Do not let
+    # a later value silently replace an earlier one during offline checks.
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ManifestError(f"ROUTE_PRICES_USD contains duplicate JSON field {key!r}")
+        fields[key] = value
+    return fields
+
+
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
@@ -213,7 +238,15 @@ def load_pricing(path, manifest_routes):
     if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
         raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
     try:
-        rules = json.loads(env.get("ROUTE_PRICES_USD", "[]"))
+        # `json.loads` accepts `NaN`, `Infinity` and `-Infinity`, which are not
+        # JSON and which `serde_json` refuses, so a pricing file this loader
+        # blessed would stop the service at startup instead of being reported
+        # here. Same rule as `parse_response_json` for the responses.
+        rules = json.loads(
+            env.get("ROUTE_PRICES_USD", "[]"),
+            object_pairs_hook=_unique_pricing_fields,
+            parse_constant=_reject_json_constant("ROUTE_PRICES_USD"),
+        )
     except RecursionError:
         raise ManifestError("ROUTE_PRICES_USD JSON is nested too deeply") from None
     except json.JSONDecodeError as error:
@@ -226,9 +259,41 @@ def load_pricing(path, manifest_routes):
     for index, rule in enumerate(rules, start=1):
         if not isinstance(rule, dict):
             raise ManifestError(f"ROUTE_PRICES_USD rule {index} must be an object")
-        for key in ("method", "path"):
+        # `#[serde(deny_unknown_fields)]` on the service's `Rule`: a misspelled
+        # key is a startup failure there and ignored here, so a typo would read
+        # as "the check passed and the service will not start".
+        unknown = sorted(set(rule) - RULE_FIELDS)
+        if unknown:
+            raise ManifestError(
+                f"ROUTE_PRICES_USD rule {index} has fields the service refuses: {', '.join(unknown)}"
+            )
+        for key in ("method", "path", "price"):
             if not isinstance(rule.get(key), str):
                 raise ManifestError(f"ROUTE_PRICES_USD rule {index} needs a string {key}")
+        for key in ("description", "mime_type"):
+            if key in rule and not isinstance(rule[key], str):
+                raise ManifestError(f"ROUTE_PRICES_USD rule {index} needs a string {key} when present")
+        options = rule.get("extra_payment_options")
+        if options is not None:
+            if not isinstance(options, list):
+                raise ManifestError(
+                    f"ROUTE_PRICES_USD rule {index} extra_payment_options must be a JSON array"
+                )
+            for position, option in enumerate(options, start=1):
+                if not isinstance(option, dict):
+                    raise ManifestError(
+                        f"ROUTE_PRICES_USD rule {index} extra_payment_options {position} must be an object"
+                    )
+                unknown = sorted(set(option) - OPTION_FIELDS)
+                if unknown:
+                    raise ManifestError(
+                        f"ROUTE_PRICES_USD rule {index} extra_payment_options {position} has fields the service refuses: {', '.join(unknown)}"
+                    )
+                for key in ("network", "price"):
+                    if not isinstance(option.get(key), str):
+                        raise ManifestError(
+                            f"ROUTE_PRICES_USD rule {index} extra_payment_options {position} needs a string {key}"
+                        )
         route = (rule["method"], rule["path"])
         if route in configured_routes:
             raise ManifestError(f"ROUTE_PRICES_USD rule {index} duplicates {route[0]} {route[1]}")

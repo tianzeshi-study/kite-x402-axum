@@ -2222,4 +2222,71 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn numeric_settings_are_exact_at_their_boundaries() {
+        for (raw, expected) in [
+            ("99", false),
+            ("100", true),
+            ("1000000", true),
+            ("1000001", false),
+            ("0100", true),
+            ("+100", true),
+            ("-100", false),
+            ("1e3", false),
+            ("1_000", false),
+            ("１００", false),
+            ("18446744073709551616", false),
+        ] {
+            let parsed = parse_settlement_ledger_capacity(Some(raw));
+            assert_eq!(parsed.is_ok(), expected, "{raw:?}");
+            if expected {
+                assert_eq!(parsed.unwrap(), Some(raw.parse::<usize>().unwrap()));
+            }
+        }
+        for blank in [None, Some(""), Some("  \t ")] {
+            assert_eq!(parse_settlement_ledger_capacity(blank), Ok(None));
+            assert_eq!(parse_clock_drift_secs(blank), Ok(None));
+        }
+        assert_eq!(parse_clock_drift_secs(Some(" 0 ")), Ok(Some(0)));
+        assert_eq!(
+            parse_clock_drift_secs(Some("18446744073709551615")),
+            Ok(Some(u64::MAX))
+        );
+        for bad in ["-1", "1.5", "5s", "18446744073709551616"] {
+            assert!(parse_clock_drift_secs(Some(bad)).is_err(), "{bad:?}");
+        }
+        for (raw, port) in [
+            ("1", Some(1)),
+            ("65535", Some(65535)),
+            ("0", None),
+            ("65536", None),
+            ("-1", None),
+            ("80 ", None),
+        ] {
+            assert_eq!(parse_listen_port(raw).ok(), port, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn pay_to_accepts_exactly_a_prefixed_forty_digit_hex_address() {
+        let mut rng = crate::test_util::Rng::new(0x9a7);
+        let alphabet: Vec<char> = "0x0Xaf9Fg \u{e9}".chars().collect();
+        for _ in 0..20_000 {
+            let len = [0, 1, 2, 41, 42, 43, 44][rng.index(7)];
+            let body = rng.string_from(&alphabet, len);
+            let raw = if rng.chance(2) {
+                format!("0x{body}")
+            } else {
+                body
+            };
+            let trimmed = raw.trim();
+            let valid = trimmed.len() == 42
+                && trimmed.starts_with("0x")
+                && trimmed[2..].chars().all(|c| c.is_ascii_hexdigit());
+            assert_eq!(require_pay_to(&raw).is_ok(), valid, "{raw:?}");
+        }
+        let padded = format!("  0x{}\n", "aB".repeat(20));
+        assert_eq!(require_pay_to(&padded).unwrap(), padded.trim());
+    }
 }

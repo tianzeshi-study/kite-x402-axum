@@ -124,6 +124,20 @@ class ReconciliationTests(unittest.TestCase):
                 self.assertEqual((status, result), (1, None))
                 self.assertEqual(errors, f"error: {method} request failed (ValueError)\n")
 
+    def test_non_json_constants_in_rpc_metadata_cannot_confirm_payment(self):
+        for token in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(token=token):
+                self.receipt["metadata"] = {"score": float(token)}
+                status, result, errors = self.run_query()
+                self.assertEqual((status, result), (1, None))
+                self.assertEqual(errors, "error: eth_getTransactionReceipt request failed (ValueError)\n")
+                self.assertNotIn("eth_getBlockByNumber", self.calls)
+
+    def test_rpc_metadata_accepts_quoted_constants_and_finite_numbers(self):
+        self.receipt["metadata"] = {"label": "NaN", "score": 0.5}
+        status, result, errors = self.run_query()
+        self.assertEqual((status, result["status"], errors), (0, "confirmed", ""))
+
     def test_boolean_rpc_response_ids_are_rejected_for_every_method(self):
         methods = (
             "eth_chainId",
@@ -140,6 +154,28 @@ class ReconciliationTests(unittest.TestCase):
                 status, result, errors = self.run_query()
                 self.assertEqual((status, result), (1, None))
                 self.assertIn(f"{method} returned an invalid RPC response", errors)
+
+    def test_fractional_rpc_ids_cannot_round_to_the_requested_id(self):
+        for token in (b"1.0000000000000001", b"0.99999999999999999"):
+            with self.subTest(token=token):
+                def rewrite(method, body):
+                    if method == "eth_getTransactionReceipt":
+                        return body.replace(b'"id": 1', b'"id": ' + token, 1)
+                    return body
+
+                status, result, errors = self.run_query(rewrite_response=rewrite)
+                self.assertEqual((status, result), (1, None))
+                self.assertIn("eth_getTransactionReceipt returned an invalid RPC response", errors)
+                self.assertNotIn("eth_getBlockByNumber", self.calls)
+
+    def test_unrepresentable_rpc_exponent_is_a_query_error(self):
+        def rewrite(method, body):
+            return body.replace(b'"id": 1', b'"id": 1e999999999999999999999', 1)
+
+        status, result, errors = self.run_query(rewrite_response=rewrite)
+        self.assertEqual((status, result), (1, None))
+        self.assertIn("eth_chainId request failed", errors)
+        self.assertEqual(set(self.calls), {"eth_chainId"})
 
     def test_integral_numeric_rpc_response_ids_remain_compatible(self):
         for response_id in (1, 1.0):

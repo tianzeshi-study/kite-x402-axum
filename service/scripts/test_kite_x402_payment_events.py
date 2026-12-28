@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import sys
@@ -145,6 +146,18 @@ class PaymentEventTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("could not write the completion event", err)
         self.assertIn(f"--transaction {TRANSACTION}", err)
+
+    def test_duplicate_receipt_fields_keep_only_authorization_event(self):
+        raw = json.dumps({
+            "success": True, "network": NETWORK, "transaction": TRANSACTION,
+        }).replace('"success":', '"success": false, "success":')
+        reply = response(200, None)
+        reply.headers["PAYMENT-RESPONSE"] = base64.b64encode(raw.encode()).decode()
+        status, out, err = self.run_client(reply)
+        self.assertEqual(status, 1)
+        self.assertEqual(json.loads(out), PREPARED)
+        self.assertIn("invalid PAYMENT-RESPONSE header", err)
+        self.assertIn("Reconcile the original payment before retrying", err)
 
     def test_unsigned_failure_has_no_authorization_event(self):
         status, out, err = self.run_client(None, first=response(503, None))
