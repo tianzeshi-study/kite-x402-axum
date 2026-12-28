@@ -22,7 +22,11 @@ async fn invalid_versions_are_rejected_before_any_downstream_call() {
         None,
         Some(json!(null)),
         Some(json!("2")),
+        Some(json!("02")),
+        Some(json!("")),
+        Some(json!(true)),
         Some(json!(2.5)),
+        Some(json!(2.0)),
         Some(json!(-1)),
         Some(json!(u64::from(u32::MAX) + 1)),
     ];
