@@ -46,3 +46,19 @@ pub trait SettlementStore: std::fmt::Debug + Send + Sync {
         record: &SettlementRecord,
     ) -> Result<bool, SettlementStorageError>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_error_display_preserves_inner_message() {
+        let inner: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "database is locked",
+        ));
+        let err = SettlementStorageError::from(inner);
+
+        assert_eq!(err.to_string(), "database is locked");
+    }
+}
