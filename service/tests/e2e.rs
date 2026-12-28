@@ -5520,6 +5520,59 @@ fn refuses_invalid_webhook_configuration() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn chat_metrics_count_model_work_but_never_label_by_response_or_caller_data() {
+    let mocks = Mocks::start().await;
+    let mut env = Service::base_env(&mocks, free_port());
+    env.extend([
+        ("X402_ROUTE_METRICS".into(), "true".into()),
+        (
+            "ROUTE_PRICES_USD".into(),
+            json!([
+                {"method":"POST","path":"/v1/chat/{id}","price":"0.001","chat_usage":true},
+                {"method":"POST","path":"/v1/other","price":"0.001"}
+            ])
+            .to_string(),
+        ),
+    ]);
+    let svc = Service::start(env).await;
+    let path = "/v1/chat/private-user";
+    let mut reply = UpstreamReply::json(200);
+    reply.body = br#"{ "object":"chat.completion", "model":"private-model", "usage":{"prompt_tokens":11,"completion_tokens":4,"total_tokens":15}}"#.to_vec();
+    mocks.upstream.set_reply(reply.clone());
+    let paid = svc.pay("POST", path, None).await;
+    assert_eq!(paid.status(), 200);
+    assert_eq!(paid.bytes().await.unwrap().as_ref(), reply.body);
+    assert_eq!(svc.pay("POST", "/v1/other", None).await.status(), 200);
+    mocks.facilitator.set_settle(settle_failed(
+        "declined",
+        kite_x402_axum::KITE_TESTNET.network,
+    ));
+    assert_eq!(svc.pay("POST", path, None).await.status(), 402);
+    mocks
+        .facilitator
+        .set_settle(settle_ok(kite_x402_axum::KITE_TESTNET.network));
+    mocks.upstream.set_reply(UpstreamReply::json(200));
+    assert_eq!(svc.pay("POST", path, None).await.status(), 200);
+    mocks.upstream.set_status(503);
+    assert_eq!(svc.pay("POST", path, None).await.status(), 503);
+    let text = svc.get("/metrics/prometheus").await.text().await.unwrap();
+    assert!(!text.contains("private-user") && !text.contains("private-model"));
+    assert_eq!(
+        text.lines()
+            .filter(|l| l.starts_with("kite_x402_chat_"))
+            .count(),
+        3
+    );
+    let labels = r#"method="POST",route="/v1/chat/{id}""#;
+    for (kind, count) in [("prompt", 22), ("completion", 8)] {
+        let name = format!(r#"kite_x402_chat_tokens_total{{{labels},kind="{kind}"}}"#);
+        assert_eq!(prometheus_sample(&text, &name), Some(count));
+    }
+    let missing = format!("kite_x402_chat_usage_unavailable_total{{{labels}}}");
+    assert_eq!(prometheus_sample(&text, &missing), Some(1));
+}
+
+#[tokio::test]
 async fn prometheus_groups_payment_outcomes_by_configured_route() {
     let mocks = Mocks::start().await;
     let mut env = Service::base_env(&mocks, free_port());

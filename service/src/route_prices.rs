@@ -20,6 +20,7 @@ use kite_x402_axum::{
     PaymentMetrics,
 };
 
+use super::chat_usage::{self, ChatUsage};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
@@ -32,6 +33,8 @@ struct Rule {
     price: String,
     description: Option<String>,
     mime_type: Option<String>,
+    #[serde(default)]
+    chat_usage: bool,
     #[serde(default, deserialize_with = "deserialize_extra_options")]
     extra_payment_options: Option<Vec<ExtraOption>>,
 }
@@ -56,12 +59,14 @@ struct RoutePrice {
     extras: Option<Vec<PaymentOption>>,
     mime_type: Option<ResourceMimeType>,
     metric_labels: Option<String>,
+    usage: Option<Arc<ChatUsage>>,
 }
 
 struct ResolvedPrice<'a> {
     config: &'a Arc<PaymentConfig>,
     extras: &'a [PaymentOption],
     mime_type: Option<&'a ResourceMimeType>,
+    usage: Option<&'a Arc<ChatUsage>>,
 }
 
 #[derive(Debug)]
@@ -227,6 +232,8 @@ impl RoutePrices {
                     primary,
                     extras,
                     mime_type,
+                    usage: (rule.chat_usage && metric_labels.is_some())
+                        .then(|| Arc::new(ChatUsage::default())),
                     metric_labels,
                 };
                 if let Some(segments) = segments {
@@ -285,6 +292,12 @@ impl RoutePrices {
         if snapshots.is_empty() {
             return;
         }
+        chat_usage::append(
+            out,
+            self.rules()
+                .filter_map(|rule| Some((rule.metric_labels.as_deref()?, rule.usage.as_deref()?)))
+                .collect(),
+        );
         snapshots.sort_unstable_by_key(|(labels, _)| *labels);
         out.push_str(concat!(
             "# HELP kite_x402_route_challenges_total Payment challenges issued per configured route.\n",
@@ -372,6 +385,7 @@ impl RoutePrices {
         Some(ResolvedPrice {
             config,
             extras,
+            usage: route.and_then(|rule| rule.usage.as_ref()),
             mime_type: route.and_then(|route| route.mime_type.as_ref()),
         })
     }
@@ -653,10 +667,14 @@ pub(super) async fn route_payment(
         config,
         extras,
         mime_type,
+        usage,
     }) = prices.resolve(req.method(), uri.path())
     else {
         return super::not_found().await.into_response();
     };
+    if let Some(usage) = usage {
+        req.extensions_mut().insert(Arc::clone(usage));
+    }
     if let Some(mime_type) = mime_type {
         req.extensions_mut().insert(mime_type.clone());
     }

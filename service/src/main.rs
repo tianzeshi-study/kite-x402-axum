@@ -36,6 +36,7 @@ use kite_x402_axum::{
 use serde_json::json;
 
 mod chain_reconciliation;
+mod chat_usage;
 mod cors;
 mod durable_settlement;
 mod health;
@@ -619,7 +620,15 @@ fn generate_request_id() -> String {
 }
 
 async fn proxy_paid_route(state: State<Arc<UpstreamConfig>>, request: Request) -> Response {
+    let usage = request
+        .extensions()
+        .get::<Arc<chat_usage::ChatUsage>>()
+        .cloned();
     let response = proxy(state, request).await;
+    let response = match usage {
+        Some(usage) => usage.observe(response).await,
+        None => response,
+    };
     let status = response.status();
 
     // A 304 completes cache validation and does not require a redirect hop.
