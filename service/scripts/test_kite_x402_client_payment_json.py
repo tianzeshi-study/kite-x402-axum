@@ -116,6 +116,31 @@ class ClientPaymentJsonTests(unittest.TestCase):
                 self.assertEqual(summary["network"], NETWORK)
                 self.assertEqual(summary["payer"], PAYER)
 
+    def test_non_json_constants_in_challenge_stop_before_signing(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                self.challenge.headers["PAYMENT-REQUIRED"] = client.b64_encode_json({
+                    "x402Version": 2, "accepts": [{**OPTION, "extension": [value]}],
+                })
+                status, out, err = self.invoke(self.challenge)
+                self.assertEqual((status, out), (1, ""))
+                self.assertIn("invalid PAYMENT-REQUIRED header", err)
+
+    def test_non_json_constants_in_receipt_keep_recovery_without_a_summary(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(value=value):
+                reply = response(200, {**RECEIPT, "extension": {"value": value}})
+                status, out, err = self.invoke(self.challenge, reply)
+                self.assertEqual((status, out), (1, ""))
+                self.assertIn("invalid PAYMENT-RESPONSE header", err)
+                self.assertIn("--nonce " + NONCE, err)
+
+    def test_quoted_constant_names_and_finite_numbers_are_valid_in_extensions(self):
+        reply = response(200, {**RECEIPT, "extension": ["NaN", "Infinity", "-Infinity", 1.5]})
+        status, out, _ = self.invoke(self.challenge, reply)
+        self.assertEqual(status, 0)
+        self.assertEqual(json.loads(out)["transaction"], TRANSACTION)
+
     def test_duplicate_receipt_fields_keep_recovery_without_a_summary(self):
         receipt_json = json.dumps(RECEIPT)
         cases = (

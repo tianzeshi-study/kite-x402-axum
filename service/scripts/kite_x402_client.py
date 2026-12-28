@@ -124,8 +124,34 @@ def b64_encode_json(obj: dict) -> str:
     return base64.b64encode(json.dumps(obj).encode("utf-8")).decode("ascii")
 
 
+class _InvalidTimeout(ValueError):
+    """A payment option contains a non-JSON timeout."""
+
+
+def _load_payment_json(data):
+    # Delay rejection until we know whether to give the caller the existing
+    # maxTimeoutSeconds diagnostic. Never let a constant escape in an extension.
+    invalid = object()
+    has_constant = False
+
+    def mark_constant(token):
+        nonlocal has_constant
+        has_constant = True
+        return invalid
+
+    value = json.loads(data, object_pairs_hook=unique_fields, parse_constant=mark_constant)
+    if has_constant:
+        options = value.get("accepts") if isinstance(value, dict) else None
+        if isinstance(options, list) and any(
+            isinstance(option, dict) and option.get("maxTimeoutSeconds") is invalid for option in options
+        ):
+            raise _InvalidTimeout
+        raise ValueError("invalid JSON constant")
+    return value
+
+
 def b64_decode_json(value: str) -> dict:
-    decoded = json.loads(base64.b64decode(value, validate=True), object_pairs_hook=unique_fields)
+    decoded = _load_payment_json(base64.b64decode(value, validate=True))
     if not isinstance(decoded, dict):
         raise ValueError("payment header must contain a JSON object")
     return decoded
@@ -431,7 +457,7 @@ def read_only_quote(
         return 1
 
     try:
-        quote = json.loads(body, object_pairs_hook=unique_fields)
+        quote = _load_payment_json(body)
     except (ValueError, RecursionError):
         print("error: quote endpoint returned invalid JSON", file=sys.stderr)
         return 1
@@ -455,7 +481,7 @@ def load_expected_quote(path: Path) -> dict:
     if len(data) > MAX_QUOTE_FILE_BYTES:
         raise ValueError(f"file exceeds {MAX_QUOTE_FILE_BYTES} bytes")
     try:
-        quote = json.loads(data, object_pairs_hook=unique_fields)
+        quote = _load_payment_json(data)
     except (ValueError, RecursionError):
         raise ValueError("expected a valid JSON object with unique keys") from None
     if not isinstance(quote, dict) or quote.keys() - {QUOTE_REQUEST_FIELD} != set(QUOTE_FIELDS):
@@ -721,6 +747,10 @@ def main() -> int:
 
     try:
         challenge = b64_decode_json(challenge_header)
+    except _InvalidTimeout:
+        print("error: maxTimeoutSeconds must be a positive whole number of seconds; no payment was signed",
+              file=sys.stderr)
+        return 1
     except (ValueError, RecursionError):
         print("error: invalid PAYMENT-REQUIRED header", file=sys.stderr)
         return 1
