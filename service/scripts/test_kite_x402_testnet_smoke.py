@@ -159,6 +159,33 @@ class TestnetSmokeTests(unittest.TestCase):
         self.assertTrue(output["upstream_verified"])
         self.assertEqual(self.calls, [False, True])
 
+    def test_conflicting_receipt_details_fail_even_with_a_matching_chain_transfer(self):
+        for details in (
+            {"payer": PAYEE}, {"amount": str(AMOUNT + 1)},
+            {"payer": True}, {"amount": AMOUNT},
+        ):
+            with (
+                self.subTest(details=details),
+                patch.dict(self.receipt, details),
+                patch.object(smoke, "reconcile", wraps=smoke.reconcile) as lookup,
+            ):
+                self.assertEqual(self.run_smoke(), (1, None))
+                self.assertEqual(self.calls, [False, True])
+                lookup.assert_not_called()
+                self.assertIn("PAYMENT-RESPONSE", self.errors.getvalue())
+                self.assertIn("Reconcile this nonce before retrying", self.errors.getvalue())
+
+    def test_accepts_matching_or_null_optional_receipt_details(self):
+        for details in (
+            {"payer": self.account.address.upper(), "amount": f" 00{AMOUNT} "},
+            {"payer": None, "amount": None},
+        ):
+            with self.subTest(details=details), patch.dict(self.receipt, details):
+                status, output = self.run_smoke()
+                self.assertEqual(status, 0)
+                self.assertTrue(output["upstream_verified"])
+                self.assertEqual(self.calls, [False, True])
+
     def test_does_not_sign_challenges_for_a_different_payment(self):
         for field, value in (
             ("network", "eip155:2366"), ("asset", PAYEE), ("payTo", smoke.ASSET),

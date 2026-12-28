@@ -131,7 +131,7 @@ def b64_decode_json(value: str) -> dict:
     return decoded
 
 
-def _settlement_details_match(settlement: dict, authorization: dict) -> bool:
+def settlement_details_match(settlement: dict, authorization: dict) -> bool:
     """可选回报字段不补造证据；非空时必须匹配本次原授权。"""
     payer = settlement.get("payer")
     if payer is not None and (
@@ -927,7 +927,7 @@ def main() -> int:
         or settlement.get("success") is not True
         or not isinstance(receipt_network, str)
         or receipt_network.strip() != requirements["network"]
-        or not _settlement_details_match(settlement, authorization)
+        or not settlement_details_match(settlement, authorization)
         or not isinstance(transaction, str)
         # 标识形状只用于拒绝畸形服务回报，不能替代链上交易核验。
         or re.fullmatch(r"0x[0-9a-fA-F]{64}", transaction) is None
