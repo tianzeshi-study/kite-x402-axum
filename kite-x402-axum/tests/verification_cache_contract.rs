@@ -78,3 +78,14 @@ fn verification_cache_contract_unrepresentable_deadlines_do_not_poison_lock() {
     cache.clear();
     assert!(cache.get("far").is_none());
 }
+
+#[test]
+fn verification_cache_contract_rejects_empty_keys_without_poisoning() {
+    let cache = VerificationCacheStore::new(Duration::from_secs(60));
+    cache.insert("existing", true, "payer", "1", None);
+    cache.insert("", false, "empty", "0", None);
+    assert!(cache.get("").is_none());
+    assert!(cache.get("existing").unwrap().is_valid);
+    cache.insert("after", false, "payer", "2", None);
+    assert!(!cache.get("after").unwrap().is_valid);
+}
