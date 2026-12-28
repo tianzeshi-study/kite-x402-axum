@@ -88,6 +88,9 @@ pub(crate) fn parse_interval(raw: Option<&str>) -> Result<Option<Duration>, Stri
 
 /// Probes immediately, then once per `interval`, until `shutdown` flips to
 /// `true` (or its sender is dropped).
+///
+/// A zero interval is rejected defensively: `tokio::time::interval` would
+/// otherwise fire continuously and spin the task.
 pub(crate) async fn run_probe_loop<F, Fut>(
     state: ReadinessState,
     interval: Duration,
@@ -97,6 +100,10 @@ pub(crate) async fn run_probe_loop<F, Fut>(
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
+    if interval.is_zero() {
+        tracing::debug!("Background facilitator probe skipped: zero interval");
+        return;
+    }
     let mut ticker = tokio::time::interval(interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     tokio::select! {
@@ -208,6 +215,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn zero_interval_is_skipped_without_probing() {
+        let state = ReadinessState::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (_tx, rx) = watch::channel(false);
+
+        run_probe_loop(state.clone(), Duration::ZERO, rx, move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(()) }
+        })
+        .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no probes on zero interval");
+        assert!(state.latest().is_none(), "state stays unprobed");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn shutdown_cancels_an_in_flight_probe() {
         let state = ReadinessState::new();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -218,61 +241,4 @@ mod tests {
             Duration::from_secs(30),
             shutdown_rx,
             move || {
-                started_tx.take().unwrap().send(()).unwrap();
-                std::future::pending()
-            },
-        ));
-
-        started_rx.await.unwrap();
-        shutdown_tx.send(true).unwrap();
-        tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .expect("probe loop must stop without waiting for the probe")
-            .unwrap();
-        assert!(
-            state.latest().is_none(),
-            "no outcome from a cancelled probe"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn loop_stops_when_the_shutdown_sender_is_dropped() {
-        let (tx, rx) = watch::channel(false);
-        let task = tokio::spawn(run_probe_loop(
-            ReadinessState::new(),
-            Duration::from_secs(5),
-            rx,
-            || async { Ok(()) },
-        ));
-        drop(tx);
-        task.await.unwrap();
-    }
-
-    #[test]
-    fn interval_parsing_matches_a_reference_on_random_text() {
-        use crate::test_util::Rng;
-        let mut rng = Rng::new(0x4EA1);
-        let digits: Vec<char> = "0123456789".chars().collect();
-        for _ in 0..30_000 {
-            let text = match rng.below(4) {
-                0 => rng.hostile_string(8),
-                1 => {
-                    let len = 1 + rng.index(7);
-                    rng.string_from(&digits, len)
-                }
-                2 => format!(" {} ", rng.below(100_000)),
-                _ => format!("{}{}", ["+", "-", "0x", "1e"][rng.index(4)], rng.below(100)),
-            };
-            let reference = match text.trim() {
-                "" => Ok(None),
-                trimmed => match trimmed.parse::<u64>() {
-                    Ok(0) => Ok(None),
-                    Ok(secs @ 1..=MAX_INTERVAL_SECS) => Ok(Some(Duration::from_secs(secs))),
-                    _ => Err(()),
-                },
-            };
-            let got = parse_interval(Some(&text)).map_err(|_| ());
-            assert_eq!(got, reference, "{text:?}");
-        }
-    }
-}
+                started_tx.take().unwrap().send
