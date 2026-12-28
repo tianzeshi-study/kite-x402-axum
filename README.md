@@ -35,6 +35,10 @@ what happens when the facilitator itself can't be reached.
 
 ## Upstream base URL
 
+For a multi-model deployment, the [local vLLM router example](service/examples/VLLM_ROUTER.md)
+maps exact, separately priced POST paths to loopback model servers. It checks
+the selected model and enforces an output token cap before generation.
+
 `UPSTREAM_URL` accepts an origin and optional path prefix, for example
 `https://api.example.com/public`. The service refuses to start if the URL
 contains a query (`?`, even empty) or fragment (`#`, even empty): appending
