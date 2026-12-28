@@ -112,6 +112,7 @@ pub use security_headers::SecurityHeadersConfig;
 pub use settlement_ledger::{
     LedgerSummary, SettlementLedger, SettlementReconciliation, SettlementRecord, SettlementVolume,
 };
+/// Durable settlement storage, including authorization fencing and journaling.
 pub use settlement_store::{SettlementStorageError, SettlementStore};
 pub use sliding_limiter::{SlidingWindowConfig, SlidingWindowLimiter};
 pub use webhook::{
@@ -119,6 +120,7 @@ pub use webhook::{
     WebhookDispatcher, WebhookEventType, WebhookMetricsSnapshot, WebhookPayload,
     DELIVERY_ID_HEADER, EVENT_ID_HEADER, MAX_RETRY_BACKOFF,
 };
+/// HMAC signing helpers for outbound webhook payloads.
 pub use webhook_signing::{
-    sign_payload, verify_signature, verify_signature_at, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+    sign_payload, verify_signature, verify_signature_at, SIGNATURE_HEADER,
 };
