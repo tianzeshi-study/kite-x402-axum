@@ -24,7 +24,26 @@
 //! ◄──────────────────────────────────── 200 JSON + PAYMENT-RESPONSE (tx hash)
 //! ```
 //!
+//! # Quick start
+//!
+//! The common path is three lines: build a [`PaymentConfig`], wrap your
+//! router with [`x402_payment`], and forward paid requests with [`proxy`].
+//!
+//! ```no_run
+//! use axum::{routing::get, Router};
+//! use kite_x402_axum::{proxy, x402_payment, PaymentConfig};
+//!
+//! # async fn build() -> Router {
+//! let config = PaymentConfig::from_env();
+//! Router::new()
+//!     .route("/v1/forecast", get(proxy))
+//!     .layer(axum::middleware::from_fn_with_state(config, x402_payment))
+//! # }
+//! ```
+//!
 //! # Modules
+//!
+//! Core protocol:
 //!
 //! - [`kite`] — the two Kite networks (mainnet/testnet), their stablecoin,
 //!   and the `$0.001`-style price parser. Mirrors `kite.ts` / `kite.go` —
@@ -42,6 +61,28 @@
 //! - [`mod@proxy`] — a minimal reverse-proxy handler that forwards a paid
 //!   request to `UPSTREAM_URL` with the `/v1` prefix stripped and an
 //!   upstream credential injected.
+//! - [`payment_options`] — matching a presented payment against a list of
+//!   [`PaymentOption`]s, used by the multi-option middleware.
+//!
+//! Hardening and operational building blocks (all optional):
+//!
+//! - [`cache_store`] — pluggable verification cache so repeated
+//!   `PAYMENT-SIGNATURE` headers skip the facilitator round-trip.
+//! - [`circuit_breaker`] — trips when the facilitator keeps failing, so a
+//!   dead dependency does not stall every request.
+//! - [`cors_guard`] / [`security_headers`] — opinionated CORS and response
+//!   header defaults for browser-facing deployments.
+//! - [`expiration`] — rejects authorizations whose `validBefore` has passed.
+//! - [`firewall`] — IP allow/deny rules evaluated before payment handling.
+//! - [`idempotency`] — request-level leases and cached responses so a
+//!   retried paid request is not charged twice.
+//! - [`nonce_guard`] — replay protection keyed on the EIP-3009 nonce.
+//! - [`sliding_limiter`] — per-key sliding-window rate limiting.
+//! - [`metrics`] — counters and snapshots exposed in Prometheus text format.
+//! - [`settlement_ledger`] / [`settlement_store`] — durable authorization
+//!   fencing and a journal of settlement attempts for reconciliation.
+//! - [`webhook`] / [`webhook_signing`] — payment event types, an HMAC
+//!   signing helper, and a retrying delivery dispatcher.
 //!
 //! # Error semantics (please read)
 //!
@@ -61,6 +102,23 @@
 //! outcome: reconcile it before retrying or issuing a new payment. What both official SDKs agree on — and what this crate
 //! also guarantees — is untouched: a request is only settled after the
 //! upstream responds with a status below 400.
+//!
+//! # Request lifecycle
+//!
+//! 1. **Guard rails** (optional): firewall, CORS/security headers, rate
+//!    limiting, and nonce replay checks run before any payment work.
+//! 2. **Challenge**: with no `PAYMENT-SIGNATURE` header the middleware
+//!    responds `402` and a base64 `PAYMENT-REQUIRED` header describing the
+//!    accepted [`PaymentOption`]s.
+//! 3. **Verify**: the presented payload is checked against the cache, then
+//!    the facilitator's `/verify` endpoint. Failures return `402`.
+//! 4. **Handle**: the inner handler (typically [`proxy`]) runs and produces
+//!    a response.
+//! 5. **Settle**: only when the response status is below `400`, the
+//!    facilitator's `/settle` endpoint is called and the transaction hash is
+//!    returned in `PAYMENT-RESPONSE`. Settlement results are journaled when a
+//!    [`SettlementStore`] is configured, and events are dispatched to
+//!    configured webhooks.
 
 pub mod cache_store;
 pub mod circuit_breaker;
@@ -120,5 +178,4 @@ pub use webhook::{
     DELIVERY_ID_HEADER, EVENT_ID_HEADER, MAX_RETRY_BACKOFF,
 };
 pub use webhook_signing::{
-    sign_payload, verify_signature, verify_signature_at, SIGNATURE_HEADER, TIMESTAMP_HEADER,
-};
+    sign_payload, verify_signature, verify_signature_at, SIGNATURE_HEA
