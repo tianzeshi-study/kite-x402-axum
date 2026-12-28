@@ -80,13 +80,27 @@ pub struct LedgerSummary {
 }
 
 /// Parses a positive EVM amount and returns its canonical decimal form.
+/// `2^256 - 1` in decimal.
+const UINT256_MAX: &[u8] =
+    b"115792089237316195423570985008687907853269984665640564039457584007913129639935";
+
+/// Whether decimal digits without leading zeros are at most `2^256 - 1`.
+///
+/// Numbers of equal length order the same way as their bytes, so no big-integer
+/// parsing is needed.
+fn fits_uint256(digits: &[u8]) -> bool {
+    digits.len() < UINT256_MAX.len() || (digits.len() == UINT256_MAX.len() && digits <= UINT256_MAX)
+}
+
 pub(crate) fn decimal_uint256(value: &str) -> Option<String> {
     let digits = value.trim_start_matches('0');
-    if digits.is_empty() || digits.len() > 78 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if digits.is_empty() || !fits_uint256(digits.as_bytes()) {
         return None;
     }
-    let amount = digits.parse::<BigUint>().ok()?;
-    (amount.bits() <= 256).then(|| digits.to_owned())
+    digits
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| digits.to_owned())
 }
 
 #[derive(Debug)]
@@ -350,6 +364,34 @@ mod tests {
             timestamp_secs: 1,
             success,
             error_reason: None,
+        }
+    }
+
+    #[test]
+    fn uint256_bound_agrees_with_big_integer_arithmetic() {
+        let max = (BigUint::from(1u8) << 256u32) - 1u8;
+        assert_eq!(UINT256_MAX, max.to_string().as_bytes());
+
+        let check = |text: &str| {
+            let fits = text.parse::<BigUint>().unwrap().bits() <= 256;
+            assert_eq!(decimal_uint256(text).is_some(), fits, "{text}");
+        };
+        // Both sides of the bound, then every single-digit change to it.
+        check(&max.to_string());
+        check(&(&max + 1u8).to_string());
+        for index in 0..UINT256_MAX.len() {
+            for digit in b'0'..=b'9' {
+                let mut text = UINT256_MAX.to_vec();
+                text[index] = digit;
+                check(std::str::from_utf8(&text).unwrap());
+            }
+        }
+        let mut rng = crate::test_util::Rng::new(0x256);
+        for _ in 0..20_000 {
+            let len = 1 + rng.index(80);
+            let mut text = "1".to_owned();
+            text.extend((1..len).map(|_| char::from(b'0' + rng.below(10) as u8)));
+            check(&text);
         }
     }
 
