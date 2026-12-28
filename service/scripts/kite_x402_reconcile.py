@@ -65,6 +65,12 @@ def reject_constant(token):
 
 
 def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
+    def require_success(reply, **_kwargs):
+        # 即使禁用重定向，Requests 也可能为了准备下一跳而读取响应体。
+        if not 200 <= reply.status_code < 300:
+            reply.close()
+            raise QueryError(f"{method} returned HTTP {reply.status_code}")
+
     try:
         with http.post(
             url,
@@ -72,9 +78,8 @@ def rpc_call(http, url, method, *params, timeout=DEFAULT_RPC_TIMEOUT):
             timeout=timeout,
             allow_redirects=False,
             stream=True,
+            hooks={"response": require_success},
         ) as reply:
-            if not 200 <= reply.status_code < 300:
-                raise QueryError(f"{method} returned HTTP {reply.status_code}")
             # 与服务端相同，限制解压后的实际响应字节；长度头可能缺失或只描述压缩体。
             body = bytearray()
             for chunk in reply.iter_content(chunk_size=64 * 1024):

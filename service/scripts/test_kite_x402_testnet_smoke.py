@@ -68,7 +68,7 @@ class TestnetSmokeTests(unittest.TestCase):
             raise requests.Timeout()
         return response(self.paid_status, self.upstream, **{"PAYMENT-RESPONSE": b64_encode_json(self.receipt)})
 
-    def rpc(self, url, *, json, timeout, allow_redirects, stream):
+    def rpc(self, url, *, json, timeout, allow_redirects, stream, hooks):
         self.assertTrue(stream)
         method, params = json["method"], json["params"]
         if method == "eth_chainId":
@@ -100,7 +100,9 @@ class TestnetSmokeTests(unittest.TestCase):
             if self.rpc_not_ready:
                 result = None
                 self.rpc_not_ready = False
-        return response(200, {"jsonrpc": "2.0", "id": json["id"], "result": result})
+        reply = response(200, {"jsonrpc": "2.0", "id": json["id"], "result": result})
+        hooks["response"](reply)
+        return reply
 
     def run_smoke(self):
         out = io.StringIO()

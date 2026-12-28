@@ -65,12 +65,13 @@ class Reply:
             "eth_getBlockByNumber": {"number": RECEIPT_BLOCK, "hash": BLOCK},
         }
 
-    def post(self, url, *, json, timeout, allow_redirects, stream):
+    def post(self, url, *, json, timeout, allow_redirects, stream, hooks):
         reply = requests.Response()
         reply.status_code = 200
         body = {"jsonrpc": "2.0", "id": 1, "result": self.results[json["method"]]}
         reply._content = __import__("json").dumps(body).encode()
         reply._content_consumed = True
+        hooks["response"](reply)
         return reply
 
 

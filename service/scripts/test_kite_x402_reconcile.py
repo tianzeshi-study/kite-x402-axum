@@ -54,7 +54,7 @@ class ReconciliationTests(unittest.TestCase):
         self.timeouts = []
 
     def run_query(self, *extra, rewrite_response=None):
-        def post(url, *, json, timeout, allow_redirects, stream):
+        def post(url, *, json, timeout, allow_redirects, stream, hooks):
             self.assertTrue(stream)
             method = json["method"]
             self.timeouts.append(timeout)
@@ -67,6 +67,7 @@ class ReconciliationTests(unittest.TestCase):
             if rewrite_response:
                 reply._content = rewrite_response(method, reply._content)
             reply._content_consumed = True
+            hooks["response"](reply)
             return reply
 
         stdout, stderr = io.StringIO(), io.StringIO()
