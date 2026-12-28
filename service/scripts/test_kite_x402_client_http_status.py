@@ -46,10 +46,10 @@ def response(status, receipt=RECEIPT):
 
 
 class ClientHttpStatusTests(unittest.TestCase):
-    def run_client(self, url, *, responses=None):
+    def run_client(self, url, *, responses=None, args=()):
         output, errors = io.StringIO(), io.StringIO()
         with (
-            patch.object(sys, "argv", ["kite_x402_client.py", "--url", url]),
+            patch.object(sys, "argv", ["kite_x402_client.py", "--url", url, *args]),
             patch.dict(os.environ, {"X402_PRIVATE_KEY": "synthetic-not-a-key"}, clear=True),
             patch.object(Account, "from_key", return_value=SimpleNamespace(address=PAYER)),
             patch.object(client, "build_payment_header", return_value=PAYMENT) as construct,
@@ -131,6 +131,42 @@ class ClientHttpStatusTests(unittest.TestCase):
                 with self.subTest(code=code, receipt=receipt):
                     status, _, _ = self.run_client("http://localhost/v1/fixture", responses=response(code, receipt))
                     self.assertEqual(status, expected)
+
+    def test_not_modified_reports_matching_transaction_without_claiming_success(self):
+        for mode in ("--payment-json", "--payment-events-json"):
+            with self.subTest(mode=mode), patch.object(client, "reconcile") as reconcile:
+                status, output, errors = self.run_client(
+                    "http://localhost/v1/fixture",
+                    responses=response(304),
+                    args=(mode, "--verify-on-chain"),
+                )
+                self.assertEqual(status, 1)
+                self.assertIn("HTTP 304 Not Modified", errors)
+                self.assertNotIn("redirect", errors)
+                self.assertIn("To reconcile this transaction:", errors)
+                self.assertIn(f"--transaction {TRANSACTION}", errors)
+                self.assertNotIn(TRANSACTION, output)
+                if mode == "--payment-events-json":
+                    self.assertIn("authorization_prepared", output)
+                    self.assertNotIn("payment_completed", output)
+                else:
+                    self.assertEqual(output, "")
+                reconcile.assert_not_called()
+
+    def test_not_modified_with_unusable_receipt_falls_back_to_authorization(self):
+        malformed = response(304)
+        malformed.headers["PAYMENT-RESPONSE"] = "!"
+        for label, paid_response in (
+            ("missing", response(304, None)),
+            ("malformed", malformed),
+            ("mismatched", response(304, {**RECEIPT, "amount": "1001"})),
+        ):
+            with self.subTest(receipt=label):
+                status, _, errors = self.run_client("http://localhost/v1/fixture", responses=paid_response)
+                self.assertEqual(status, 1)
+                self.assertIn("HTTP 304 Not Modified", errors)
+                self.assertIn("Reconcile the original payment before retrying", errors)
+                self.assertNotIn("--transaction", errors)
 
     def test_redirects_and_http_errors_never_trigger_another_payment(self):
         for code in (300, 302, 307, 308, 400, 402, 500, 502):

@@ -872,7 +872,8 @@ def main() -> int:
         return 1
     print(f"HTTP {second.status_code}", file=progress)
 
-    if 300 <= second.status_code < 400:
+    not_modified = second.status_code == 304
+    if 300 <= second.status_code < 400 and not not_modified:
         print(
             "error: signed request returned a redirect status. "
             "Reconcile the original payment before retrying with the final endpoint URL",
@@ -904,7 +905,7 @@ def main() -> int:
                 print("\npayment rejected:")
                 print(pretty(rejection))
 
-    if not machine_output:
+    if not machine_output and not not_modified:
         print("\nresponse body:")
         try:
             print(pretty(second.json()))
@@ -912,13 +913,20 @@ def main() -> int:
             print(second.text)
 
     # 结算回报不能证明 HTTP 操作成功；Requests 也可能直接返回 103 等信息响应。
-    if not 200 <= second.status_code < 300:
+    if not (200 <= second.status_code < 300 or not_modified):
         print(
             "error: signed request did not return HTTP success. "
             "Reconcile the original payment before retrying",
             file=sys.stderr,
         )
         return 1
+
+    if not_modified:
+        print(
+            "error: signed request returned HTTP 304 Not Modified without a response body. "
+            "Reconcile the original payment before retrying",
+            file=sys.stderr,
+        )
 
     transaction = settlement.get("transaction") if settlement is not None else None
     receipt_network = settlement.get("network") if settlement is not None else None
@@ -932,13 +940,17 @@ def main() -> int:
         # 标识形状只用于拒绝畸形服务回报，不能替代链上交易核验。
         or re.fullmatch(r"0x[0-9a-fA-F]{64}", transaction) is None
     ):
-        print(
-            "error: settlement could not be confirmed. Reconcile the original payment before retrying",
-            file=sys.stderr,
-        )
+        if not not_modified:
+            print(
+                "error: settlement could not be confirmed. Reconcile the original payment before retrying",
+                file=sys.stderr,
+            )
         return 1
     transaction_command = shlex.join([*reconcile_command, "--transaction", transaction])
     transaction_hint = f"To reconcile this transaction: {transaction_command}"
+    if not_modified:
+        print(transaction_hint, file=sys.stderr)
+        return 1
     if args.verify_on_chain:
         rpc_args = argparse.Namespace(
             network=requirements["network"],
