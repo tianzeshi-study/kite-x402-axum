@@ -1234,6 +1234,17 @@ impl PaymentSettings {
             validate_payment_options(&primary, &extra_payment_options, "default payment options")
                 .map_err(|error| format!("invalid EXTRA_PAYMENT_OPTIONS: {error}"))?;
         }
+        chain
+            .parse_price(&price_usd)
+            .map_err(|_| invalid_price("PRICE_USD", chain))?;
+        for (index, option) in extra_payment_options.iter().enumerate() {
+            option.chain.parse_price(&option.price_usd).map_err(|_| {
+                invalid_price(
+                    &format!("EXTRA_PAYMENT_OPTIONS entry {}", index + 1),
+                    option.chain,
+                )
+            })?;
+        }
         Ok(Self {
             pay_to,
             network_name,
@@ -1244,17 +1255,6 @@ impl PaymentSettings {
     }
 
     fn check(self) -> Result<(), String> {
-        self.chain
-            .parse_price(&self.price_usd)
-            .map_err(|_| invalid_price("PRICE_USD", self.chain))?;
-        for (index, option) in self.extra_payment_options.iter().enumerate() {
-            option.chain.parse_price(&option.price_usd).map_err(|_| {
-                invalid_price(
-                    &format!("EXTRA_PAYMENT_OPTIONS entry {}", index + 1),
-                    option.chain,
-                )
-            })?;
-        }
         let payment = PaymentConfig::new(
             self.pay_to,
             self.chain,
@@ -1544,8 +1544,8 @@ fn parse_settlement_ledger_capacity(raw: Option<&str>) -> Result<Option<usize>, 
 /// Parses `EXTRA_PAYMENT_OPTIONS` — a comma-separated list of
 /// `<network>:<price>` entries, e.g. `"testnet:0.002,mainnet:$0.05"`.
 /// These are advertised in the 402 challenge after the primary
-/// `KITE_NETWORK`/`PRICE_USD` pair. Unknown networks abort startup; prices
-/// are validated at request time like the primary price.
+/// `KITE_NETWORK`/`PRICE_USD` pair. Unknown networks and invalid prices abort
+/// startup.
 fn parse_extra_payment_options(spec: &str) -> Result<Vec<PaymentOption>, String> {
     let mut options = Vec::new();
     for (index, entry) in spec
