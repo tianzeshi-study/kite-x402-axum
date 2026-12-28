@@ -119,7 +119,7 @@ class PassportReleaseTests(unittest.TestCase):
             "eth_getBlockByNumber": {"number": "0x12", "hash": BLOCK_HASH},
         }
 
-        def post(url, *, json, timeout, allow_redirects, stream):
+        def post(url, *, json, timeout, allow_redirects, stream, hooks):
             self.assertEqual(url, release.RPC_URL)
             self.assertFalse(allow_redirects)
             self.assertTrue(stream)
@@ -132,6 +132,7 @@ class PassportReleaseTests(unittest.TestCase):
             reply = Response()
             reply.status_code = 200
             reply.raw = BytesIO(dumps({"jsonrpc": "2.0", "id": 1, "result": responses[method]}).encode())
+            hooks["response"](reply)
             return reply
 
         return SimpleNamespace(post=post)

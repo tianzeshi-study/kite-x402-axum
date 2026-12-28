@@ -56,8 +56,12 @@ class SyntheticReply:
 
 class ReconciliationBodyLimitTests(unittest.TestCase):
     def call(self, reply):
+        def post(*_args, hooks, **_kwargs):
+            hooks['response'](reply)
+            return reply
+
         http = unittest.mock.Mock()
-        http.post.return_value = reply
+        http.post.side_effect = post
         self.http = http
         return reconcile.rpc_call(http, 'http://rpc.invalid/synthetic', 'eth_chainId')
 
@@ -104,6 +108,46 @@ class ReconciliationBodyLimitTests(unittest.TestCase):
             self.call(reply)
         self.assertEqual(reply.consumed, 0)
         self.assertTrue(reply.closed)
+
+    def test_actual_requests_rejects_rpc_redirect_before_reading_body(self):
+        paths = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                paths.append(self.path)
+                self.rfile.read(int(self.headers['Content-Length']))
+                if self.path == '/rpc':
+                    body = b'Use the new RPC endpoint'
+                    self.send_response(307)
+                    self.send_header('Location', '/moved')
+                else:
+                    body = rpc_body()
+                    self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                with (
+                    requests.Session() as http,
+                    patch.object(requests.Response, 'iter_content', autospec=True,
+                                 side_effect=requests.Response.iter_content) as read_body,
+                ):
+                    http.trust_env = False
+                    with self.assertRaisesRegex(reconcile.QueryError, 'eth_chainId returned HTTP 307'):
+                        reconcile.rpc_call(http, f'http://127.0.0.1:{server.server_port}/rpc', 'eth_chainId')
+                    read_body.assert_not_called()
+                self.assertEqual(paths, ['/rpc'])
+            finally:
+                server.shutdown()
+                worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
 
     def test_invalid_json_closes_reply_and_redacts_response_details(self):
         reply = SyntheticReply(b'private-rpc-response-marker')
