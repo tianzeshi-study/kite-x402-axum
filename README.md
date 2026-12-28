@@ -414,7 +414,7 @@ sum by (method, route) (
 | `X402_DISCOVERY_ROUTES` | Empty | Optional JSON array of concrete method/path pairs to list publicly in `/.well-known/x402`. Each pair must match a pricing rule. |
 | `EXTRA_PAYMENT_OPTIONS` | *(unset)* | Comma-separated default alternatives, e.g. `testnet:0.002,mainnet:$0.05`. A route rule can replace or disable them. |
 | `PORT` | `8402` | Port for the reverse proxy service (1..=65535; `0` is rejected at startup). |
-| `FACILITATOR_URL` | `https://facilitator.pieverse.io/v2` | Kite facilitator URL (retaining `/v2`). |
+| `FACILITATOR_URL` | `https://facilitator.pieverse.io/v2` | Kite facilitator base URL (retain `/v2`). Operation names are appended to the path; query parameters are preserved and fragments are ignored. |
 | `UPSTREAM_TIMEOUT_MS` | `10000` | Upstream request timeout in milliseconds (100..=300000). |
 | `FACILITATOR_TIMEOUT_MS` | `30000` | Facilitator verification/settlement timeout in milliseconds (100..=300000). |
 | `UPSTREAM_AUTH_HEADER` | `Authorization` | Credential header injected into upstream calls; must be a valid header name when a credential is enabled. |
