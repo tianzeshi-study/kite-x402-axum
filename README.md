@@ -1043,6 +1043,12 @@ not confirm that the paid operation completed, even if it includes a settlement
 header. Reconcile the original authorization before retrying; the client does
 not send another payment automatically.
 
+If a signed request returns HTTP 304 Not Modified, the client still exits
+with status 1 under its HTTP 2xx success rule. A matching settlement
+receipt supplies a `--transaction` reconciliation command; otherwise, use
+the original authorization command. The client does not emit a completion
+event or perform on-chain verification for this response.
+
 Add `--verify-on-chain` when the command must also verify the Kite transaction
 receipt. After the paid HTTP response, the client performs read-only RPC calls
 and exits successfully only when the receipt contains the original EIP-3009
