@@ -942,14 +942,23 @@ def main() -> int:
         except (ValueError, RecursionError):
             print(second.text)
 
+    http_success = 200 <= second.status_code < 300
+    settlement_unconfirmed = (
+        second.status_code == 402
+        and settlement is not None
+        and settlement.get("success") is False
+        and settlement.get("errorReason") == "settlement_outcome_unconfirmed"
+    )
+
     # 结算回报不能证明 HTTP 操作成功；Requests 也可能直接返回 103 等信息响应。
-    if not (200 <= second.status_code < 300 or not_modified):
+    if not (http_success or not_modified):
         print(
             "error: signed request did not return HTTP success. "
             "Reconcile the original payment before retrying",
             file=sys.stderr,
         )
-        return 1
+        if not settlement_unconfirmed:
+            return 1
 
     if not_modified:
         print(
@@ -962,7 +971,7 @@ def main() -> int:
     receipt_network = settlement.get("network") if settlement is not None else None
     if (
         settlement is None
-        or settlement.get("success") is not True
+        or (not settlement_unconfirmed and settlement.get("success") is not True)
         or not isinstance(receipt_network, str)
         or receipt_network.strip() != requirements["network"]
         or not settlement_details_match(settlement, authorization)
@@ -970,7 +979,7 @@ def main() -> int:
         # 标识形状只用于拒绝畸形服务回报，不能替代链上交易核验。
         or re.fullmatch(r"0x[0-9a-fA-F]{64}", transaction) is None
     ):
-        if not not_modified:
+        if http_success:
             print(
                 "error: settlement could not be confirmed. Reconcile the original payment before retrying",
                 file=sys.stderr,
@@ -978,7 +987,7 @@ def main() -> int:
         return 1
     transaction_command = shlex.join([*reconcile_command, "--transaction", transaction])
     transaction_hint = f"To reconcile this transaction: {transaction_command}"
-    if not_modified:
+    if not http_success:
         print(transaction_hint, file=sys.stderr)
         return 1
     if args.verify_on_chain:

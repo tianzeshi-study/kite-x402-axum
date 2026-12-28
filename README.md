@@ -1049,6 +1049,13 @@ receipt supplies a `--transaction` reconciliation command; otherwise, use
 the original authorization command. The client does not emit a completion
 event or perform on-chain verification for this response.
 
+If the service returns HTTP 402 with `settlement_outcome_unconfirmed`, the
+payment may already be on-chain. When the response contains a valid transaction
+hash, the network matches, and any reported payer and amount match the original
+authorization, the client also prints a read-only `--transaction` command.
+Otherwise, use the original authorization command. The client still exits with
+status 1 without emitting a completion event or sending another paid request.
+
 Add `--verify-on-chain` when the command must also verify the Kite transaction
 receipt. After the paid HTTP response, the client performs read-only RPC calls
 and exits successfully only when the receipt contains the original EIP-3009
