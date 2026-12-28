@@ -4,7 +4,7 @@
 //! matching to protect upstream resources and facilitator endpoints from malicious callers.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 /// The outcome of an IP firewall evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -115,7 +115,13 @@ impl IpFirewall {
     /// Evaluates whether an incoming IP is allowed or denied.
     #[must_use]
     pub fn evaluate(&self, ip: &IpAddr) -> IpFilterAction {
-        let config = self.config.read().expect("firewall rwlock poisoned");
+        // A poisoned lock only means some other thread panicked while holding it;
+        // the rule set itself is still consistent, so recover instead of panicking
+        // on the request path.
+        let config = self
+            .config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
 
         // 1. Explicit deny rules always take immediate precedence
         for rule in &config.deny_rules {
@@ -146,13 +152,19 @@ impl IpFirewall {
 
     /// Adds a rule to the denylist.
     pub fn deny(&self, rule: FirewallRule) {
-        let mut config = self.config.write().expect("firewall rwlock poisoned");
+        let mut config = self
+            .config
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         config.deny_rules.push(rule);
     }
 
     /// Adds a rule to the allowlist.
     pub fn allow(&self, rule: FirewallRule) {
-        let mut config = self.config.write().expect("firewall rwlock poisoned");
+        let mut config = self
+            .config
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         config.allow_rules.push(rule);
     }
 }
@@ -182,25 +194,4 @@ mod tests {
         for _ in 0..20_000 {
             let network = Ipv4Addr::from(rng.next_u64() as u32);
             // Flip at most one bit so that both verdicts are common.
-            let client = if rng.chance(4) {
-                network
-            } else {
-                Ipv4Addr::from(u32::from(network) ^ (1 << rng.below(32)))
-            };
-            // Built directly so that out-of-range prefixes are covered too.
-            let prefix = rng.below(41) as u8;
-            let rule = FirewallRule::SubnetV4 { network, prefix };
-            let expected = shares_prefix(network, client, prefix);
-            for ip in [IpAddr::V4(client), IpAddr::V6(client.to_ipv6_mapped())] {
-                assert_eq!(rule.matches(&ip), expected, "{network}/{prefix} {ip}");
-
-                // A deny rule wins over an allow rule for the same address.
-                let firewall = IpFirewall::default();
-                firewall.allow(FirewallRule::Exact(ip));
-                assert!(firewall.is_allowed(&ip));
-                firewall.deny(rule.clone());
-                assert_eq!(firewall.is_allowed(&ip), !expected);
-            }
-        }
-    }
-}
+            let client = if rng.chance
