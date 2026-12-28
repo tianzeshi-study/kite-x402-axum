@@ -23,12 +23,18 @@ impl Rng {
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// Uniform-enough value in `0..bound` (`bound` must be non-zero).
+    /// Uniform-enough value in `0..bound`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bound` is zero, since `% 0` would otherwise trap.
     pub(crate) fn below(&mut self, bound: u64) -> u64 {
+        assert!(bound != 0, "Rng::below requires a non-zero bound");
         self.next_u64() % bound
     }
 
     pub(crate) fn index(&mut self, len: usize) -> usize {
+        assert!(len != 0, "Rng::index requires a non-empty range");
         usize::try_from(self.below(len as u64)).expect("index fits usize")
     }
 
@@ -92,5 +98,12 @@ mod tests {
         for _ in 0..2000 {
             assert!(rng.hostile_string(12).chars().count() <= 12);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "Rng::below requires a non-zero bound")]
+    fn below_rejects_a_zero_bound() {
+        let mut rng = Rng::new(4);
+        let _ = rng.below(0);
     }
 }
