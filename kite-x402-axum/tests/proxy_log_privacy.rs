@@ -32,3 +32,21 @@ fn debug_query_invalid_config_does_not_echo_arbitrary_input() {
     );
     assert!(output.contains("invalid URL"));
 }
+
+#[test]
+fn debug_config_omits_auth_value_secret() {
+    let output = format!(
+        "{:?}",
+        UpstreamConfig {
+            http: reqwest::Client::new(),
+            base_url: "https://api.example/base".to_owned(),
+            auth_header: "X-Api-Key".to_owned(),
+            auth_value: "auth-value-privacy-fixture".to_owned(),
+        }
+    );
+    assert!(
+        !output.contains("auth-value-privacy-fixture"),
+        "configured auth value leaked into Debug output"
+    );
+    assert!(output.contains("X-Api-Key"));
+}
