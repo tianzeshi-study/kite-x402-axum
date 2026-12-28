@@ -24,11 +24,18 @@ impl Rng {
     }
 
     /// Uniform-enough value in `0..bound` (`bound` must be non-zero).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bound` is zero, since `% 0` would otherwise trap with a
+    /// division-by-zero panic and hide the real mistake at the call site.
     pub(crate) fn below(&mut self, bound: u64) -> u64 {
+        assert!(bound != 0, "Rng::below requires a non-zero bound");
         self.next_u64() % bound
     }
 
     pub(crate) fn index(&mut self, len: usize) -> usize {
+        assert!(len != 0, "Rng::index requires a non-empty range");
         usize::try_from(self.below(len as u64)).expect("index fits usize")
     }
 
@@ -37,7 +44,16 @@ impl Rng {
     }
 
     /// Random string of `len` characters drawn from `alphabet`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `alphabet` is empty and `len` is non-zero, rather than
+    /// indexing out of bounds on an empty slice.
     pub(crate) fn string_from(&mut self, alphabet: &[char], len: usize) -> String {
+        if len == 0 {
+            return String::new();
+        }
+        assert!(!alphabet.is_empty(), "Rng::string_from requires a non-empty alphabet");
         (0..len)
             .map(|_| alphabet[self.index(alphabet.len())])
             .collect()
@@ -92,5 +108,17 @@ mod tests {
         for _ in 0..2000 {
             assert!(rng.hostile_string(12).chars().count() <= 12);
         }
+    }
+
+    #[test]
+    fn zero_bounds_and_empty_alphabets_are_rejected() {
+        let mut rng = Rng::new(4);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rng.below(0))).is_err());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rng.index(0))).is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| rng.string_from(&[], 4)))
+                .is_err()
+        );
+        assert_eq!(rng.string_from(&[], 0), "");
     }
 }
