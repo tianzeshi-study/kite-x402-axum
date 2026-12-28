@@ -217,6 +217,14 @@ class ReadOnlyQuoteTests(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assert_only_quote_requested()
 
+    def test_non_json_constants_in_quote_extensions_are_rejected(self):
+        self.raw_body = json.dumps(self.payload | {"extension": [float("nan")]}).encode()
+        result = self.invoke()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("invalid JSON", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assert_only_quote_requested()
+
     def test_duplicate_fields_are_rejected_even_when_the_last_value_matches(self):
         body = json.dumps(self.payload).encode()
         for field, response in (
