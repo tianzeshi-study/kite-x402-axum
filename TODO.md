@@ -98,4 +98,8 @@ the upstream base path — is fixed and covered there too. See the root README's
 (`x402_payment_multi` / `MultiPaymentConfig`, plus the service-level
 `EXTRA_PAYMENT_OPTIONS` env) and matches the client's `accepted` on the
 semantic fields with TypeScript-SDK semantics (`maxTimeoutSeconds` and
-`extra` are advisory). See PRs #72 and #75.
+`extra` are advisory). See PRs #72 and #75. The matching semantics are pinned
+by regression tests in `kite-x402-axum/tests/payment_options.rs` (including
+the edge case where a client offers an option whose `extra` differs from the
+advertised one, which must still match), so tightening the comparison later
+will fail loudly rather than silently changing the contract.
