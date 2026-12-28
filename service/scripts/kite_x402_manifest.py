@@ -218,6 +218,33 @@ def _unique_pricing_fields(pairs):
     return fields
 
 
+# `0x` + 40 hex digits, exactly what `require_pay_to` accepts: the prefix is
+# lowercase (the service strips only `0x`), and the digits may be either case.
+PAY_TO_ADDRESS = re.compile(r"0x[0-9A-Fa-f]{40}")
+
+
+def check_pay_to(raw):
+    """Reject a `PAY_TO` the service refuses at startup.
+
+    `main::require_pay_to` trims the value, refuses a blank one, and otherwise
+    requires the address the facilitator settles to: `0x` followed by exactly
+    40 hex digits. A file that names a wallet the service will not boot with is
+    the same failure this checker exists to catch one layer up, so the shape is
+    checked here rather than discovered at startup.
+
+    A file without `PAY_TO` is left alone: `load_pricing` is also run on partial
+    files, and the generator always writes the line, so absence is the caller's
+    question, not this one's.
+    """
+    address = raw.strip()
+    if not address:
+        raise ManifestError("PAY_TO is required (the wallet that receives payment)")
+    if not PAY_TO_ADDRESS.fullmatch(address):
+        raise ManifestError(
+            f"PAY_TO {raw!r} must be a 0x-prefixed 40-character hex address"
+        )
+
+
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
@@ -235,6 +262,11 @@ def load_pricing(path, manifest_routes):
                 line = dotenv_line(binding.original)
                 raise ManifestError(f"duplicate {binding.key} assignment at line {line} in {path.name}")
             env[binding.key] = binding.value
+    if "PAY_TO" in env:
+        # `require_pay_to` runs before the pricing is parsed, so a file that
+        # names a wallet the service refuses has to fail here, not read as
+        # "the check passed and the service will not start".
+        check_pay_to(env["PAY_TO"])
     if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
         raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
     try:
