@@ -107,7 +107,7 @@ pub(crate) fn decimal_uint256(value: &str) -> Option<String> {
 struct Inner {
     records: VecDeque<(SettlementRecord, Option<SettlementReconciliation>)>,
     by_tx: HashMap<(String, String), SettlementRecord>,
-    by_payer: HashMap<String, Vec<SettlementRecord>>,
+    by_payer: HashMap<String, VecDeque<SettlementRecord>>,
     max_records: usize,
 }
 
@@ -214,7 +214,7 @@ impl SettlementLedger {
             .by_payer
             .entry(payer)
             .or_default()
-            .push(record.clone());
+            .push_back(record.clone());
         inner.records.push_back((record, reconciliation));
     }
 
@@ -246,7 +246,7 @@ impl SettlementLedger {
         inner
             .by_payer
             .get(&payer_key(payer))
-            .cloned()
+            .map(|records| records.iter().cloned().collect())
             .unwrap_or_default()
     }
 
