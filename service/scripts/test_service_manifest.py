@@ -565,6 +565,49 @@ class ServiceManifestTests(unittest.TestCase):
                         catalog.load_pricing(path, routes)
                     self.assertEqual(str(error.exception), message)
 
+    def test_pricing_checks_the_address_a_file_names_it_settles_to(self):
+        # `require_pay_to` trims, refuses a blank value, and otherwise requires
+        # `0x` plus exactly 40 hex digits — the assistant here has to refuse the
+        # same text rather than blessing a wallet the service will not boot with.
+        routes = {("GET", "/v1/forecast")}
+        rule = '{"method":"GET","path":"/v1/forecast","price":"0.001"}'
+        address = "0xC0FFEE0000000000000000000000000000C0FFEE"
+        assert len(address) == 42, "the fixture should be a real address shape"
+
+        def config(pay_to):
+            lines = ["KITE_NETWORK=mainnet", "ROUTE_PRICES_REQUIRE_MATCH=true", f"ROUTE_PRICES_USD='[{rule}]'"]
+            if pay_to is not None:
+                lines.insert(0, f"PAY_TO={pay_to}")
+            return "\n".join(lines) + "\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for pay_to, message in (
+                (None, None),
+                (address, None),
+                (f'"{address}"', None),
+                (f'"  {address}  "', None),
+                ("0x" + "a" * 39, "shape"),
+                ("0x" + "a" * 41, "shape"),
+                ("0X" + "a" * 40, "shape"),
+                ("a" * 40, "shape"),
+                ("0x" + "g" * 40, "shape"),
+                ("", "required"),
+            ):
+                with self.subTest(pay_to=pay_to):
+                    path.write_text(config(pay_to), encoding="utf-8")
+                    if message is None:
+                        self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
+                        continue
+                    with self.assertRaises(catalog.ManifestError) as error:
+                        catalog.load_pricing(path, routes)
+                    expected = (
+                        "PAY_TO is required (the wallet that receives payment)"
+                        if message == "required"
+                        else f"PAY_TO {pay_to!r} must be a 0x-prefixed 40-character hex address"
+                    )
+                    self.assertEqual(str(error.exception), expected)
+
     def test_pricing_rejects_duplicate_method_and_path(self):
         for route in ("/v1/forecast", "/v1/reports/{id}"):
             with self.subTest(route=route), tempfile.TemporaryDirectory() as directory:
