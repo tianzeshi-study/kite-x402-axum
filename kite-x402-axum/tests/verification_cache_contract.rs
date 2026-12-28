@@ -1,7 +1,18 @@
 //! Public cache compatibility controls; these also pass on the original implementation.
+//!
+//! These tests pin down the observable contract of [`VerificationCacheStore`] so that
+//! refactors of the internal storage or locking strategy cannot silently change behavior:
+//!
+//! * `get` returns an owned snapshot, so mutating it never affects cached state.
+//! * `insert` overwrites an existing entry, including its validity flag and metadata.
+//! * Per-entry TTLs override the cache default, and a zero TTL means "do not retain".
+//! * Entries for distinct keys are independent of one another.
+//! * `clear` removes everything and the cache remains usable afterwards.
+//! * Unrepresentable deadlines (e.g. `Duration::MAX`) must not poison the internal lock.
 use kite_x402_axum::VerificationCacheStore;
 use std::time::Duration;
 
+/// Snapshots returned by `get` are owned: mutating them must not mutate the cache.
 #[test]
 fn verification_cache_contract_snapshots_are_owned() {
     let cache = VerificationCacheStore::new(Duration::from_secs(60));
@@ -19,6 +30,7 @@ fn verification_cache_contract_snapshots_are_owned() {
     );
 }
 
+/// Re-inserting a key replaces the previous entry, and a zero TTL evicts it.
 #[test]
 fn verification_cache_contract_overwrite_and_zero_ttl() {
     let cache = VerificationCacheStore::new(Duration::from_secs(60));
@@ -30,6 +42,7 @@ fn verification_cache_contract_overwrite_and_zero_ttl() {
     assert!(cache.get("key").is_none());
 }
 
+/// A zero default TTL retains nothing, while an explicit per-entry TTL still applies.
 #[test]
 fn verification_cache_contract_zero_default_and_custom_retention() {
     let cache = VerificationCacheStore::new(Duration::ZERO);
@@ -39,6 +52,7 @@ fn verification_cache_contract_zero_default_and_custom_retention() {
     assert_eq!(cache.get("kept").unwrap().amount, "2");
 }
 
+/// Distinct keys do not collide or overwrite each other's cached values.
 #[test]
 fn verification_cache_contract_independent_keys() {
     let cache = VerificationCacheStore::new(Duration::from_secs(60));
@@ -58,6 +72,7 @@ fn verification_cache_contract_independent_keys() {
     }
 }
 
+/// `clear` drops all entries and leaves the cache ready for new inserts.
 #[test]
 fn verification_cache_contract_clear_and_reuse() {
     let cache = VerificationCacheStore::new(Duration::from_secs(60));
@@ -68,6 +83,7 @@ fn verification_cache_contract_clear_and_reuse() {
     assert!(!cache.get("new").unwrap().is_valid);
 }
 
+/// Deadlines that overflow `Instant` must be handled without leaving the lock poisoned.
 #[test]
 fn verification_cache_contract_unrepresentable_deadlines_do_not_poison_lock() {
     let cache = VerificationCacheStore::new(Duration::MAX);
