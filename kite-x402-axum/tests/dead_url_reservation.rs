@@ -73,3 +73,13 @@ async fn dropping_the_fixture_releases_its_port_for_the_next_test() {
     let listener = TcpListener::bind(address).await.unwrap();
     assert_eq!(listener.local_addr().unwrap(), address);
 }
+
+#[tokio::test]
+async fn the_dead_url_fixture_always_uses_the_http_scheme() {
+    let dead = dead_url().await;
+    let url: &str = dead.as_ref();
+    assert!(
+        url.starts_with("http://"),
+        "dead URL fixture must expose an http:// address, got: {url}"
+    );
+}
