@@ -706,6 +706,7 @@ The wrapper service supports Cross-Origin Resource Sharing (CORS) for web fronte
 - **Zero overhead when disabled**: When `CORS_ORIGIN` is unset (default), CORS middleware is not registered, ensuring zero overhead and complete backward compatibility.
 - **Safe preflight handling**: Browser preflight `OPTIONS` requests receive `204 No Content` with appropriate allow headers without triggering 402 challenges or charging buyers. A preflight includes both `Origin` and `Access-Control-Request-Method`, as defined by the [Fetch Standard](https://fetch.spec.whatwg.org/#http-requests). Ordinary `OPTIONS` requests without the request-method header continue through normal routing and payment checks, including strict-route `404` responses.
 - **Header exposure**: Automatically exposes `Payment-Required`, `Payment-Response`, `X-Payment`, `Payment-Signature`, and `Retry-After` via `Access-Control-Expose-Headers`, allowing browser `fetch()` calls to read 402 challenge parameters and settlement receipts.
+- **Conditional requests**: Allowed origins can send `If-None-Match` and `If-Modified-Since` and read the upstream `ETag` when present. A paid `304 Not Modified` still carries a settlement receipt.
 
 ## Concurrency Admission Control
 

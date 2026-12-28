@@ -135,7 +135,7 @@ pub(crate) async fn cors_middleware(
             headers.insert(
                 header::ACCESS_CONTROL_ALLOW_HEADERS,
                 HeaderValue::from_static(
-                    "Content-Type, Authorization, Payment-Signature, X-Payment, X-Requested-With, X-Request-ID",
+                    "Content-Type, Authorization, Payment-Signature, X-Payment, X-Requested-With, X-Request-ID, If-None-Match, If-Modified-Since",
                 ),
             );
             headers.insert(
@@ -162,7 +162,7 @@ pub(crate) async fn cors_middleware(
         headers.insert(
             header::ACCESS_CONTROL_EXPOSE_HEADERS,
             HeaderValue::from_static(
-                "Payment-Required, Payment-Response, X-Payment, Payment-Signature, Retry-After, X-Request-ID",
+                "Payment-Required, Payment-Response, X-Payment, Payment-Signature, Retry-After, X-Request-ID, ETag",
             ),
         );
     }
