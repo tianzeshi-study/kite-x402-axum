@@ -28,3 +28,8 @@ dotenvy = "0.15"
 base64 = "0.23"
 tower = { version = "0.5", features = ["util"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "signal", "test-util"] }
+
+[[example]]
+name = "qwen_chat"
+path = "examples/qwen_chat.rs"
+test = true
