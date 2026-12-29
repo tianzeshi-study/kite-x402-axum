@@ -107,6 +107,43 @@ class ClientSettlementTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual(send.call_count, 1)
 
+    def test_invalid_target_ports_stop_before_key_loading_or_http(self):
+        for origin, mode in (
+            ("http://127.0.0.1:0", []),
+            ("https://merchant.test:0", ["--quote-only"]),
+            ("https://merchant.test:000", ["--quote-json", "--bind-request"]),
+            ("http://[::1]:0", ["--read-only-quote"]),
+            ("https://merchant.test:bad", []),
+            ("https://merchant.test:65536", []),
+        ):
+            url = origin + "/v1/report?token=private-query"
+            with (
+                self.subTest(origin=origin, mode=mode),
+                patch.object(sys, "argv", ["kite_x402_client.py", "--url", url, "--private-key", "fake", *mode]),
+                patch.object(Account, "from_key") as load_key,
+                patch.object(requests.Session, "send", return_value=response(404)) as send,
+                redirect_stdout(io.StringIO()) as output,
+                redirect_stderr(io.StringIO()) as errors,
+            ):
+                with self.assertRaises(SystemExit) as stopped:
+                    client.main()
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn("--url must be a valid URL", errors.getvalue())
+                self.assertNotIn("private-query", errors.getvalue())
+                self.assertEqual(output.getvalue(), "")
+                load_key.assert_not_called()
+                send.assert_not_called()
+
+    def test_bound_quotes_accept_omitted_and_valid_target_ports(self):
+        for origin in ("https://merchant.test", "http://127.0.0.1:1", "https://[::1]:65535"):
+            url = origin + "/v1/report?value=:0"
+            with self.subTest(origin=origin):
+                status, errors, send = self.run_client(
+                    self.challenge, argv=["--url", url, "--quote-json", "--bind-request"],
+                )
+                self.assertEqual(status, 0, errors)
+                self.assertEqual(send.call_args.args[1], url)
+
     def test_non_array_accepts_is_rejected_before_signing(self):
         for accepts in (True, 1, 1.5, "invalid", {"network": NETWORK}):
             with self.subTest(accepts=accepts):
