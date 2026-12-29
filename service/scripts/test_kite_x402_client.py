@@ -154,6 +154,17 @@ class ClientSettlementTests(unittest.TestCase):
                 load_key.assert_not_called()
                 send.assert_not_called()
 
+    def test_duplicate_body_fields_stop_before_key_loading_or_http(self):
+        for body in ('{"units":1,"units":2}', r'{"items":[{"id":1,"\u0069d":2}]}'):
+            with self.subTest(body=body), patch.object(Account, "from_key") as load_key:
+                status, errors, send = self.run_client(
+                    response(200), argv=["--method", "POST", "--body", body]
+                )
+                self.assertEqual(status, 2)
+                self.assertIn("--body must be valid JSON", errors)
+                load_key.assert_not_called()
+                send.assert_not_called()
+
     def test_non_finite_json_body_stops_before_any_request(self):
         for number in ("NaN", "Infinity", "-Infinity", "1e400"):
             with self.subTest(number=number):
