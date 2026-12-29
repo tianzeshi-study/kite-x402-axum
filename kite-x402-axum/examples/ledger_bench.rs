@@ -31,6 +31,13 @@ fn main() {
         inserts.into_iter().for_each(|r| ledger.record(r));
         let record_ns = start.elapsed().as_nanos() / count;
 
+        // Evictions must keep the ledger capped at its configured capacity.
+        let summary = ledger.summary();
+        assert_eq!(
+            summary.total_settlements, capacity as u64,
+            "ledger should retain exactly `capacity` records after evictions"
+        );
+
         let start = Instant::now();
         (0..20).for_each(|_| {
             black_box(ledger.summary());
