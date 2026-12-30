@@ -590,6 +590,13 @@ def main() -> int:
         help="RPC connect and read timeout in seconds (1–300, default %(default)s)",
     )
     args = parser.parse_args()
+    # Requests strips leading whitespace and drops port zero during preparation.
+    # Check the original port before binding a quote or contacting the default port.
+    try:
+        if urlsplit(args.url.lstrip()).port == 0:
+            raise ValueError
+    except ValueError:
+        parser.error("--url must be a valid URL with port 1–65535 if specified")
     if not 1 <= args.payment_timeout <= 3600:
         parser.error("--payment-timeout must be between 1 and 3600 seconds")
     if args.asset is not None:
