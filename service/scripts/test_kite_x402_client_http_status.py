@@ -1,6 +1,7 @@
 """HTTP success and a reported settlement are independent conditions."""
 
 import io
+import json
 import os
 import sys
 import threading
@@ -173,6 +174,69 @@ class ClientHttpStatusTests(unittest.TestCase):
             with self.subTest(code=code):
                 status, _, _ = self.run_client("http://localhost/v1/fixture", responses=response(code))
                 self.assertEqual(status, 1)
+
+    def test_loopback_interrupted_body_preserves_only_a_matching_receipt_for_recovery(self):
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                signed = self.headers.get("PAYMENT-SIGNATURE")
+                observed.append(signed)
+                if signed is None:
+                    self.send_response(402)
+                    self.send_header("PAYMENT-REQUIRED", client.b64_encode_json({
+                        "x402Version": 2, "accepts": [OPTION],
+                    }))
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                body = b'{"status":"ready"}'
+                self.send_response(paid_status)
+                if receipt is not None:
+                    self.send_header("PAYMENT-RESPONSE", client.b64_encode_json(receipt))
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body if complete else body[:5])
+                self.close_connection = True
+
+            def log_message(self, *_args):
+                pass
+
+        for label, paid_status, receipt, complete in (
+            ("complete", 200, RECEIPT, True),
+            ("matching", 200, {**RECEIPT, "payer": PAYER, "amount": "1000"}, False),
+            ("mismatched", 200, {**RECEIPT, "amount": "1001"}, False),
+            ("missing", 200, None, False),
+            ("http error", 502, RECEIPT, False),
+        ):
+            with self.subTest(case=label), ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+                observed = []
+                worker = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+                worker.start()
+                try:
+                    with patch.object(client, "reconcile", return_value={
+                        "status": "confirmed", "transaction": TRANSACTION,
+                    }) as reconcile:
+                        status, output, errors = self.run_client(
+                            f"http://127.0.0.1:{server.server_port}/v1/fixture",
+                            args=("--payment-events-json", "--verify-on-chain"),
+                        )
+                finally:
+                    server.shutdown()
+                    worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(observed, [None, PAYMENT])
+                events = [json.loads(line)["event"] for line in output.splitlines()]
+                if complete:
+                    self.assertEqual((status, events), (0, ["authorization_prepared", "payment_completed"]))
+                    reconcile.assert_called_once()
+                else:
+                    self.assertEqual((status, events), (1, ["authorization_prepared"]))
+                    self.assertIn("Reconcile the original payment before retrying", errors)
+                    reconcile.assert_not_called()
+                self.assertEqual(f"--transaction {TRANSACTION}" in errors, label == "matching")
 
 
 if __name__ == "__main__":
