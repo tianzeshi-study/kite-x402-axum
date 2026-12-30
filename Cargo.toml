@@ -10,6 +10,8 @@ repository = "https://github.com/tianzeshi-study/kite-x402-axum"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+# `cfg(kani)` marks the proof harnesses run by `cargo kani`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 rust_2018_idioms = { level = "warn", priority = -1 }
 missing_debug_implementations = "warn"
