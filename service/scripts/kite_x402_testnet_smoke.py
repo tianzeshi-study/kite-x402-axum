@@ -12,7 +12,9 @@ import requests
 from eth_account import Account
 
 from kite_x402_client import b64_decode_json, build_payment_header, settlement_details_match
-from kite_x402_reconcile import NETWORKS, QueryError, hex_field, padded_address, quantity, reconcile, rpc_call
+from kite_x402_reconcile import (
+    NETWORKS, QueryError, hex_field, padded_address, quantity, reconcile, rpc_call, unique_fields,
+)
 
 
 NETWORK = "eip155:2368"
@@ -123,7 +125,8 @@ def check_payment(http, args, private_key):
         raise SmokeError(f"{error}. Reconcile this nonce before retrying") from None
 
     try:
-        actual = json.dumps(response.json(), sort_keys=True, allow_nan=False)
+        body = response.json(object_pairs_hook=unique_fields)
+        actual = json.dumps(body, sort_keys=True, allow_nan=False)
     except (ValueError, RecursionError):
         # 此时链上转账已核实；正文解码失败只代表上游验收失败，不能暗示付款未发生。
         raise SmokeError("transfer confirmed, but the paid response was not valid JSON") from None
@@ -161,7 +164,8 @@ def main(argv=None):
     if not 0 < args.amount < 2**256:
         parser.error("--amount must be a positive uint256")
     try:
-        args.expect_json = json.dumps(json.loads(args.expect_json), sort_keys=True, allow_nan=False)
+        expected = json.loads(args.expect_json, object_pairs_hook=unique_fields)
+        args.expect_json = json.dumps(expected, sort_keys=True, allow_nan=False)
     except (TypeError, ValueError, RecursionError):
         parser.error("--expect-json must be valid JSON")
     args.network, args.asset = NETWORK, ASSET

@@ -1279,6 +1279,8 @@ signing; an invalid settlement header keeps the nonce reconciliation warning.
 If the transfer is confirmed but the paid body cannot be decoded, the command
 reports the confirmed transfer and fails upstream verification without resending.
 An unusable `--expect-json` is a usage error before payment preflight.
+Both `--expect-json` and the paid response must have unique field names within
+each JSON object, including nested objects.
 
 ## Continuous integration
 
