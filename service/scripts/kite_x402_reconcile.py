@@ -190,10 +190,17 @@ def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
         raise QueryError("RPC returned an invalid transaction receipt")
 
     logs = receipt["logs"]
-    # 日志可省略旧接口未提供的成员字段，但已提供的交易/区块元数据必须与所属回执一致。
+    # Match the Rust scanner: validate every log, even those outside the payment pair.
     for log in logs:
-        if not isinstance(log, dict):
+        if (
+            not isinstance(log, dict)
+            or log.get("removed", False) is not False
+            or hex_field(log.get("address"), 20) is None
+            or not isinstance(log.get("topics"), list)
+            or any(hex_field(topic, 32) is None for topic in log["topics"])
+        ):
             raise QueryError("transaction receipt contains an invalid log")
+        # 日志可省略旧接口未提供的成员字段，但已提供的交易/区块元数据必须与所属回执一致。
         if "logIndex" in log:
             quantity(log["logIndex"], "receipt log")
         for field, size, expected in (("transactionHash", 32, transaction), ("blockHash", 32, receipt_hash)):
