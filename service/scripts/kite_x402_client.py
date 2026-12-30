@@ -508,7 +508,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", required=True, help="Final URL of the paid endpoint, e.g. http://localhost:8402/v1/forecast?...")
     parser.add_argument("--method", default="GET", help="HTTP method (default: GET)")
-    parser.add_argument("--body", default=None, help="JSON string request body, for POST/PUT")
+    parser.add_argument("--body", default=None, help="JSON request body with unique object keys, for POST/PUT")
     quote_mode = parser.add_mutually_exclusive_group()
     quote_mode.add_argument(
         "--quote-only",
@@ -644,7 +644,7 @@ def main() -> int:
             return 2
 
     try:
-        body = json.loads(args.body) if args.body is not None else None
+        body = json.loads(args.body, object_pairs_hook=unique_fields) if args.body is not None else None
         if args.body is not None:
             # Match requests' strict JSON encoding before loading the payer key.
             json.dumps(body, allow_nan=False)
