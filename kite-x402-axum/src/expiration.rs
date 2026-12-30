@@ -137,6 +137,35 @@ impl ExpirationGuardConfig {
     }
 }
 
+/// What [`ExpirationGuardConfig::validate`] should accept, written in `u128` so
+/// that nothing saturates or wraps. Shared by the unit test and the Kani proof.
+#[cfg(any(test, kani))]
+fn accepts(config: ExpirationGuardConfig, after: u64, before: u64, now: u64) -> bool {
+    let (after, before, now) = (u128::from(after), u128::from(before), u128::from(now));
+    let drift = u128::from(config.max_drift_seconds);
+    let min = u128::from(config.min_remaining_validity_seconds);
+    after <= before
+        && after <= now + drift
+        && before + drift >= now
+        && (min == 0 || before >= now + min)
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// For every `u64` input: no panic, and acceptance matches the specification.
+    #[kani::proof]
+    fn validate_matches_the_specification() {
+        let config = ExpirationGuardConfig::new(kani::any(), kani::any());
+        let (after, before, now) = (kani::any(), kani::any(), kani::any());
+        assert_eq!(
+            config.validate(after, before, now).is_ok(),
+            accepts(config, after, before, now)
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +474,43 @@ mod tests {
                 Err(ExpirationError::NotYetValid { .. })
             ) {
                 assert!(config.validate(valid_after, valid_before, now).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn every_combination_of_boundary_values_matches_the_specification() {
+        const M: u64 = u64::MAX;
+        let values = [
+            0,
+            1,
+            4,
+            5,
+            6,
+            29,
+            30,
+            31,
+            1_000,
+            M - 31,
+            M - 30,
+            M - 5,
+            M - 1,
+            M,
+        ];
+        for drift in values {
+            for min in values {
+                let config = ExpirationGuardConfig::new(drift, min);
+                for after in values {
+                    for before in values {
+                        for now in values {
+                            assert_eq!(
+                                config.validate(after, before, now).is_ok(),
+                                accepts(config, after, before, now),
+                                "{config:?} {after} {before} {now}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }
