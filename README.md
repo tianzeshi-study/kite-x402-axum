@@ -313,8 +313,12 @@ Quote-only mode preserves the same body without loading a payer key or signing.
 Before sending `PAYMENT-SIGNATURE`, the Python client prints a reconciliation
 command to stderr with the original authorization's nonce and expected payment
 details. Save that line and run the printed command if the signed request times
-out or the settlement receipt is missing. It queries Kite RPC using public chain
-data, without a private key or a new signature. To build the command manually:
+out or the settlement receipt is missing. The command preserves a custom
+`--rpc-timeout`. If the client used a custom RPC URL, append `--rpc-url` with
+the same value to either printed reconciliation command. The URL is omitted
+from the output because it may contain credentials. Reconciliation queries
+public chain data without a private key or a new signature. To build the
+command manually:
 
 ```sh
 python service/scripts/kite_x402_reconcile.py \

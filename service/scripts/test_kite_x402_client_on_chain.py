@@ -154,9 +154,36 @@ class ClientOnChainVerificationTests(unittest.TestCase):
                 ]
                 self.assertEqual(len(commands), 2)
                 self.assertNotIn("--transaction", commands[0])
+                self.assertNotIn("--rpc-timeout", commands[0])
+                self.assertNotIn("Custom RPC:", errors)
                 self.assertEqual(commands[1], [*commands[0], "--transaction", TRANSACTION])
                 self.assertEqual(build.call_count, 1)
                 self.assertEqual(len(signed), 1)
+
+    def test_recovery_commands_preserve_custom_timeout_without_disclosing_rpc_url(self):
+        rpc_url = "https://rpc.example.test/synthetic-path-key?api_key=synthetic-query-key"
+        status, output, errors, verify, _, signed = self.run_client(
+            args=("--verify-on-chain", "--rpc-timeout", "25", "--payment-json"),
+            rpc_url=rpc_url,
+            proof_error=requests.Timeout(),
+        )
+        self.assertEqual((status, output), (1, ""))
+        self.assertEqual(len(signed), 1)
+        self.assertEqual(verify.call_args.args[1].rpc_url, rpc_url)
+        self.assertEqual(verify.call_args.kwargs["rpc_timeout"], 25)
+        self.assertIn("Custom RPC: append --rpc-url with the original value", errors)
+        self.assertNotIn("rpc.example.test", errors)
+        self.assertNotIn("synthetic-path-key", errors)
+        self.assertNotIn("synthetic-query-key", errors)
+        commands = [
+            shlex.split(line.partition(": ")[2])
+            for line in errors.splitlines() if line.startswith("To reconcile this ")
+        ]
+        self.assertEqual(len(commands), 2)
+        authorization, transaction = commands
+        self.assertNotIn("--rpc-url", authorization)
+        self.assertEqual(authorization[-2:], ["--rpc-timeout", "25"])
+        self.assertEqual(transaction, [*authorization, "--transaction", TRANSACTION])
 
     def test_unverified_kite_network_or_asset_is_rejected_before_signing(self):
         for option in (
