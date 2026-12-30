@@ -135,6 +135,28 @@ class SmokeJsonDepthTests(unittest.TestCase):
         sign.assert_not_called()
         session.assert_not_called()
 
+    def test_duplicate_expected_fields_stop_before_payment(self):
+        err = io.StringIO()
+        with (
+            patch.dict(os.environ, {'X402_PRIVATE_KEY': 'fixture-only'}),
+            patch.object(smoke, 'check_payment', return_value={}) as check,
+            redirect_stdout(io.StringIO()), redirect_stderr(err),
+            self.assertRaises(SystemExit) as stopped,
+        ):
+            smoke.main(self.argv + ['--expect-json', '{"status":"failed","status":"paid"}'])
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn('--expect-json must be valid JSON', err.getvalue())
+        check.assert_not_called()
+
+    def test_duplicate_paid_fields_cannot_verify_a_confirmed_transfer(self):
+        self.argv[-1] = '{"result":{"status":"paid"}}'
+        body = br'{"result":{"status":"failed","\u0073tatus":"paid"}}'
+        status, out, err = self.run_smoke(body=body)
+        self.assertEqual((status, out), (1, ''))
+        self.assertIn('transfer confirmed, but the paid response was not valid JSON', err)
+        self.assertNotIn('Reconcile this nonce', err)
+        self.assertEqual(json.loads(err.splitlines()[1])['transaction'], self.transaction)
+
     def test_valid_and_existing_invalid_json_contracts_remain(self):
         status, out, _ = self.run_smoke()
         self.assertEqual(status, 0)
