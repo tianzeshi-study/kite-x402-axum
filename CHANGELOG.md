@@ -6,6 +6,16 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Performance
+
+- A full `SettlementLedger` no longer shifts all of a payer's records on each
+  eviction, and checks the uint256 bound of amounts without big integers.
+
+### Verification
+
+- The authorization validity window has a written specification, checked at its
+  boundaries by a unit test, with a Kani proof harness run in CI.
+
 ### Added
 
 - Route pricing rules can describe the paid resource and its MIME type in the
