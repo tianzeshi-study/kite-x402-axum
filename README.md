@@ -1043,6 +1043,11 @@ not confirm that the paid operation completed, even if it includes a settlement
 header. Reconcile the original authorization before retrying; the client does
 not send another payment automatically.
 
+If a paid HTTP 2xx response includes a matching settlement receipt but the
+response body cannot be read in full, the client still exits with status 1 and
+prints a read-only `--transaction` reconciliation command. It emits no payment
+completion event and does not send another paid request.
+
 If a signed request returns HTTP 304 Not Modified, the client still exits
 with status 1 under its HTTP 2xx success rule. A matching settlement
 receipt supplies a `--transaction` reconciliation command; otherwise, use

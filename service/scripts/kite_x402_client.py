@@ -893,6 +893,7 @@ def main() -> int:
             headers={**headers, "PAYMENT-SIGNATURE": payment_header},
             timeout=(30, args.payment_timeout),
             allow_redirects=False,
+            stream=True,
         )
     except requests.RequestException:
         print(
@@ -900,6 +901,20 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+
+    # 先保留响应头，再完整读取业务响应体；读取失败时仍可用原回执对账。
+    body_read_failed = False
+    try:
+        with second:
+            _ = second.content
+    except requests.RequestException:
+        print(
+            "error: could not read the signed response body. Reconcile the original payment before retrying",
+            file=sys.stderr,
+        )
+        if not 200 <= second.status_code < 300:
+            return 1
+        body_read_failed = True
     print(f"HTTP {second.status_code}", file=progress)
 
     not_modified = second.status_code == 304
@@ -919,7 +934,7 @@ def main() -> int:
             settlement = b64_decode_json(settle_header)
         except (ValueError, RecursionError):
             print("error: invalid PAYMENT-RESPONSE header", file=sys.stderr)
-        if settlement is not None and not machine_output:
+        if settlement is not None and not machine_output and not body_read_failed:
             print("\nsettlement (PAYMENT-RESPONSE):")
             print(pretty(settlement))
 
@@ -935,7 +950,7 @@ def main() -> int:
                 print("\npayment rejected:")
                 print(pretty(rejection))
 
-    if not machine_output and not not_modified:
+    if not machine_output and not (not_modified or body_read_failed):
         print("\nresponse body:")
         try:
             print(pretty(second.json()))
@@ -970,7 +985,7 @@ def main() -> int:
         # 标识形状只用于拒绝畸形服务回报，不能替代链上交易核验。
         or re.fullmatch(r"0x[0-9a-fA-F]{64}", transaction) is None
     ):
-        if not not_modified:
+        if not (not_modified or body_read_failed):
             print(
                 "error: settlement could not be confirmed. Reconcile the original payment before retrying",
                 file=sys.stderr,
@@ -978,7 +993,7 @@ def main() -> int:
         return 1
     transaction_command = shlex.join([*reconcile_command, "--transaction", transaction])
     transaction_hint = f"To reconcile this transaction: {transaction_command}"
-    if not_modified:
+    if not_modified or body_read_failed:
         print(transaction_hint, file=sys.stderr)
         return 1
     if args.verify_on_chain:
