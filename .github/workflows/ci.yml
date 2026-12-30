@@ -58,6 +58,17 @@ jobs:
       # secrets or external network access are needed.
       - run: cargo test --workspace --locked
 
+  kani:
+    name: proofs (Kani)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install --locked kani-verifier --version 0.68.0
+      - run: cargo kani setup
+      - run: cargo kani -p kite-x402-axum
+
   durable-settlement:
     name: durable settlement (PostgreSQL)
     runs-on: ubuntu-latest
