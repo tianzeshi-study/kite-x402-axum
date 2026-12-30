@@ -78,7 +78,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-from kite_x402_reconcile import NETWORKS, QueryError, hex_field, reconcile, unique_fields
+from kite_x402_reconcile import DEFAULT_RPC_TIMEOUT, NETWORKS, QueryError, hex_field, reconcile, unique_fields
 
 # EIP-712 type definition for EIP-3009's transferWithAuthorization, exactly
 # as the official @x402/evm SDK's `constants.ts` defines it (field names,
@@ -586,7 +586,7 @@ def main() -> int:
     )
     parser.add_argument("--rpc-url", help="override the Kite RPC URL used by --verify-on-chain")
     parser.add_argument(
-        "--rpc-timeout", type=int, default=10,
+        "--rpc-timeout", type=int, default=DEFAULT_RPC_TIMEOUT,
         help="RPC connect and read timeout in seconds (1–300, default %(default)s)",
     )
     args = parser.parse_args()
@@ -879,7 +879,10 @@ def main() -> int:
         "--amount", str(int(payment_identity["amount"])),
         "--nonce", payment_identity["nonce"],
     ]
-    print(f"To reconcile this authorization: {shlex.join(reconcile_command)}", file=sys.stderr, flush=True)
+    if args.rpc_timeout != DEFAULT_RPC_TIMEOUT:
+        reconcile_command.extend(["--rpc-timeout", str(args.rpc_timeout)])
+    rpc_hint = "\nCustom RPC: append --rpc-url with the original value to this command." if rpc_url else ""
+    print(f"To reconcile this authorization: {shlex.join(reconcile_command)}{rpc_hint}", file=sys.stderr, flush=True)
 
     if machine_output:
         print("\n--- 3) sending the signed request", file=progress)
@@ -977,7 +980,7 @@ def main() -> int:
             )
         return 1
     transaction_command = shlex.join([*reconcile_command, "--transaction", transaction])
-    transaction_hint = f"To reconcile this transaction: {transaction_command}"
+    transaction_hint = f"To reconcile this transaction: {transaction_command}{rpc_hint}"
     if not_modified:
         print(transaction_hint, file=sys.stderr)
         return 1
