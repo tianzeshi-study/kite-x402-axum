@@ -347,6 +347,9 @@ even when `Content-Length` is missing, inaccurate, or describes a gzip body.
 Oversized, incomplete, and invalid responses close the response and cannot
 confirm a payment. This limit also covers the testnet smoke script's RPC
 preflight and reconciliation; it does not bound paid HTTP endpoint responses.
+The verifier checks every log in a successful receipt, including unrelated
+events. Each log needs a 20-byte address and an array of 32-byte topics.
+If present, `removed` must be the JSON boolean `false`.
 Before reporting a transfer or cancellation, the Python verifier uses
 `eth_getBlockByNumber` to check that the receipt's block hash matches the RPC's
 current block at that height. A missing block or a different hash leaves the

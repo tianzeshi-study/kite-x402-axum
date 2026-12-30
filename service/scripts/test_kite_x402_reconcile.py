@@ -451,6 +451,37 @@ class DamagedReceiptTests(ReconciliationTests):
             with self.subTest(logs=value):
                 self.assert_refused(self.mutated(logs=value))
 
+    def test_invalid_extra_logs_cannot_be_ignored_when_confirming_payment(self):
+        for lookup in ((), ("--transaction", TX)):
+            for invalid in (
+                {"address": "0x12", "topics": []},
+                {"address": PAYEE, "topics": "not-a-list"},
+                {"address": PAYEE, "topics": [TX, "private-rpc-value"]},
+                {"address": PAYEE, "topics": [], "removed": True},
+                {"address": PAYEE, "topics": [], "removed": 0},
+            ):
+                with self.subTest(lookup=lookup, invalid=invalid):
+                    self.receipt["logs"] = [self.event, self.transfer, invalid]
+                    status, result, errors = self.run_query(*lookup)
+                    self.assertEqual((status, result), (1, None))
+                    self.assertIn("invalid log", errors)
+                    self.assertNotIn("private-rpc-value", errors)
+                    self.assertNotIn("eth_getBlockByNumber", self.calls)
+
+    def test_removed_log_alongside_a_cancellation_is_a_query_error(self):
+        self.event["topics"] = [reconcile.AUTHORIZATION_CANCELED, reconcile.padded_address(PAYER), NONCE]
+        self.receipt["logs"] = [self.event, {**self.transfer, "removed": True}]
+        self.assert_refused(self.receipt)
+        self.assertNotIn("eth_getBlockByNumber", self.calls)
+
+    def test_valid_unrelated_logs_do_not_prevent_confirmation(self):
+        self.receipt["logs"].append({"address": PAYEE, "topics": [], "removed": False})
+        self.receipt["logs"].append({"address": PAYER, "topics": [TX]})
+        for lookup in ((), ("--transaction", TX)):
+            with self.subTest(lookup=lookup):
+                status, result, errors = self.run_query(*lookup)
+                self.assertEqual((status, result["status"], errors), (0, "confirmed", ""))
+
     def test_log_metadata_disagreeing_with_receipt_is_refused(self):
         cases = {
             "transactionHash": "0x" + "cd" * 32,
