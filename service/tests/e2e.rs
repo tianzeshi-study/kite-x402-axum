@@ -3408,6 +3408,75 @@ async fn a_paid_conditional_request_can_return_not_modified() {
 }
 
 #[tokio::test]
+async fn cors_paid_conditional_request_allows_validators_and_exposes_etag() {
+    const ORIGIN: &str = "https://app.example.com";
+    let mocks = Mocks::start().await;
+    let mut upstream = UpstreamReply::json(304);
+    upstream.body.clear();
+    upstream.headers.push(("etag".into(), r#""v1""#.into()));
+    mocks.upstream.set_reply(upstream);
+    let mut env = Service::base_env(&mocks, free_port());
+    env.push(("CORS_ORIGIN".into(), ORIGIN.into()));
+    let svc = Service::start(env).await;
+    let path = "/v1/report";
+
+    let preflight = svc
+        .http
+        .request(reqwest::Method::OPTIONS, svc.url(path))
+        .header("origin", ORIGIN)
+        .header("access-control-request-method", "GET")
+        .header(
+            "access-control-request-headers",
+            "if-modified-since,if-none-match,payment-signature",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(preflight.status(), 204);
+    assert_eq!(preflight.headers()["access-control-allow-origin"], ORIGIN);
+    let allowed = preflight.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap();
+    for header in ["If-Modified-Since", "If-None-Match", "Payment-Signature"] {
+        assert!(
+            allowed
+                .split(',')
+                .any(|value| value.trim().eq_ignore_ascii_case(header)),
+            "preflight does not allow {header}"
+        );
+    }
+    assert!(mocks.timeline().is_empty());
+
+    let requirements = svc.requirements(path).await;
+    let paid = svc
+        .http
+        .get(svc.url(path))
+        .header("origin", ORIGIN)
+        .header("if-none-match", r#""v1""#)
+        .header("payment-signature", payment_header(&requirements))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(paid.status(), 304);
+    assert_eq!(paid.headers()["access-control-allow-origin"], ORIGIN);
+    assert_eq!(paid.headers()["etag"], r#""v1""#);
+    let exposed = paid.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap();
+    for header in ["ETag", "Payment-Response"] {
+        assert!(
+            exposed
+                .split(',')
+                .any(|value| value.trim().eq_ignore_ascii_case(header)),
+            "paid response does not expose {header}"
+        );
+    }
+    assert_eq!(header_json(&paid, "payment-response")["success"], true);
+    assert!(paid.bytes().await.unwrap().is_empty());
+    assert_eq!(mocks.timeline(), ["verify", "upstream", "settle"]);
+}
+
+#[tokio::test]
 async fn route_prices_require_encoded_paths() {
     let mocks = Mocks::start().await;
     let mut env = Service::base_env(&mocks, free_port());
