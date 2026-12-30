@@ -624,6 +624,49 @@ class ServiceManifestTests(unittest.TestCase):
                 with self.assertRaisesRegex(catalog.ManifestError, r"rule 3 duplicates GET /v1/"):
                     catalog.load_pricing(path, routes)
 
+    def test_pricing_checks_the_route_the_service_routes_on(self):
+        # `route_prices::parse` judges two fields before anything else: the
+        # method has to be an uppercase token (the router only ever sees
+        # canonical uppercase methods, so a lowercase rule matches nothing and
+        # would fall back to the default price), and the path has to be a
+        # concrete `/v1/` path with complete escapes and no `*` or dot segment.
+        # Each of those is a startup failure the type check cannot see.
+        accepted = (("GET", "/v1/forecast", None),)
+        rejected = (
+            ("get", "/v1/forecast", "uppercase"),
+            ("Get", "/v1/forecast", "uppercase"),
+            ("*", "/v1/forecast", "concrete method"),
+            ("", "/v1/forecast", "method token"),
+            ("G ET", "/v1/forecast", "method token"),
+            ("GET/", "/v1/forecast", "method token"),
+            ("GET", "/v2/forecast", "concrete path under /v1/"),
+            ("GET", "/v1/", "concrete path under /v1/"),
+            ("GET", "/v1/a*b", "concrete path under /v1/"),
+            ("GET", "/v1/a?b=1", "concrete path under /v1/"),
+            ("GET", "/v1/a#b", "concrete path under /v1/"),
+            ("GET", "/v1/a%2", "concrete path under /v1/"),
+            ("GET", "/v1/./x", "concrete path under /v1/"),
+            ("GET", "/v1/../x", "concrete path under /v1/"),
+            ("GET", "/v1/%2e/x", "concrete path under /v1/"),
+            ("GET", "/v1/reports/{1id}", "placeholder"),
+            ("GET", "/v1/reports/{i d}", "placeholder"),
+            ("GET", "/v1/reports/{id", "concrete path under /v1/"),
+        )
+        for method, route, message in accepted + rejected:
+            with self.subTest(method=method, route=route), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / ".env.example"
+                rules = [{"method": method, "path": route, "price": "0.001"}]
+                path.write_text(
+                    "ROUTE_PRICES_REQUIRE_MATCH=true\nROUTE_PRICES_USD=" + json.dumps(rules),
+                    encoding="utf-8",
+                )
+                routes = {(method, route)}
+                if message is None:
+                    self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
+                    continue
+                with self.assertRaisesRegex(catalog.ManifestError, message):
+                    catalog.load_pricing(path, routes)
+
     def test_schema_rejects_numeric_prices_and_duplicate_yaml_keys(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest_path = Path(directory) / "service.yaml"

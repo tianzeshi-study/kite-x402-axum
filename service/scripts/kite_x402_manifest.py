@@ -245,6 +245,89 @@ def check_pay_to(raw):
         )
 
 
+# The token characters RFC 9110 allows in a method, which is what
+# `Method::from_bytes` accepts. A rule whose method is not one of these cannot
+# become a method the router matches.
+METHOD_TOKEN = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+# Characters `is_encoded_path` refuses because URL parsing would encode, strip
+# or treat them as delimiters.
+URL_DELIMITERS = set('"<>`{}\\?#')
+TEMPLATE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _is_encoded_path(path):
+    for byte in path.encode("utf-8"):
+        if not 0x21 <= byte <= 0x7E or chr(byte) in URL_DELIMITERS:
+            return False
+    for index, character in enumerate(path):
+        if character == "%" and not re.fullmatch(r"[0-9A-Fa-f]{2}", path[index + 1:index + 3]):
+            return False
+    return True
+
+
+def _is_paid_path(path):
+    """`is_paid_path` in `service/src/route_prices.rs`, minus `PathAndQuery`.
+
+    The service additionally feeds the path to `http::uri::PathAndQuery`, which
+    refuses nothing this mirror accepts once the bytes are known to be ASCII
+    graphic and every escape complete — those are the two ways a path fails to
+    parse there. A path that passes here and fails there would be a hole in this
+    mirror, so the check is written to fail closed on both.
+    """
+    if not path.startswith("/v1/") or len(path) == 4:
+        return False
+    if not _is_encoded_path(path) or "*" in path:
+        return False
+    for segment in path.split("/"):
+        if segment.replace("%2e", ".").replace("%2E", ".") in (".", ".."):
+            return False
+    return True
+
+
+def check_rule_route(index, method, path):
+    """Reject a route the service cannot route to, before the config is written.
+
+    `route_prices::parse` refuses two things here that a type check cannot see.
+    A method that is not an uppercase token silently matches nothing, because
+    the router only ever sees canonical uppercase methods — the service rejects
+    it rather than mispricing the traffic, and this checker has to as well. A
+    path has to be a concrete `/v1/` path (or a pattern of one) with complete
+    escapes and no `*`, `/./` or `/../` segment: the service refuses those at
+    startup, so a file naming one is a service that will not boot.
+    """
+    if not METHOD_TOKEN.fullmatch(method):
+        raise ManifestError(
+            f"ROUTE_PRICES_USD rule {index} method {method!r} is not an HTTP method token"
+        )
+    if method != method.upper():
+        raise ManifestError(
+            f"ROUTE_PRICES_USD rule {index} method {method!r} must be an uppercase HTTP method token"
+        )
+    if method == "*":
+        raise ManifestError(
+            f"ROUTE_PRICES_USD rule {index} must name a concrete method, not '*'"
+        )
+    if "{" in path or "}" in path:
+        # `parse_path_pattern` accepts a placeholder only as a whole segment
+        # spelling `{name}`, validates the rest of the path with each placeholder
+        # replaced by one segment, and returns nothing otherwise. A stray brace
+        # in a literal segment therefore reaches `is_paid_path` as itself and is
+        # refused there, which is why it is left to the check below.
+        pieces = []
+        for segment in path[4:].split("/"):
+            name = segment[1:-1] if segment.startswith("{") and segment.endswith("}") else None
+            if name is not None and not TEMPLATE_NAME.fullmatch(name):
+                raise ManifestError(
+                    f"ROUTE_PRICES_USD rule {index} path {path!r} has a placeholder that is not a name"
+                )
+            pieces.append("x" if name is not None else segment)
+        path = "/v1/" + "/".join(pieces)
+    if not _is_paid_path(path):
+        raise ManifestError(
+            f"ROUTE_PRICES_USD rule {index} path {path!r} is not a concrete path under /v1/"
+        )
+
+
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
@@ -302,6 +385,10 @@ def load_pricing(path, manifest_routes):
         for key in ("method", "path", "price"):
             if not isinstance(rule.get(key), str):
                 raise ManifestError(f"ROUTE_PRICES_USD rule {index} needs a string {key}")
+        # `route_prices::parse` judges the method and the path before it does
+        # anything else, so a rule naming one it refuses is a service that will
+        # not boot even though every field here has the right type.
+        check_rule_route(index, rule["method"], rule["path"])
         for key in ("description", "mime_type"):
             if key in rule and not isinstance(rule[key], str):
                 raise ManifestError(f"ROUTE_PRICES_USD rule {index} needs a string {key} when present")
