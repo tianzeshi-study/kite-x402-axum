@@ -670,10 +670,12 @@ request's signing timestamp is still captured before sending. The explicit-clock
 `deliver_next_at` API keeps the supplied time for scheduling, signing and result
 records to support deterministic tests.
 
-The queue lives in memory, and a full queue drops its oldest entries. During
-[graceful shutdown](#bounded-graceful-shutdown), the service finishes active and
-due webhook deliveries within the shutdown window. Pending deliveries are lost
-when the process exits.
+The queue lives in memory. When it is full, only waiting deliveries can be
+evicted; if every slot is in flight, the new delivery is abandoned instead.
+Canceling an SDK send also counts as a failed attempt and releases its claim.
+During [graceful shutdown](#bounded-graceful-shutdown), the service finishes
+active and due webhook deliveries within the shutdown window. Pending
+deliveries are lost when the process exits.
 If an active worker is stopped, its shutdown sender is dropped, or its task is
 aborted, interrupted HTTP attempts release their target claims. Each interruption
 counts as a failed attempt under the configured retry budget; exhausted deliveries

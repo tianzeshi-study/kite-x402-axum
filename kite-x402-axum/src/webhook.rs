@@ -252,28 +252,38 @@ pub async fn run_draining_delivery_worker(
 }
 
 // guard在spawn之前创建；即使子任务从未被poll，也必须释放已占用的投递槽。
-struct DeliveryAttemptGuard {
+struct DeliveryAttemptGuard<F: Fn() -> u64> {
     dispatcher: WebhookDispatcher,
     delivery_id: u64,
     event_id: String,
     attempts: u32,
+    completed_at: F,
 }
 
-impl DeliveryAttemptGuard {
-    fn new(dispatcher: &WebhookDispatcher, record: &WebhookDeliveryRecord) -> Self {
+impl<F: Fn() -> u64> DeliveryAttemptGuard<F> {
+    fn new(
+        dispatcher: &WebhookDispatcher,
+        record: &WebhookDeliveryRecord,
+        completed_at: F,
+    ) -> Self {
         Self {
             dispatcher: dispatcher.clone(),
             delivery_id: record.delivery_id,
             event_id: record.payload.event_id.clone(),
             attempts: record.attempts,
+            completed_at,
         }
     }
 }
 
-impl Drop for DeliveryAttemptGuard {
+impl<F: Fn() -> u64> Drop for DeliveryAttemptGuard<F> {
     fn drop(&mut self) {
-        self.dispatcher
-            .record_interrupted_attempt(self.delivery_id, &self.event_id, self.attempts);
+        self.dispatcher.record_interrupted_attempt(
+            self.delivery_id,
+            &self.event_id,
+            self.attempts,
+            &self.completed_at,
+        );
     }
 }
 
@@ -299,7 +309,7 @@ async fn delivery_loop(
             let Some(record) = dispatcher.claim_next_for_idle_target() else {
                 break;
             };
-            let attempt = DeliveryAttemptGuard::new(&dispatcher, &record);
+            let attempt = DeliveryAttemptGuard::new(&dispatcher, &record, now_ms);
             let dispatcher = dispatcher.clone();
             let client = client.clone();
             attempts.spawn(async move {
@@ -494,7 +504,7 @@ impl WebhookDispatcher {
     /// Atomically claims a pending delivery that is ready, preventing duplicate sends across workers.
     #[must_use]
     pub fn claim_next_pending(&self) -> Option<WebhookDeliveryRecord> {
-        self.claim_pending(false)
+        self.claim_pending(unix_time_ms(), false)
     }
 
     /// Claims a due delivery whose target URL has no in-flight attempt.
@@ -503,11 +513,10 @@ impl WebhookDispatcher {
     /// one attempt per target URL. Record every result to release the target.
     #[must_use]
     pub fn claim_next_for_idle_target(&self) -> Option<WebhookDeliveryRecord> {
-        self.claim_pending(true)
+        self.claim_pending(unix_time_ms(), true)
     }
 
-    fn claim_pending(&self, idle_targets_only: bool) -> Option<WebhookDeliveryRecord> {
-        let now = unix_time_ms();
+    fn claim_pending(&self, now: u64, idle_targets_only: bool) -> Option<WebhookDeliveryRecord> {
         let mut state = self.state.write().expect("lock poisoned");
         let position = state.queue.iter().position(|record| {
             (!idle_targets_only || state.target_is_idle(&record.target_url))
@@ -594,7 +603,13 @@ impl WebhookDispatcher {
         })
     }
 
-    fn record_interrupted_attempt(&self, delivery_id: u64, event_id: &str, attempts: u32) {
+    fn record_interrupted_attempt(
+        &self,
+        delivery_id: u64,
+        event_id: &str,
+        attempts: u32,
+        completed_at: impl FnOnce() -> u64,
+    ) {
         // Drop可能在展开栈时执行；已中毒的锁不能再次触发panic。正常完成的记录已离开in_flight。
         let Ok(mut state) = self.state.write() else {
             return;
@@ -611,7 +626,7 @@ impl WebhookDispatcher {
                     false,
                     None,
                     Some("delivery interrupted".to_owned()),
-                    now_ms(),
+                    completed_at(),
                 );
             }
         }
@@ -688,14 +703,11 @@ impl WebhookDispatcher {
     /// 2xx status counts as delivered; everything else, including transport
     /// errors, is a failed attempt that is retried per [`WebhookConfig`].
     ///
-    /// Use [`delivery_client`] to build `client`. Run at most one caller at a
-    /// time per dispatcher (a single background worker); concurrent
-    /// callers could deliver the same record twice.
+    /// Use [`delivery_client`] to build `client`. Active attempts hold their
+    /// queue slot and block other SDK or worker sends to the same target.
+    /// Dropping a started send counts as a failed attempt and releases its claim.
     pub async fn deliver_next(&self, client: &reqwest::Client) -> Option<WebhookDeliveryRecord> {
-        let started_at = now_ms();
-        let record = self.next_due(started_at)?;
-        self.deliver_record(client, record, started_at, now_ms)
-            .await
+        self.deliver_next_with_clock(client, now_ms(), now_ms).await
     }
 
     /// Like [`Self::deliver_next`], using a fixed caller-supplied time for
@@ -706,8 +718,20 @@ impl WebhookDispatcher {
         client: &reqwest::Client,
         now_ms: u64,
     ) -> Option<WebhookDeliveryRecord> {
-        let record = self.next_due(now_ms)?;
-        self.deliver_record(client, record, now_ms, || now_ms).await
+        self.deliver_next_with_clock(client, now_ms, || now_ms)
+            .await
+    }
+
+    async fn deliver_next_with_clock(
+        &self,
+        client: &reqwest::Client,
+        started_at: u64,
+        completed_at: impl Fn() -> u64,
+    ) -> Option<WebhookDeliveryRecord> {
+        let record = self.claim_pending(started_at, true)?;
+        let _attempt = DeliveryAttemptGuard::new(self, &record, &completed_at);
+        self.deliver_record(client, record, started_at, &completed_at)
+            .await
     }
 
     async fn deliver_record(
@@ -863,7 +887,7 @@ mod tests {
             None,
         );
         let record = dispatcher.claim_next_for_idle_target().unwrap();
-        let guard = DeliveryAttemptGuard::new(&dispatcher, &record);
+        let guard = DeliveryAttemptGuard::new(&dispatcher, &record, now_ms);
         // 不进入async任务，覆盖JoinSet取消一个尚未被poll的future。
         drop(guard);
         let metrics = dispatcher.metrics_snapshot();
@@ -885,10 +909,10 @@ mod tests {
             None,
         );
         let first = dispatcher.claim_next_for_idle_target().unwrap();
-        let old_guard = DeliveryAttemptGuard::new(&dispatcher, &first);
+        let old_guard = DeliveryAttemptGuard::new(&dispatcher, &first, now_ms);
         let _result = dispatcher.record_attempt_result(first.delivery_id, false, Some(503), None);
         let next = dispatcher.claim_next_for_idle_target().unwrap();
-        let next_guard = DeliveryAttemptGuard::new(&dispatcher, &next);
+        let next_guard = DeliveryAttemptGuard::new(&dispatcher, &next, now_ms);
         drop(old_guard);
         assert_eq!(dispatcher.metrics_snapshot().in_flight, 1);
         assert_eq!(dispatcher.metrics_snapshot().attempts_total, 1);
@@ -917,7 +941,7 @@ mod tests {
             .unwrap()
             .in_flight
             .insert(record.delivery_id, record.clone());
-        drop(DeliveryAttemptGuard::new(&dispatcher, &record));
+        drop(DeliveryAttemptGuard::new(&dispatcher, &record, now_ms));
         let metrics = dispatcher.metrics_snapshot();
         assert_eq!(metrics.in_flight, 0);
         assert_eq!(metrics.queued, 0);
