@@ -21,6 +21,7 @@ def response(status, body=b'{}', **headers):
     result.status_code = status
     result.headers.update(headers)
     result._content = body
+    result._content_consumed = True
     return result
 
 

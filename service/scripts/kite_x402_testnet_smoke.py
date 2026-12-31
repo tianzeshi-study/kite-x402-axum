@@ -99,19 +99,25 @@ def check_payment(http, args, private_key):
         "stage": "signed_request", "network": NETWORK, "asset": ASSET,
         "payer": args.payer, "pay_to": args.pay_to, "amount": str(args.amount), "nonce": args.nonce,
     }), file=sys.stderr, flush=True)
+    reading_body = False
     try:
-        response = http.get(
-            args.url, headers={"PAYMENT-SIGNATURE": header}, timeout=75, allow_redirects=False,
-        )
-        if response.status_code != 200:
-            raise SmokeError(f"expected paid HTTP 200, received {response.status_code}")
-        settlement = read_header(response, "PAYMENT-RESPONSE")
-        args.transaction = hex_field(settlement.get("transaction"), 32)
-        if settlement.get("success") is not True or settlement.get("network") != NETWORK or not args.transaction:
-            raise SmokeError("PAYMENT-RESPONSE does not confirm a valid Kite testnet transaction")
-        if not settlement_details_match(settlement, authorization):
-            raise SmokeError("PAYMENT-RESPONSE payer or amount does not match the signed authorization")
-        print(json.dumps({"stage": "settlement_receipt", "transaction": args.transaction}), file=sys.stderr, flush=True)
+        with http.get(
+            args.url, headers={"PAYMENT-SIGNATURE": header}, timeout=75, allow_redirects=False, stream=True,
+        ) as response:
+            if response.status_code != 200:
+                raise SmokeError(f"expected paid HTTP 200, received {response.status_code}")
+            settlement = read_header(response, "PAYMENT-RESPONSE")
+            transaction = hex_field(settlement.get("transaction"), 32)
+            if settlement.get("success") is not True or settlement.get("network") != NETWORK or not transaction:
+                raise SmokeError("PAYMENT-RESPONSE does not confirm a valid Kite testnet transaction")
+            if not settlement_details_match(settlement, authorization):
+                raise SmokeError("PAYMENT-RESPONSE payer or amount does not match the signed authorization")
+            args.transaction = transaction
+            # 先记录已校验的回执，正文读取中断后仍可按交易哈希对账。
+            print(json.dumps({"stage": "settlement_receipt", "transaction": transaction}), file=sys.stderr, flush=True)
+            reading_body = True
+            _ = response.content
+        reading_body = False
         for attempt in range(5):
             proof = reconcile(http, args)
             if proof["status"] == "confirmed":
@@ -120,6 +126,10 @@ def check_payment(http, args, private_key):
                 raise SmokeError(f"chain did not confirm the expected transfer ({proof['status']})")
             time.sleep(2)
     except requests.RequestException as error:
+        if reading_body:
+            raise SmokeError(
+                "could not read the paid response body. Reconcile this transaction before retrying"
+            ) from None
         raise SmokeError(f"signed request failed ({type(error).__name__}). Reconcile this nonce before retrying") from None
     except (SmokeError, QueryError) as error:
         raise SmokeError(f"{error}. Reconcile this nonce before retrying") from None
