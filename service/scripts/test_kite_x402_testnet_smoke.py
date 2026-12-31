@@ -32,6 +32,7 @@ def response(status, obj=None, **headers):
 class TestnetSmokeTests(unittest.TestCase):
     def setUp(self):
         self.account = Account.create()
+        self.version = 2
         self.requirements = {
             "network": smoke.NETWORK, "asset": smoke.ASSET, "scheme": "exact",
             "amount": str(AMOUNT), "payTo": PAYEE, "maxTimeoutSeconds": 60,
@@ -56,7 +57,7 @@ class TestnetSmokeTests(unittest.TestCase):
         self.assertFalse(allow_redirects)
         if headers is None:
             return response(402, **{"PAYMENT-REQUIRED": b64_encode_json({
-                "x402Version": 2, "resource": self.resource, "accepts": [self.requirements],
+                "x402Version": self.version, "resource": self.resource, "accepts": [self.requirements],
             })})
         payment = b64_decode_json(headers["PAYMENT-SIGNATURE"])
         self.assertEqual(payment["resource"], self.resource)
@@ -187,6 +188,13 @@ class TestnetSmokeTests(unittest.TestCase):
                 self.assertEqual(status, 0)
                 self.assertTrue(output["upstream_verified"])
                 self.assertEqual(self.calls, [False, True])
+
+    def test_float_version_stops_before_signing(self):
+        self.version = 2.0
+        with patch.object(smoke, "build_payment_header", side_effect=AssertionError("unexpected signing")):
+            self.assertEqual(self.run_smoke(), (1, None))
+        self.assertEqual(self.calls, [False])
+        self.assertIn("expected an x402 v2 challenge", self.errors.getvalue())
 
     def test_does_not_sign_challenges_for_a_different_payment(self):
         for field, value in (

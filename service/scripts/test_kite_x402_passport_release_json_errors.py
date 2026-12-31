@@ -199,6 +199,18 @@ class PassportReleaseJsonErrorsTests(unittest.TestCase):
             self.assertEqual(release.passport_body({"status": "success", "x402": details | body}), self.body)
 
     @standalone_release_process
+    def test_float_version_does_not_consume_the_paid_attempt(self):
+        payment = json.loads(base64.b64decode(self.payment))
+        payment["x402Version"] = 2.0
+        with self.capture() as (server, forward, _errors):
+            self.assertEqual(self.request(server, encoded(payment))[0], 400)
+            self.assertFalse(server.attempt_started)
+            self.assertFalse(server.capture.exists())
+            forward.assert_not_called()
+            self.assertEqual(self.request(server, self.payment)[0], 200)
+            forward.assert_called_once()
+
+    @standalone_release_process
     def test_valid_capture_keeps_the_merchant_body_and_never_resends(self):
         with self.capture() as (server, forward, _errors):
             self.assertEqual(self.request(server, self.payment), (200, json.dumps(self.body).encode()))

@@ -35,10 +35,11 @@ def read_header(response, name):
 
 
 def select_requirements(challenge, args):
+    version = challenge.get("x402Version")
     resource = challenge.get("resource")
     options = challenge.get("accepts")
     if (
-        challenge.get("x402Version") != 2
+        type(version) is not int or version != 2
         or not isinstance(options, list)
         or not isinstance(resource, dict)
         or not isinstance(resource.get("url"), str)
