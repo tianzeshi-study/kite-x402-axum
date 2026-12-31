@@ -70,6 +70,10 @@ impl CorsSecurityGuard {
 
     /// Returns the CORS headers to attach for `origin`, or `None` if it is not allowed.
     ///
+    /// Advertises GET, POST, PUT, DELETE, PATCH, HEAD and OPTIONS, matching
+    /// the example service. The application still decides which routes exist
+    /// and must enforce its own authorization and payment policy.
+    ///
     /// With the `*` wildcard the response carries a literal
     /// `Access-Control-Allow-Origin: *` and never `Access-Control-Allow-Credentials`,
     /// even when credentials are enabled in the config. Echoing the request
@@ -94,7 +98,8 @@ impl CorsSecurityGuard {
             ),
             (
                 "Access-Control-Allow-Methods",
-                "GET, POST, OPTIONS".to_owned(),
+                // 与示例服务一致声明已有路由方法，避免浏览器在请求到达前拒绝预检。
+                "GET, POST, PUT, DELETE, PATCH, HEAD, OPTIONS".to_owned(),
             ),
             (
                 // The gate accepts the legacy `X-PAYMENT` header

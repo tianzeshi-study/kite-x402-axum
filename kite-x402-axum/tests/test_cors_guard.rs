@@ -170,3 +170,49 @@ fn wildcard_stays_credentialless_with_explicit_config() {
         .iter()
         .all(|(name, _)| *name != "Access-Control-Allow-Credentials"));
 }
+
+// 与示例服务的路由方法保持一致；只声明预检许可，不改变路由或付款鉴权。
+fn assert_service_route_methods(guard: &CorsSecurityGuard) {
+    let headers = guard.get_cors_headers("https://app.gokite.ai").unwrap();
+    let methods = headers
+        .iter()
+        .find(|(name, _)| *name == "Access-Control-Allow-Methods")
+        .map(|(_, value)| value.split(',').map(str::trim).collect::<Vec<_>>())
+        .unwrap();
+    for method in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
+        assert!(
+            methods.contains(&method),
+            "cors_route_method: missing {method}: {methods:?}"
+        );
+    }
+    assert_eq!(methods.len(), 7);
+    assert!(
+        !methods.contains(&"*") && !methods.contains(&"TRACE") && !methods.contains(&"CONNECT")
+    );
+}
+
+#[test]
+fn allowlist_preflight_covers_service_route_methods() {
+    assert_service_route_methods(&CorsSecurityGuard::new(vec!["https://app.gokite.ai"]));
+}
+
+#[test]
+fn wildcard_preflight_covers_service_route_methods() {
+    assert_service_route_methods(&CorsSecurityGuard::new(vec!["*"]));
+}
+
+#[test]
+fn configured_preflight_covers_service_route_methods() {
+    assert_service_route_methods(&CorsSecurityGuard::with_config(CorsGuardConfig {
+        allowed_origins: ["https://app.gokite.ai".to_owned()].into_iter().collect(),
+        allow_credentials: false,
+        max_age_secs: 60,
+    }));
+}
+
+#[test]
+fn expanded_method_policy_still_rejects_unlisted_origins() {
+    // 增加方法不能放宽来源；拒绝路径仍完全不产生CORS响应头。
+    let guard = CorsSecurityGuard::new(vec!["https://merchant.example"]);
+    assert!(guard.get_cors_headers("https://app.gokite.ai").is_none());
+}
