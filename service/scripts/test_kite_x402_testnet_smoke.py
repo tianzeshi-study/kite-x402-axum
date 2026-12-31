@@ -1,8 +1,10 @@
 import io
 import json
 import os
+import threading
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 import requests
@@ -51,7 +53,7 @@ class TestnetSmokeTests(unittest.TestCase):
         self.calls = []
         self.errors = io.StringIO()
 
-    def request(self, url, *, timeout, allow_redirects, headers=None):
+    def request(self, url, *, timeout, allow_redirects, headers=None, stream=False):
         self.calls.append(headers is not None)
         self.assertFalse(allow_redirects)
         if headers is None:
@@ -104,20 +106,20 @@ class TestnetSmokeTests(unittest.TestCase):
         hooks["response"](reply)
         return reply
 
-    def run_smoke(self):
+    def run_smoke(self, *, url=None):
         out = io.StringIO()
         self.errors = io.StringIO()
         self.calls = []
         with (
             patch.dict(os.environ, {"X402_PRIVATE_KEY": self.account.key.hex()}),
-            patch.object(requests.Session, "get", side_effect=self.request),
+            patch.object(requests.Session, "get", side_effect=self.request) if url is None else nullcontext(),
             patch.object(requests.Session, "post", side_effect=self.rpc),
             patch.object(smoke.time, "sleep"),
             redirect_stdout(out),
             redirect_stderr(self.errors),
         ):
             status = smoke.main([
-                "--url", "http://127.0.0.1:8402/v1/smoke", "--pay-to", PAYEE,
+                "--url", url or "http://127.0.0.1:8402/v1/smoke", "--pay-to", PAYEE,
                 "--amount", str(AMOUNT), "--expect-json", json.dumps(UPSTREAM),
             ])
         self.assertNotIn(self.account.key.hex(), self.errors.getvalue())
@@ -226,6 +228,63 @@ class TestnetSmokeTests(unittest.TestCase):
         self.assertEqual(self.run_smoke(), (1, None))
         self.assertEqual(self.calls, [False, True])
         self.assertIn("Reconcile this nonce", self.errors.getvalue())
+
+    def test_interrupted_paid_body_keeps_only_a_matching_receipt(self):
+        calls = []
+        challenge = b64_encode_json({
+            "x402Version": 2, "resource": self.resource, "accepts": [self.requirements],
+        })
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                signed = self.headers.get("PAYMENT-SIGNATURE") is not None
+                calls.append(signed)
+                if not signed:
+                    self.send_response(402)
+                    self.send_header("PAYMENT-REQUIRED", challenge)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("PAYMENT-RESPONSE", b64_encode_json(receipt))
+                self.send_header("Content-Length", "20")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'{"status":')
+                self.close_connection = True
+
+            def log_message(self, *_args):
+                pass
+
+        for amount, matches in (("1000", True), ("1001", False)):
+            with self.subTest(amount=amount), ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+                calls.clear()
+                receipt = {**self.receipt, "payer": self.account.address, "amount": amount}
+                worker = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+                worker.start()
+                try:
+                    with patch.object(smoke, "reconcile") as lookup:
+                        result = self.run_smoke(url=f"http://127.0.0.1:{server.server_port}/v1/smoke")
+                finally:
+                    server.shutdown()
+                    worker.join(timeout=5)
+                self.assertFalse(worker.is_alive())
+                self.assertEqual(result, (1, None))
+                self.assertEqual(calls, [False, True])
+                lookup.assert_not_called()
+                errors = self.errors.getvalue()
+                self.assertEqual(json.loads(errors.splitlines()[0])["stage"], "signed_request")
+                if matches:
+                    self.assertIn(TX, errors)
+                    self.assertEqual(json.loads(errors.splitlines()[1]), {
+                        "stage": "settlement_receipt", "transaction": TX,
+                    })
+                    self.assertIn("Reconcile this transaction before retrying", errors)
+                else:
+                    self.assertNotIn(TX, errors)
+                    self.assertIn("Reconcile this nonce before retrying", errors)
 
     def test_wrong_paid_json_fails_even_with_a_confirmed_transfer(self):
         self.upstream = {"status": "unexpected"}

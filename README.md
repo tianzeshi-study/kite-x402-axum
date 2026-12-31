@@ -1283,6 +1283,9 @@ transfer on Kite testnet. Save the transaction hash from the JSON output as
 evidence. Once the script prints the nonce to stderr, reconcile that nonce
 before rerunning after an uncertain outcome. Only the read-only receipt lookup
 is retried. The automated tests mock the network and use no funded wallet.
+If the script receives a matching settlement receipt but cannot finish reading
+the paid response body, it exits with status 1 and retains the transaction hash
+on stderr. Use that hash with `--transaction` to reconcile before rerunning.
 
 JSON exceeding the interpreter's decoding or encoding depth limit follows the
 same error paths as other unusable JSON. An invalid challenge stops before
