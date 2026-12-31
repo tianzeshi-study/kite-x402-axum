@@ -342,7 +342,9 @@ def preflight(url, pay_to, axum_port):
 
 def read_object(path):
     try:
-        obj = json.loads(path.read_text(encoding="utf-8"))
+        # 本地导出可能带 BOM（例如 Windows PowerShell 的 UTF-16）；
+        # 标准 JSON 字节解码器识别编码，之后仍执行原对象和付款证据校验。
+        obj = json.loads(path.read_bytes())
     except RecursionError:
         # 本地捕获同样可能来自不可信输入，错误信息只给文件名而不回显内容。
         raise AcceptanceError(f"JSON nesting exceeds the decoder limit in {path.name}") from None
