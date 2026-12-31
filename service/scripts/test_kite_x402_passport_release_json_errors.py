@@ -126,6 +126,30 @@ class PassportReleaseJsonErrorsTests(unittest.TestCase):
             connection.close()
 
     @standalone_release_process
+    def test_duplicate_nonce_is_rejected_before_reserving_or_forwarding(self):
+        raw = base64.b64decode(self.payment).replace(
+            b'"nonce":', br'"n\u006fnce":"private-fixture-marker","nonce":'
+        )
+        with self.capture() as (server, forward, _errors):
+            self.assertEqual(self.request(server, base64.b64encode(raw).decode())[0], 400)
+            self.assertFalse(server.attempt_started)
+            self.assertFalse(server.capture.exists())
+            forward.assert_not_called()
+
+    @standalone_release_process
+    def test_duplicate_receipt_or_body_fields_keep_the_attempt_locked_without_evidence(self):
+        receipt = '{"success":false,' + json.dumps(self.receipt)[1:]
+        body = '{"status":"unpaid",' + json.dumps(self.body)[1:]
+        for options in ({"receipt_header": base64.b64encode(receipt.encode()).decode()},
+                        {"response_body": body.encode()}):
+            with self.subTest(source=next(iter(options))), self.capture(**options) as (server, forward, _errors):
+                self.assertEqual(self.request(server, self.payment)[0], 502)
+                self.assertTrue(server.attempt_started)
+                self.assertFalse(server.capture.exists())
+                self.assertEqual(self.request(server, self.payment)[0], 409)
+                forward.assert_called_once()
+
+    @standalone_release_process
     def test_deep_authorization_is_rejected_before_reserving_or_forwarding(self):
         with self.capture() as (server, forward, _errors):
             outcome = self.request(server, self.deep_header)
