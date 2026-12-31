@@ -667,6 +667,51 @@ class ServiceManifestTests(unittest.TestCase):
                 with self.assertRaisesRegex(catalog.ManifestError, message):
                     catalog.load_pricing(path, routes)
 
+    def test_pricing_refuses_a_rule_option_that_repeats_another(self):
+        # `validate_payment_options` compares a rule's own price with the options
+        # it lists as token units, so `1.0`, `1.00`, `$1` and `" 1 "` are the same
+        # option and the service refuses to boot on the repeat. The check that
+        # blessed the file has to reach the same verdict, not "pass, it will not
+        # start".
+        routes = {("GET", "/v1/forecast")}
+
+        def config(price, options, network="mainnet"):
+            rule = {
+                "method": "GET",
+                "path": "/v1/forecast",
+                "price": price,
+                "extra_payment_options": options,
+            }
+            return (
+                f"KITE_NETWORK={network}\n"
+                "ROUTE_PRICES_REQUIRE_MATCH=true\n"
+                f"ROUTE_PRICES_USD={json.dumps([rule])}\n"
+            )
+
+        def option(network, price):
+            return {"network": network, "price": price}
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for network, price, options, message in (
+                # A second price on the same network is what the list is for, and
+                # the price below carries a different asset, so neither repeats.
+                ("mainnet", "0.001", [option("mainnet", "0.002"), option("testnet", "0.001")], None),
+                ("mainnet", "0.001", [option("testnet", "0.001")], None),
+                ("mainnet", "0.001", [option("mainnet", "0.001")], "extra_payment_options 1 duplicates the rule's own price"),
+                ("mainnet", "0.001", [option("mainnet", " $0.001 ")], "extra_payment_options 1 duplicates the rule's own price"),
+                ("mainnet", "2", [option("mainnet", "1.0"), option("mainnet", "$1.00")], "extra_payment_options 2 duplicates extra_payment_options 1"),
+                ("testnet", "0.5", [option("testnet", "0.5")], "extra_payment_options 1 duplicates the rule's own price"),
+            ):
+                with self.subTest(network=network, price=price, options=options):
+                    path.write_text(config(price, options, network), encoding="utf-8")
+                    if message is None:
+                        self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
+                        continue
+                    with self.assertRaises(catalog.ManifestError) as error:
+                        catalog.load_pricing(path, routes)
+                    self.assertEqual(str(error.exception), f"ROUTE_PRICES_USD rule 1 {message}")
+
     def test_schema_rejects_numeric_prices_and_duplicate_yaml_keys(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest_path = Path(directory) / "service.yaml"
