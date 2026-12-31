@@ -156,6 +156,18 @@ fn has_dot_segment(path_and_query: &str) -> bool {
     })
 }
 
+// 长度错误可能被其他Body层再次包装；只按原因类型判断，不把读取中断算作超限。
+fn is_body_size_limit_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut cause = Some(error);
+    while let Some(current) = cause {
+        if current.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        cause = current.source();
+    }
+    false
+}
+
 /// Reverse-proxies a request to `cfg.base_url`, without the `/v1` prefix the
 /// route matched under. Use as the handler behind the `/v1/{*path}` route,
 /// inside the group guarded by [`crate::middleware::x402_payment`].
@@ -232,6 +244,14 @@ pub async fn proxy(State(cfg): State<Arc<UpstreamConfig>>, req: Request) -> Resp
     let body_bytes = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
         Ok(b) => b,
         Err(err) => {
+            if !is_body_size_limit_error(&err) {
+                tracing::warn!(error = %err, "Could not read proxy request body");
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({ "error": "invalid request body" })),
+                )
+                    .into_response();
+            }
             tracing::warn!(
                 max_bytes = MAX_REQUEST_BODY_BYTES,
                 error = %err,
