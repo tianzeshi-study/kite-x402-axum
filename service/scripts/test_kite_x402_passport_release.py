@@ -50,6 +50,12 @@ class PassportPreflightTests(unittest.TestCase):
         self.assertEqual(self.https.return_value.request.call_args_list, [call("GET", FIXTURE_PATH)])
         self.assertEqual(self.http.return_value.request.call_args_list, [call("GET", "/readyz")])
 
+    def test_float_version_stops_before_probing_readiness(self):
+        self.set_public_quote(self.quote | {"x402Version": 2.0})
+        with self.assertRaisesRegex(release.AcceptanceError, "one x402 v2 payment option"):
+            release.preflight(FIXTURE_URL, PAY_TO, 8402)
+        self.http.assert_not_called()
+
     def test_rejects_invalid_public_quotes_without_probing_readiness(self):
         cases = [
             (302, None, "public fixture returned HTTP 302"),

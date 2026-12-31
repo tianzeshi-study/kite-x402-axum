@@ -59,10 +59,16 @@ def fixture(commit, probe):
     return {"status": "paid", "commit": commit, "probe": probe}
 
 
+def is_x402_v2(message):
+    # The Axum wire type is u32. Python also considers 2.0 equal to 2.
+    version = message.get("x402Version")
+    return type(version) is int and version == 2
+
+
 def authorization(header, payer, pay_to):
     payment = decode_header(header, "PAYMENT-SIGNATURE")
     accepted, payload = payment.get("accepted"), payment.get("payload")
-    if payment.get("x402Version") != 2 or not isinstance(accepted, dict) or not isinstance(payload, dict):
+    if not is_x402_v2(payment) or not isinstance(accepted, dict) or not isinstance(payload, dict):
         raise AcceptanceError("expected an x402 v2 payment")
     auth = payload.get("authorization")
     if not isinstance(auth, dict):
@@ -318,7 +324,7 @@ def preflight(url, pay_to, axum_port):
 
     accepts = quote.get("accepts")
     if (
-        quote.get("x402Version") != 2 or not isinstance(accepts, list)
+        not is_x402_v2(quote) or not isinstance(accepts, list)
         or len(accepts) != 1 or not isinstance(accepts[0], dict)
     ):
         raise AcceptanceError("public fixture must offer exactly one x402 v2 payment option")
