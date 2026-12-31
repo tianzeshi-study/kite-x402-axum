@@ -85,7 +85,9 @@ rerun against the same captures. Shut down the temporary fixture when finished.
 
 ## Invalid JSON and uncertain attempts
 
-Malformed or overly nested payment JSON is rejected with HTTP 400 before an
+Preflight and capture reject duplicate JSON fields in payment headers, and
+capture also rejects them in the paid response body. The fixture rejects
+duplicate fields, malformed JSON or excessive nesting with HTTP 400 before an
 attempt is reserved, or HTTP 502 after a paid attempt has started. Parsing and
 serializing the merchant capture finish before the capture file is created,
 so a JSON error does not leave an empty file that looks like recorded evidence.

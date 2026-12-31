@@ -76,6 +76,14 @@ class PassportPreflightTests(unittest.TestCase):
         stderr.write.assert_any_call("error: local Axum /readyz returned HTTP 503, expected 200")
         stdout.write.assert_not_called()
 
+    def test_rejects_duplicate_quote_amount_before_probing_readiness(self):
+        response = self.set_public_quote(self.quote)
+        raw = dumps(self.quote).replace('"amount":', '"amount":"1","amount":')
+        response.getheader.return_value = base64.b64encode(raw.encode()).decode()
+        with self.assertRaisesRegex(release.AcceptanceError, "public fixture PAYMENT-REQUIRED"):
+            release.preflight(FIXTURE_URL, PAY_TO, 8402)
+        self.http.assert_not_called()
+
     def test_rejects_excessive_quote_nesting_without_probing_readiness(self):
         response = self.set_public_quote(self.quote)
         depth = 10000

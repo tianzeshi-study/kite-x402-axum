@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from kite_x402_reconcile import NETWORKS, QueryError, hex_field, reconcile
+from kite_x402_reconcile import NETWORKS, QueryError, hex_field, reconcile, unique_fields
 
 
 NETWORK = "eip155:2368"
@@ -35,7 +35,7 @@ class AcceptanceError(ValueError):
 
 def decode_header(value, name):
     try:
-        decoded = json.loads(base64.b64decode(value or "", validate=True))
+        decoded = json.loads(base64.b64decode(value or "", validate=True), object_pairs_hook=unique_fields)
     except (ValueError, TypeError, RecursionError):
         decoded = None
     if not isinstance(decoded, dict):
@@ -203,7 +203,8 @@ class CaptureHandler(FixtureHandler):
                 # 先完成JSON解析和序列化；失败时保留首次尝试锁，不创建空的付款证据文件。
                 capture = json.dumps({
                     "probe": self.server.probe, "payer": self.server.payer, "pay_to": self.server.pay_to,
-                    "nonce": nonce, "payment_response": receipt, "service_response": response.json(),
+                    "nonce": nonce, "payment_response": receipt,
+                    "service_response": response.json(object_pairs_hook=unique_fields),
                 })
                 with self.server.capture.open("x", encoding="utf-8") as output:
                     output.write(capture)
