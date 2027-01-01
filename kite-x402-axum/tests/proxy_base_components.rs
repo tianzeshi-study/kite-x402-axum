@@ -1,9 +1,20 @@
 //! An ambiguous upstream base must never settle a request sent to another path.
+//!
+//! These tests pin the boundary between a valid upstream base (which may include
+//! an ordinary path prefix) and an ambiguous one (which contains a query or
+//! fragment delimiter). An ambiguous base must be rejected before the request is
+//! forwarded upstream and before any settlement occurs, even if payment
+//! verification succeeds.
 mod common;
 
 use axum::http::StatusCode;
 use common::*;
 
+/// Asserts that an upstream base ending in `suffix` is rejected as ambiguous.
+///
+/// The request must fail with `BAD_GATEWAY` before reaching the upstream and
+/// before settlement, while verification may still have run. The configured
+/// base value must not be echoed back to the buyer.
 async fn rejects_base_suffix(suffix: &str) {
     let mocks = Mocks::start().await;
     let app = build_app(
@@ -51,6 +62,8 @@ async fn empty_configured_fragment_is_still_ambiguous() {
     rejects_base_suffix("#").await;
 }
 
+/// Asserts that a valid upstream base forwards the buyer's request to the
+/// expected path and query, and that verification and settlement both occur.
 async fn forwards_expected_path(base_path: &str, incoming: &str, expected: &str) {
     let mocks = Mocks::start().await;
     let app = build_app(
