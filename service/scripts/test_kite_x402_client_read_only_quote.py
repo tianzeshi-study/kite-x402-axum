@@ -202,8 +202,10 @@ class ReadOnlyQuoteTests(unittest.TestCase):
                 self.assert_only_quote_requested()
 
     def test_invalid_or_oversized_quotes_do_not_produce_output(self):
+        overflow = json.dumps(self.payload | {"extension": "number"}).replace('"number"', "1e400")
         for body, error in (
             (b"{", "invalid JSON"),
+            (overflow.encode(), "invalid JSON"),
             (b" " * (256 * 1024 + 1), "exceeds 256 KiB"),
             (json.dumps(self.payload | {"path": "/v1/other"}).encode(), "requested method and path"),
             (json.dumps(self.payload | {"accepts": []}).encode(), "no payment option"),

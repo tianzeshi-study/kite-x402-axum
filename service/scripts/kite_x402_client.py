@@ -125,28 +125,33 @@ def b64_encode_json(obj: dict) -> str:
 
 
 class _InvalidTimeout(ValueError):
-    """A payment option contains a non-JSON timeout."""
+    """A payment option contains a non-finite timeout."""
 
 
 def _load_payment_json(data):
-    # Delay rejection until we know whether to give the caller the existing
-    # maxTimeoutSeconds diagnostic. Never let a constant escape in an extension.
+    # A JSON exponent such as 1e400 can overflow to infinity without going
+    # through parse_constant. Preserve the specific maxTimeoutSeconds diagnostic.
     invalid = object()
-    has_constant = False
+    has_nonfinite = False
 
-    def mark_constant(token):
-        nonlocal has_constant
-        has_constant = True
+    def parse_number(token):
+        nonlocal has_nonfinite
+        number = float(token)
+        if math.isfinite(number):
+            return number
+        has_nonfinite = True
         return invalid
 
-    value = json.loads(data, object_pairs_hook=unique_fields, parse_constant=mark_constant)
-    if has_constant:
+    value = json.loads(
+        data, object_pairs_hook=unique_fields, parse_float=parse_number, parse_constant=parse_number
+    )
+    if has_nonfinite:
         options = value.get("accepts") if isinstance(value, dict) else None
         if isinstance(options, list) and any(
             isinstance(option, dict) and option.get("maxTimeoutSeconds") is invalid for option in options
         ):
             raise _InvalidTimeout
-        raise ValueError("invalid JSON constant")
+        raise ValueError("non-finite JSON number")
     return value
 
 
