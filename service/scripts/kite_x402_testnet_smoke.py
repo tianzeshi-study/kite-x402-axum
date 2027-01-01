@@ -144,6 +144,10 @@ def main(argv=None):
     parser.add_argument("--rpc-url", default=RPC_URL, help="Kite testnet RPC (default: %(default)s)")
     args = parser.parse_args(argv)
     try:
+        # urlsplit can silently strip leading controls and embedded tabs or newlines.
+        for endpoint in (args.url, args.rpc_url):
+            if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in endpoint):
+                raise ValueError
         url = urlsplit(args.url)
         rpc = urlsplit(args.rpc_url)
         # 读取 .port 才会拒绝畸形端口；端口 0 会被 Requests 改成默认端口。
