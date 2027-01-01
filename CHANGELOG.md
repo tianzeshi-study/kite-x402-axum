@@ -95,6 +95,9 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The service rejects non-Unicode webhook environment variables at startup instead
+  of ignoring them, which could disable webhook signing or delivery.
+
 - `service`: a `SECURITY_CSP` or `SECURITY_REFERRER_POLICY` that cannot be sent
   as a header (for example a multi-line value) now stops startup instead of
   silently omitting the header.

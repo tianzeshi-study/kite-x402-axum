@@ -47,6 +47,32 @@ impl std::fmt::Debug for WebhookSettings {
 }
 
 impl WebhookSettings {
+    /// Loads webhook settings from the process environment.
+    ///
+    /// Only an absent variable counts as unset. A non-Unicode value must fail
+    /// startup: ignoring it could disable signing or webhook delivery entirely.
+    pub(crate) fn from_env() -> Result<Option<Self>, String> {
+        Self::from_env_lookup(|key| std::env::var(key))
+    }
+
+    fn from_env_lookup(
+        lookup: impl Fn(&str) -> Result<String, std::env::VarError>,
+    ) -> Result<Option<Self>, String> {
+        let mut values = std::collections::HashMap::new();
+        for key in ["WEBHOOK_URLS", "WEBHOOK_SECRET", "WEBHOOK_MAX_RETRIES"] {
+            match lookup(key) {
+                Ok(value) => {
+                    values.insert(key, value);
+                }
+                Err(std::env::VarError::NotPresent) => {}
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(format!("{key} must be valid Unicode"));
+                }
+            }
+        }
+        Self::from_lookup(|key| values.get(key).cloned())
+    }
+
     /// Reads and validates the settings through `lookup` (normally the process
     /// environment). `Ok(None)` means webhooks are off. Any present-but-invalid
     /// value is an error rather than being ignored, so a typo cannot silently
@@ -144,6 +170,124 @@ impl WebhookSettings {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[cfg(any(unix, windows))]
+    fn non_unicode_value() -> std::ffi::OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = b"sensitive-webhook-test-value".to_vec();
+            bytes.push(0xff);
+            std::ffi::OsString::from_vec(bytes)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let mut units: Vec<u16> = "sensitive-webhook-test-value".encode_utf16().collect();
+            units.push(0xd800);
+            std::ffi::OsString::from_wide(&units)
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn non_unicode_webhook_environment_is_rejected_without_echoing_values() {
+        let defaults = HashMap::from([
+            ("WEBHOOK_URLS", "https://merchant.example/hook"),
+            ("WEBHOOK_SECRET", "0123456789abcdef"),
+            ("WEBHOOK_MAX_RETRIES", "2"),
+        ]);
+        for invalid_key in ["WEBHOOK_URLS", "WEBHOOK_SECRET", "WEBHOOK_MAX_RETRIES"] {
+            for with_urls in [true, false] {
+                let result = WebhookSettings::from_env_lookup(|key| {
+                    if key == invalid_key {
+                        Err(std::env::VarError::NotUnicode(non_unicode_value()))
+                    } else if key == "WEBHOOK_URLS" && !with_urls {
+                        Err(std::env::VarError::NotPresent)
+                    } else {
+                        defaults
+                            .get(key)
+                            .map(|value| (*value).to_owned())
+                            .ok_or(std::env::VarError::NotPresent)
+                    }
+                });
+                let error = result.expect_err("non-Unicode webhook setting must fail");
+                assert_eq!(error, format!("{invalid_key} must be valid Unicode"));
+                assert!(!error.contains("sensitive-webhook-test-value"));
+            }
+        }
+    }
+
+    #[test]
+    fn webhook_environment_preserves_absent_blank_and_unicode_values() {
+        assert_eq!(
+            WebhookSettings::from_env_lookup(|_| Err(std::env::VarError::NotPresent)),
+            Ok(None)
+        );
+        let values = HashMap::from([
+            ("WEBHOOK_URLS", "https://merchant.example/hook"),
+            ("WEBHOOK_SECRET", "签名密钥签名密钥签名密钥签名密钥"),
+            ("WEBHOOK_MAX_RETRIES", "  "),
+        ]);
+        let settings = WebhookSettings::from_env_lookup(|key| {
+            values
+                .get(key)
+                .map(|value| (*value).to_owned())
+                .ok_or(std::env::VarError::NotPresent)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            settings.secret.as_deref(),
+            Some("签名密钥签名密钥签名密钥签名密钥")
+        );
+        assert_eq!(settings.max_retries, DEFAULT_MAX_RETRIES);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn process_environment_rejects_non_unicode_webhook_secret() {
+        const CHILD: &str = "KITE_TEST_WEBHOOK_ENV_CHILD";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            let result = WebhookSettings::from_env();
+            if mode == "invalid" {
+                assert_eq!(result.unwrap_err(), "WEBHOOK_SECRET must be valid Unicode");
+            } else {
+                let settings = result.unwrap().unwrap();
+                assert_eq!(settings.secret.as_deref(), Some("0123456789abcdef"));
+            }
+            return;
+        }
+        for mode in ["invalid", "valid"] {
+            let secret = if mode == "invalid" {
+                non_unicode_value()
+            } else {
+                std::ffi::OsString::from("0123456789abcdef")
+            };
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "webhooks::tests::process_environment_rejects_non_unicode_webhook_secret",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode)
+                .env("WEBHOOK_URLS", "https://merchant.example/hook")
+                .env("WEBHOOK_SECRET", secret)
+                .env_remove("WEBHOOK_MAX_RETRIES")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{mode}: {stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "child test did not run: {stdout}"
+            );
+        }
+    }
 
     fn parse(pairs: &[(&str, &str)]) -> Result<Option<WebhookSettings>, String> {
         let map: HashMap<String, String> = pairs

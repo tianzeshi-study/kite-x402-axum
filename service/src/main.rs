@@ -282,8 +282,8 @@ async fn run_service() {
     }
 
     let health = health_info(chain, &price_usd);
-    let webhook_settings = webhooks::WebhookSettings::from_lookup(|key| env::var(key).ok())
-        .unwrap_or_else(|message| panic!("{message}"));
+    let webhook_settings =
+        webhooks::WebhookSettings::from_env().unwrap_or_else(|message| panic!("{message}"));
     let webhook_dispatcher = webhook_settings.map(|settings| {
         if settings.insecure_targets() > 0 {
             tracing::warn!(
