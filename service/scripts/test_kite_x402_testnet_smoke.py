@@ -139,8 +139,25 @@ class TestnetSmokeTests(unittest.TestCase):
                         self.assertEqual(error.exception.code, 2)
                         checked.assert_not_called()
 
+    def test_raw_whitespace_and_controls_stop_before_payment_preflight(self):
+        for flag in ("--url", "--rpc-url"):
+            for value in (" https://host.example", "https://ho\tst.example", "https://host.example/\r\n",
+                          "https://host.example/a b", "https://host.example/\u00a0",
+                          "\x01https://host.example", "https://host.example/\x7f"):
+                with self.subTest(flag=flag, value=value):
+                    argv = ["--url", "https://merchant.example", "--pay-to", PAYEE,
+                            "--amount", str(AMOUNT), "--expect-json", json.dumps(UPSTREAM), flag, value]
+                    with (patch.dict(os.environ, {"X402_PRIVATE_KEY": "unused"}),
+                          patch.object(smoke, "check_payment", return_value={}) as checked,
+                          redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO())):
+                        with self.assertRaises(SystemExit) as error:
+                            smoke.main(argv)
+                        self.assertEqual(error.exception.code, 2)
+                        checked.assert_not_called()
+
     def test_valid_ports_and_ipv6_preserve_payment_preflight(self):
         for url, rpc in (("https://merchant.example/v1/tool", "https://rpc.example"),
+                         ("https://merchant.example/a%20b", "https://rpc.example/?q=a%20b"),
                          ("http://[::1]:8402/v1/tool", "https://[::1]:8545"),
                          ("https://merchant.example:65535/v1/tool", "https://rpc.example:443")):
             with self.subTest(url=url, rpc=rpc):
