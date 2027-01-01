@@ -382,9 +382,10 @@ def check_rule_options(index, rule, options, network_name):
     a second price on the same network does not: advertising the other stablecoin
     at a different price is the case the list exists for.
 
-    A rule that lists no options falls back to `EXTRA_PAYMENT_OPTIONS`, which this
-    loader never reads; a default option colliding with a rule's price is a
-    question about that key, and answering half of it here would read as a pass.
+    A rule that lists no options falls back to `EXTRA_PAYMENT_OPTIONS`, so a
+    default option colliding with such a rule's price is a failure the service
+    reports against that rule; `check_default_options` reads the same key and
+    makes that comparison, one pass over both sides of it.
     """
     primary = chain_by_name(network_name)
     if primary is None:
@@ -407,6 +408,87 @@ def check_rule_options(index, rule, options, network_name):
                 f"ROUTE_PRICES_USD rule {index} extra_payment_options {position} duplicates {earlier}"
             )
         seen[key] = f"extra_payment_options {position}"
+
+
+def parse_default_options(spec):
+    """Mirror `parse_extra_payment_options` over the raw value.
+
+    The key is not JSON: `PaymentSettings::from_env` splits it on commas, drops
+    the entries that are empty after trimming, and reads each one as
+    `<network>:<price>` with `split_once(':')` — so `:0.5` names the default
+    network and `mainnet:0.5:1` leaves `0.5:1` as the price. A network it does
+    not know and an entry with no colon both stop the service before any rule is
+    read; this keeps the same allowance (a blank network is mainnet) and the same
+    entry numbering, which starts at the first non-empty entry.
+    """
+    entries = [part.strip() for part in spec.split(",") if part.strip()]
+    options = []
+    for position, entry in enumerate(entries, start=1):
+        if ":" not in entry:
+            raise ManifestError(
+                f"EXTRA_PAYMENT_OPTIONS entry {position} {entry!r} must be <network>:<price>"
+            )
+        network, _, price = entry.partition(":")
+        chain = chain_by_name(network)
+        if chain is None:
+            raise ManifestError(
+                f"EXTRA_PAYMENT_OPTIONS entry {position} names network "
+                f"{network.strip()!r}, which is neither mainnet nor testnet"
+            )
+        options.append((position, chain, price.strip()))
+    return options
+
+
+def check_default_options(env, rules):
+    """Mirror `validate_payment_options` over the options the defaults build.
+
+    `PaymentSettings::from_env` builds one option from `KITE_NETWORK` and
+    `PRICE_USD`, compares it with the entries of `EXTRA_PAYMENT_OPTIONS`, and
+    refuses a repeat — `default payment options option N duplicates an earlier
+    payment option`. A rule that lists no options of its own inherits that list,
+    and `route_prices::parse` then compares the rule's price with it, so the same
+    file can pass the default check and still stop the service at every optionless
+    rule that prices its payload like one of the defaults.
+
+    Prices that `parse_price` refuses join no comparison for the same reason as
+    in `check_rule_options`: the service reports the price itself, and a
+    duplicate claim would be the less useful of the two answers.
+    """
+    options = parse_default_options(env.get("EXTRA_PAYMENT_OPTIONS", ""))
+    if not options:
+        return
+    primary = chain_by_name(env.get("KITE_NETWORK", "mainnet"))
+    if primary is None:
+        return
+    seen = {}
+    amount = canonical_amount(primary, env.get("PRICE_USD", "0.001"))
+    if amount is not None:
+        seen[(primary, amount)] = "PRICE_USD"
+    defaults = {}
+    for position, chain, price in options:
+        amount = canonical_amount(chain, price)
+        if amount is None:
+            continue
+        key = (chain, amount)
+        earlier = seen.get(key)
+        if earlier is not None:
+            raise ManifestError(
+                f"EXTRA_PAYMENT_OPTIONS entry {position} duplicates {earlier}"
+            )
+        seen[key] = f"EXTRA_PAYMENT_OPTIONS entry {position}"
+        defaults[key] = position
+    for index, rule in enumerate(rules, start=1):
+        if rule.get("extra_payment_options") is not None:
+            continue
+        amount = canonical_amount(primary, rule["price"])
+        if amount is None:
+            continue
+        position = defaults.get((primary, amount))
+        if position is not None:
+            raise ManifestError(
+                f"ROUTE_PRICES_USD rule {index} has the price of "
+                f"EXTRA_PAYMENT_OPTIONS entry {position}, which the rule inherits"
+            )
 
 
 def load_pricing(path, manifest_routes):
@@ -501,6 +583,10 @@ def load_pricing(path, manifest_routes):
         if route in configured_routes:
             raise ManifestError(f"ROUTE_PRICES_USD rule {index} duplicates {route[0]} {route[1]}")
         configured_routes.add(route)
+    # The rules are read; now read the defaults they fall back on, so a file whose
+    # options collide only against `EXTRA_PAYMENT_OPTIONS` is refused here rather
+    # than at the service's first `PaymentSettings::from_env` or at its first rule.
+    check_default_options(env, rules)
     if configured_routes != manifest_routes:
         missing = sorted(manifest_routes - configured_routes)
         extra = sorted(configured_routes - manifest_routes)
