@@ -21,12 +21,21 @@ fn record(i: usize) -> SettlementRecord {
 
 fn main() {
     for capacity in [100, 5_000, 50_000] {
+        if capacity == 0 {
+            eprintln!("skipping zero capacity: no records to measure");
+            continue;
+        }
+
         let ledger = SettlementLedger::new(capacity);
         (0..capacity).for_each(|i| ledger.record(record(i)));
 
         // Full ledger, one payer: every insert evicts that payer's oldest record.
         let inserts: Vec<_> = (capacity..capacity + 20_000).map(record).collect();
         let count = inserts.len() as u128;
+        assert!(
+            count > 0,
+            "benchmark requires at least one insert for capacity {capacity}"
+        );
         let start = Instant::now();
         inserts.into_iter().for_each(|r| ledger.record(r));
         let record_ns = start.elapsed().as_nanos() / count;
