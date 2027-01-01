@@ -135,8 +135,17 @@ class ClientPaymentJsonTests(unittest.TestCase):
                 self.assertIn("invalid PAYMENT-RESPONSE header", err)
                 self.assertIn("--nonce " + NONCE, err)
 
+    def test_overflowing_receipt_exponent_keeps_recovery_without_a_summary(self):
+        raw = json.dumps({**RECEIPT, "extension": ["number"]}).replace('"number"', "1e400")
+        reply = response(200, None)
+        reply.headers["PAYMENT-RESPONSE"] = base64.b64encode(raw.encode()).decode()
+        status, out, err = self.invoke(self.challenge, reply)
+        self.assertEqual((status, out), (1, ""))
+        self.assertIn("invalid PAYMENT-RESPONSE header", err)
+        self.assertIn("--nonce " + NONCE, err)
+
     def test_quoted_constant_names_and_finite_numbers_are_valid_in_extensions(self):
-        reply = response(200, {**RECEIPT, "extension": ["NaN", "Infinity", "-Infinity", 1.5]})
+        reply = response(200, {**RECEIPT, "extension": ["NaN", "Infinity", "-Infinity", "1e400", 1.5, 1e308]})
         status, out, _ = self.invoke(self.challenge, reply)
         self.assertEqual(status, 0)
         self.assertEqual(json.loads(out)["transaction"], TRANSACTION)

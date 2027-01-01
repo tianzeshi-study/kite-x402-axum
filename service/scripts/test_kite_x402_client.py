@@ -595,6 +595,23 @@ class ClientOptionAndCapTests(unittest.TestCase):
         quote = json.loads(output.split("payment quote (amount in atomic units):\n")[1])
         self.assertEqual(quote["asset"], MAINNET_ASSET)
 
+    def test_overflowing_exponents_stop_before_signing(self):
+        option = {**self.testnet_option, "extension": {"weight": "number"}}
+        raw = json.dumps({"x402Version": 2, "accepts": [option]})
+        for token in ("1e400", "-1e400"):
+            with (
+                self.subTest(token=token),
+                patch.object(client, "sign_authorization", return_value="fixture") as sign,
+            ):
+                # Keep the exponent on the wire. Serializing a Python float would emit Infinity.
+                header = base64.b64encode(raw.replace('"number"', token).encode()).decode()
+                challenge = response(402, **{"PAYMENT-REQUIRED": header})
+                status, errors, send = self.run_client(challenge)
+                self.assertEqual(status, 1)
+                self.assertIn("invalid PAYMENT-REQUIRED header", errors)
+                sign.assert_not_called()
+                send.assert_called_once()
+
     def test_quote_rejects_malformed_options(self):
         invalid_options = (
             ("amount", "0"), ("amount", "-1"), ("amount", 12), ("amount", str(1 << 256)),
