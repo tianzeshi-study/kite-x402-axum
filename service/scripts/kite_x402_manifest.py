@@ -328,6 +328,211 @@ def check_rule_route(index, method, path):
         )
 
 
+# The two names `kite_chain_by_name` knows, keyed by the CAIP-2 id `ASSETS` uses.
+KITE_CHAINS = {name: network for network, name in NETWORK_NAMES.items()}
+# `^\d+(\.\d+)?$` as `KiteChain::parse_price` reads it: ASCII digits only, at
+# most one dot, no sign, no leading or trailing dot, no scientific notation.
+PLAIN_DECIMAL = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+
+
+def chain_by_name(raw):
+    """The chain `kite_chain_by_name` resolves `raw` to, or `None` where it refuses.
+
+    The service trims the name, reads a blank one as mainnet, and knows only the
+    two literals `mainnet` and `testnet` — case-sensitively, so `Mainnet` is a
+    startup failure rather than an alias. A name it refuses is left to that
+    startup failure: no option can be compared without a chain.
+    """
+    name = raw.strip() or "mainnet"
+    return KITE_CHAINS.get(name)
+
+
+def price_refusal(network, price):
+    """Why `parse_price` would refuse this price on this chain, or `None`.
+
+    `KiteChain::parse_price` trims the price, drops one leading `$`, accepts only
+    `^\\d+(\\.\\d+)?$`, refuses more fractional digits than the asset carries, and
+    refuses zero and anything above `2**256 - 1`. The reasons are the service's
+    own, in the order it checks them, so a `.env` that names a price it refuses is
+    reported with the rule that refused it rather than as a duplicate option.
+    """
+    text = price.strip()
+    if text.startswith("$"):
+        text = text[1:]
+    if not PLAIN_DECIMAL.fullmatch(text):
+        return "is not a plain decimal"
+    whole, _, fraction = text.partition(".")
+    decimals = ASSETS[network][1]
+    if len(fraction) > decimals:
+        return f"carries {len(fraction)} fractional digits, more than the {decimals} this chain's asset carries"
+    amount = (whole + fraction.ljust(decimals, "0")).lstrip("0") or "0"
+    if amount == "0":
+        return "is zero"
+    if len(amount) > 78 or int(amount) >= 2 ** 256:
+        return "is above the 256-bit ceiling"
+    return None
+
+
+def canonical_amount(network, price):
+    """The integer token units `parse_price` would charge, or `None` if it refuses.
+
+    A price the service refuses joins no duplicate comparison here: `option 2
+    duplicates option 1` is the less useful of the two answers when the real
+    problem is the price itself, which `check_defaults` reports on its own.
+    """
+    if price_refusal(network, price) is not None:
+        return None
+    text = price.strip()
+    if text.startswith("$"):
+        text = text[1:]
+    whole, _, fraction = text.partition(".")
+    decimals = ASSETS[network][1]
+    return (whole + fraction.ljust(decimals, "0")).lstrip("0") or "0"
+
+
+def check_defaults(env):
+    """Read `KITE_NETWORK` and `PRICE_USD` the way `PaymentSettings::from_env` does.
+
+    `from_env` resolves the network with `kite_chain_by_name` and refuses a name
+    it does not know before anything else is read, then `check` runs
+    `parse_price` over the price and refuses a price it cannot charge. Neither is
+    a comparison, so neither was reachable from the duplicate checks: a `.env`
+    naming `KITE_NETWORK=devnet` or `PRICE_USD=0` passed the whole check and
+    stopped the service at startup, with the very failure this module exists to
+    catch. A blank network still means mainnet, the way `kite_chain_by_name`
+    reads it.
+    """
+    network_name = env.get("KITE_NETWORK", "mainnet")
+    network = chain_by_name(network_name)
+    if network is None:
+        raise ManifestError(
+            f"KITE_NETWORK {network_name.strip()!r} is neither mainnet nor testnet"
+        )
+    price = env.get("PRICE_USD", "0.001")
+    refusal = price_refusal(network, price)
+    if refusal is not None:
+        raise ManifestError(f"PRICE_USD {price!r} {refusal}")
+
+
+def check_rule_options(index, rule, options, network_name):
+    """Mirror `validate_payment_options` over the options a rule lists itself.
+
+    The service compares a rule's own price with every option that rule lists and
+    refuses a repeat of the same (network, asset, amount) at startup — `rule N
+    payment options option 2 duplicates an earlier payment option`. Prices are
+    compared as token units, so `1.0`, `1.00`, `$1` and `" 1 "` all collide while
+    a second price on the same network does not: advertising the other stablecoin
+    at a different price is the case the list exists for.
+
+    A rule that lists no options falls back to `EXTRA_PAYMENT_OPTIONS`, so a
+    default option colliding with such a rule's price is a failure the service
+    reports against that rule; `check_default_options` reads the same key and
+    makes that comparison, one pass over both sides of it.
+    """
+    primary = chain_by_name(network_name)
+    if primary is None:
+        return
+    seen = {}
+    amount = canonical_amount(primary, rule["price"])
+    if amount is not None:
+        seen[(primary, amount)] = "the rule's own price"
+    for position, option in enumerate(options, start=1):
+        chain = chain_by_name(option["network"])
+        if chain is None:
+            continue
+        amount = canonical_amount(chain, option["price"])
+        if amount is None:
+            continue
+        key = (chain, amount)
+        earlier = seen.get(key)
+        if earlier is not None:
+            raise ManifestError(
+                f"ROUTE_PRICES_USD rule {index} extra_payment_options {position} duplicates {earlier}"
+            )
+        seen[key] = f"extra_payment_options {position}"
+
+
+def parse_default_options(spec):
+    """Mirror `parse_extra_payment_options` over the raw value.
+
+    The key is not JSON: `PaymentSettings::from_env` splits it on commas, drops
+    the entries that are empty after trimming, and reads each one as
+    `<network>:<price>` with `split_once(':')` — so `:0.5` names the default
+    network and `mainnet:0.5:1` leaves `0.5:1` as the price. A network it does
+    not know and an entry with no colon both stop the service before any rule is
+    read; this keeps the same allowance (a blank network is mainnet) and the same
+    entry numbering, which starts at the first non-empty entry.
+    """
+    entries = [part.strip() for part in spec.split(",") if part.strip()]
+    options = []
+    for position, entry in enumerate(entries, start=1):
+        if ":" not in entry:
+            raise ManifestError(
+                f"EXTRA_PAYMENT_OPTIONS entry {position} {entry!r} must be <network>:<price>"
+            )
+        network, _, price = entry.partition(":")
+        chain = chain_by_name(network)
+        if chain is None:
+            raise ManifestError(
+                f"EXTRA_PAYMENT_OPTIONS entry {position} names network "
+                f"{network.strip()!r}, which is neither mainnet nor testnet"
+            )
+        options.append((position, chain, price.strip()))
+    return options
+
+
+def check_default_options(env, rules):
+    """Mirror `validate_payment_options` over the options the defaults build.
+
+    `PaymentSettings::from_env` builds one option from `KITE_NETWORK` and
+    `PRICE_USD`, compares it with the entries of `EXTRA_PAYMENT_OPTIONS`, and
+    refuses a repeat — `default payment options option N duplicates an earlier
+    payment option`. A rule that lists no options of its own inherits that list,
+    and `route_prices::parse` then compares the rule's price with it, so the same
+    file can pass the default check and still stop the service at every optionless
+    rule that prices its payload like one of the defaults.
+
+    Prices that `parse_price` refuses join no comparison for the same reason as
+    in `check_rule_options`: the service reports the price itself, and a
+    duplicate claim would be the less useful of the two answers.
+    """
+    options = parse_default_options(env.get("EXTRA_PAYMENT_OPTIONS", ""))
+    if not options:
+        return
+    primary = chain_by_name(env.get("KITE_NETWORK", "mainnet"))
+    if primary is None:
+        return
+    seen = {}
+    amount = canonical_amount(primary, env.get("PRICE_USD", "0.001"))
+    if amount is not None:
+        seen[(primary, amount)] = "PRICE_USD"
+    defaults = {}
+    for position, chain, price in options:
+        amount = canonical_amount(chain, price)
+        if amount is None:
+            continue
+        key = (chain, amount)
+        earlier = seen.get(key)
+        if earlier is not None:
+            raise ManifestError(
+                f"EXTRA_PAYMENT_OPTIONS entry {position} duplicates {earlier}"
+            )
+        seen[key] = f"EXTRA_PAYMENT_OPTIONS entry {position}"
+        defaults[key] = position
+    for index, rule in enumerate(rules, start=1):
+        if rule.get("extra_payment_options") is not None:
+            continue
+        amount = canonical_amount(primary, rule["price"])
+        if amount is None:
+            continue
+        position = defaults.get((primary, amount))
+        if position is not None:
+            raise ManifestError(
+                f"ROUTE_PRICES_USD rule {index} has the price of "
+                f"EXTRA_PAYMENT_OPTIONS entry {position}, which the rule inherits"
+            )
+
+
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
@@ -350,6 +555,10 @@ def load_pricing(path, manifest_routes):
         # names a wallet the service refuses has to fail here, not read as
         # "the check passed and the service will not start".
         check_pay_to(env["PAY_TO"])
+    # `from_env` resolves the network before it reads any rule, and refuses a price
+    # it cannot charge before the options are compared; both are read here first
+    # so a file naming either is refused with the service's own reason.
+    check_defaults(env)
     if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
         raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
     try:
@@ -413,10 +622,17 @@ def load_pricing(path, manifest_routes):
                         raise ManifestError(
                             f"ROUTE_PRICES_USD rule {index} extra_payment_options {position} needs a string {key}"
                         )
+            # `validate_payment_options` compares the rule's own price with the
+            # options it lists, so a file it refuses has to be refused here too.
+            check_rule_options(index, rule, options, env.get("KITE_NETWORK", "mainnet"))
         route = (rule["method"], rule["path"])
         if route in configured_routes:
             raise ManifestError(f"ROUTE_PRICES_USD rule {index} duplicates {route[0]} {route[1]}")
         configured_routes.add(route)
+    # The rules are read; now read the defaults they fall back on, so a file whose
+    # options collide only against `EXTRA_PAYMENT_OPTIONS` is refused here rather
+    # than at the service's first `PaymentSettings::from_env` or at its first rule.
+    check_default_options(env, rules)
     if configured_routes != manifest_routes:
         missing = sorted(manifest_routes - configured_routes)
         extra = sorted(configured_routes - manifest_routes)

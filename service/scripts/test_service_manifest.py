@@ -667,6 +667,158 @@ class ServiceManifestTests(unittest.TestCase):
                 with self.assertRaisesRegex(catalog.ManifestError, message):
                     catalog.load_pricing(path, routes)
 
+    def test_pricing_refuses_a_rule_option_that_repeats_another(self):
+        # `validate_payment_options` compares a rule's own price with the options
+        # it lists as token units, so `1.0`, `1.00`, `$1` and `" 1 "` are the same
+        # option and the service refuses to boot on the repeat. The check that
+        # blessed the file has to reach the same verdict, not "pass, it will not
+        # start".
+        routes = {("GET", "/v1/forecast")}
+
+        def config(price, options, network="mainnet"):
+            rule = {
+                "method": "GET",
+                "path": "/v1/forecast",
+                "price": price,
+                "extra_payment_options": options,
+            }
+            return (
+                f"KITE_NETWORK={network}\n"
+                "ROUTE_PRICES_REQUIRE_MATCH=true\n"
+                f"ROUTE_PRICES_USD={json.dumps([rule])}\n"
+            )
+
+        def option(network, price):
+            return {"network": network, "price": price}
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for network, price, options, message in (
+                # A second price on the same network is what the list is for, and
+                # the price below carries a different asset, so neither repeats.
+                ("mainnet", "0.001", [option("mainnet", "0.002"), option("testnet", "0.001")], None),
+                ("mainnet", "0.001", [option("testnet", "0.001")], None),
+                ("mainnet", "0.001", [option("mainnet", "0.001")], "extra_payment_options 1 duplicates the rule's own price"),
+                ("mainnet", "0.001", [option("mainnet", " $0.001 ")], "extra_payment_options 1 duplicates the rule's own price"),
+                ("mainnet", "2", [option("mainnet", "1.0"), option("mainnet", "$1.00")], "extra_payment_options 2 duplicates extra_payment_options 1"),
+                ("testnet", "0.5", [option("testnet", "0.5")], "extra_payment_options 1 duplicates the rule's own price"),
+            ):
+                with self.subTest(network=network, price=price, options=options):
+                    path.write_text(config(price, options, network), encoding="utf-8")
+                    if message is None:
+                        self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
+                        continue
+                    with self.assertRaises(catalog.ManifestError) as error:
+                        catalog.load_pricing(path, routes)
+                    self.assertEqual(str(error.exception), f"ROUTE_PRICES_USD rule 1 {message}")
+
+    def test_pricing_reads_the_default_payment_options(self):
+        # `EXTRA_PAYMENT_OPTIONS` is not JSON: the service splits it on commas and
+        # reads each entry as `<network>:<price>`, then compares the option built
+        # from `KITE_NETWORK` and `PRICE_USD` with every entry. A rule that lists
+        # no options of its own inherits that list and is compared with it too, so
+        # a value the service refuses has to be refused by the check that blessed
+        # the file. Neither side is read from a manifest here: the key is written
+        # by hand, which is exactly how it reaches the service.
+        routes = {("GET", "/v1/forecast")}
+
+        def config(spec, price="0.001", options=None):
+            rule = {"method": "GET", "path": "/v1/forecast", "price": price}
+            if options is not None:
+                rule["extra_payment_options"] = options
+            return (
+                f"EXTRA_PAYMENT_OPTIONS={spec}\n"
+                "ROUTE_PRICES_REQUIRE_MATCH=true\n"
+                f"ROUTE_PRICES_USD={json.dumps([rule])}\n"
+            )
+
+        def option(network, price):
+            return {"network": network, "price": price}
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for spec, price, options, message in (
+                # A second price on the other network, and one on the same network
+                # below the default price, are the cases the key exists for.
+                ("testnet:0.5,mainnet:0.002", "0.001", None, None),
+                ("testnet : 0.5", "0.001", None, None),
+                # A blank network names the default one, as `kite_chain_by_name`
+                # reads it; the empty entries around it are dropped first, so the
+                # entry numbering the service reports starts at the first one left.
+                (", :0.5 ,", "0.001", None, None),
+                # An optionless rule is compared with the inherited list.
+                ("mainnet:0.002", "0.002", None, "ROUTE_PRICES_USD rule 1 has the price of EXTRA_PAYMENT_OPTIONS entry 1, which the rule inherits"),
+                # A rule that lists its own options replaces the list, so the same
+                # price is not a repeat there and the service accepts the file.
+                ("mainnet:0.002", "0.002", [option("testnet", "0.5")], None),
+                ("mainnet", "0.001", None, "EXTRA_PAYMENT_OPTIONS entry 1 'mainnet' must be <network>:<price>"),
+                ("kite:0.5", "0.001", None, "EXTRA_PAYMENT_OPTIONS entry 1 names network 'kite', which is neither mainnet nor testnet"),
+                ("testnet:0.5,,mainnet", "0.001", None, "EXTRA_PAYMENT_OPTIONS entry 2 'mainnet' must be <network>:<price>"),
+                ("mainnet:0.002,mainnet:0.002", "0.001", None, "EXTRA_PAYMENT_OPTIONS entry 2 duplicates EXTRA_PAYMENT_OPTIONS entry 1"),
+                ("testnet:1,mainnet:$0.001", "0.001", None, "EXTRA_PAYMENT_OPTIONS entry 2 duplicates PRICE_USD"),
+            ):
+                with self.subTest(spec=spec, price=price, options=options):
+                    path.write_text(config(spec, price, options), encoding="utf-8")
+                    if message is None:
+                        self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
+                        continue
+                    with self.assertRaises(catalog.ManifestError) as error:
+                        catalog.load_pricing(path, routes)
+                    self.assertEqual(str(error.exception), message)
+            # The key the generator writes is absent rather than empty, and an
+            # empty value builds no option, so the file reads as it always did.
+            path.write_text(
+                "EXTRA_PAYMENT_OPTIONS=\n"
+                "ROUTE_PRICES_REQUIRE_MATCH=true\n"
+                f"ROUTE_PRICES_USD={json.dumps([{'method': 'GET', 'path': '/v1/forecast', 'price': '0.001'}])}\n",
+                encoding="utf-8",
+            )
+            self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
+
+    def test_pricing_reads_the_default_network_and_price(self):
+        # `PaymentSettings::from_env` resolves `KITE_NETWORK` with
+        # `kite_chain_by_name` before anything else, and `check` runs
+        # `parse_price` over `PRICE_USD`. Neither is a comparison, so neither was
+        # reachable from the duplicate checks: a file naming `devnet` or `0`
+        # passed the whole check and stopped the service at startup.
+        rules = [{"method": "GET", "path": "/v1/forecast", "price": "0.001"}]
+        routes = {("GET", "/v1/forecast")}
+
+        def config(network=None, price=None):
+            lines = ["ROUTE_PRICES_REQUIRE_MATCH=true", f"ROUTE_PRICES_USD={json.dumps(rules)}"]
+            if network is not None:
+                lines.insert(0, f"KITE_NETWORK={network}")
+            if price is not None:
+                lines.insert(0, f"PRICE_USD={price}")
+            return "\n".join(lines) + "\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for network, price, message in (
+                # Both defaults are what the service would use, and a blank
+                # network is mainnet the way `kite_chain_by_name` reads it.
+                (None, None, None),
+                ("mainnet", "$0.001", None),
+                ("", "0.002", None),
+                ("testnet", "0.5", None),
+                # Neither of these boots: the first has no chain, the second a
+                # price `parse_price` refuses for four different reasons.
+                ("devnet", None, "KITE_NETWORK 'devnet' is neither mainnet nor testnet"),
+                ("mainnet", "", "PRICE_USD '' is not a plain decimal"),
+                ("mainnet", "1e-3", "PRICE_USD '1e-3' is not a plain decimal"),
+                ("mainnet", "0", "PRICE_USD '0' is zero"),
+                ("mainnet", "0.0000001", "PRICE_USD '0.0000001' carries 7 fractional digits, more than the 6 this chain's asset carries"),
+                ("mainnet", "1" + "0" * 78, "PRICE_USD '1000000000000000000000000000000000000000000000000000000000000000000000000000000' is above the 256-bit ceiling"),
+            ):
+                with self.subTest(network=network, price=price):
+                    path.write_text(config(network, price), encoding="utf-8")
+                    if message is None:
+                        self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
+                        continue
+                    with self.assertRaises(catalog.ManifestError) as error:
+                        catalog.load_pricing(path, routes)
+                    self.assertEqual(str(error.exception), message)
+
     def test_schema_rejects_numeric_prices_and_duplicate_yaml_keys(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest_path = Path(directory) / "service.yaml"
