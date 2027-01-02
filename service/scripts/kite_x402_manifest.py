@@ -147,13 +147,21 @@ def load_manifest(path, validator):
     return manifest, keys, probes
 
 
+def canonical_escape(match):
+    """Decode an escape that holds an RFC 3986 unreserved byte, as `canonical_price_path` does.
+
+    The bytes it decodes are the ones a server may treat as the same character;
+    every other escape is kept, with its hex digits upper-cased, because whether
+    `%2F` acts as a separator depends on the upstream.
+    """
+    char = chr(int(match[1], 16))
+    if char.isascii() and (char.isalnum() or char in "-._~"):
+        return char
+    return match[0].upper()
+
+
 def check_price_path_conflicts(endpoints):
     # Match canonical_price_path: decode only RFC 3986 unreserved bytes.
-    def canonical_escape(match):
-        char = chr(int(match[1], 16))
-        if char.isascii() and (char.isalnum() or char in "-._~"):
-            return char
-        return match[0].upper()
 
     exact = {}
     templates = {}
@@ -214,6 +222,17 @@ def _unique_pricing_fields(pairs):
     for key, value in pairs:
         if key in fields:
             raise ManifestError(f"ROUTE_PRICES_USD contains duplicate JSON field {key!r}")
+        fields[key] = value
+    return fields
+
+
+def _unique_discovery_fields(pairs):
+    # `QuoteTarget` has two fields, and a repeated one is the same serde error
+    # the pricing loader refuses above.
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ManifestError(f"X402_DISCOVERY_ROUTES contains duplicate JSON field {key!r}")
         fields[key] = value
     return fields
 
@@ -328,6 +347,126 @@ def check_rule_route(index, method, path):
         )
 
 
+# The two fields the service's `QuoteTarget` accepts. `deny_unknown_fields` on
+# that struct means anything else is a startup failure.
+DISCOVERY_FIELDS = {"method", "path"}
+# The one key `load_discovery_routes` reads. It is not pricing, but it is read
+# from the same file and refused after the rules are parsed, so the checker
+# keeps it beside them rather than widening what `PRICING_ENV` means.
+DISCOVERY_ENV = {"X402_DISCOVERY_ROUTES"}
+
+
+def canonical_segments(path):
+    """`canonical_price_path` in `service/src/route_prices.rs`, split on `/`.
+
+    That function decodes an escape only when it holds an RFC 3986 unreserved
+    byte, upper-cases the ones it keeps, drops empty segments and drops a
+    trailing slash; case is significant everywhere else because it is for almost
+    every upstream. The leading empty segment is dropped, so the first segment is
+    `v1`.
+    """
+    return tuple(
+        re.sub(r"%([0-9a-fA-F]{2})", canonical_escape, part)
+        for part in path.split("/")
+        if part
+    )
+
+
+def rule_segments(path):
+    """A rule's path as `RoutePattern` sees it: `None` for a placeholder segment."""
+    return tuple(
+        None if PLACEHOLDER.fullmatch(part) else re.sub(r"%([0-9a-fA-F]{2})", canonical_escape, part)
+        for part in path.split("/")
+        if part
+    )
+
+
+def _pattern_covers(pattern, segments):
+    """`RoutePattern::matches`: one segment per segment, placeholders non-empty."""
+    if len(pattern) != len(segments):
+        return False
+    return all(
+        (actual != "" if expected is None else expected == actual)
+        for expected, actual in zip(pattern, segments)
+    )
+
+
+def check_discovery_env(env, rules):
+    """Mirror `RoutePrices::discovery_routes` over `X402_DISCOVERY_ROUTES`.
+
+    `PaymentSettings::check` parses the rules and then reads this key, so a file
+    naming a discovery route no rule prices stops the service there:
+    `load_discovery_routes` returns `invalid X402_DISCOVERY_ROUTES: entry N must
+    match a ROUTE_PRICES_USD rule`. Nothing read that key before, so such a file
+    passed the check and the service refused to start.
+
+    An absent or blank value means no discovery routes, which is what the service
+    answers. Every other value has to be the JSON array of `{method, path}`
+    objects `QuoteTarget` deserializes: an uppercase HTTP method token other than
+    `*`, and a concrete `/v1/` path `price_for` reaches — an exact rule, or a rule
+    pattern with one non-empty segment per placeholder. Duplicates are judged on
+    the pair as written, because that function keys on it before any canonicalizing.
+    """
+    raw = env.get("X402_DISCOVERY_ROUTES")
+    if raw is None or not raw.strip():
+        return
+    try:
+        targets = json.loads(
+            raw,
+            object_pairs_hook=_unique_discovery_fields,
+            parse_constant=_reject_json_constant("X402_DISCOVERY_ROUTES"),
+        )
+    except json.JSONDecodeError as error:
+        raise ManifestError(
+            f"X402_DISCOVERY_ROUTES contains invalid JSON at line {error.lineno}, column {error.colno}"
+        ) from None
+    if not isinstance(targets, list):
+        raise ManifestError(
+            "X402_DISCOVERY_ROUTES must be the JSON array of method/path pairs the service parses"
+        )
+    priced = [(rule["method"], rule_segments(rule["path"])) for rule in rules]
+    seen = set()
+    for entry, target in enumerate(targets, start=1):
+        if not isinstance(target, dict):
+            raise ManifestError(
+                f'X402_DISCOVERY_ROUTES entry {entry} must be an object with "method" and "path"'
+            )
+        unknown = sorted(set(target) - DISCOVERY_FIELDS)
+        if unknown:
+            raise ManifestError(
+                f"X402_DISCOVERY_ROUTES entry {entry} has fields the service refuses: {', '.join(unknown)}"
+            )
+        method = target.get("method")
+        path = target.get("path")
+        if not isinstance(method, str) or not isinstance(path, str):
+            raise ManifestError(
+                f"X402_DISCOVERY_ROUTES entry {entry} needs a string method and path"
+            )
+        # `QuoteTarget::validated_method`: `Method::from_bytes` accepts a token,
+        # `*` is not a route, and a lower-case method names a route nothing matches.
+        if not METHOD_TOKEN.fullmatch(method) or method != method.upper() or method == "*":
+            raise ManifestError(
+                f"X402_DISCOVERY_ROUTES entry {entry} method {method!r} must be an uppercase HTTP method token, not '*'"
+            )
+        if not _is_paid_path(path):
+            raise ManifestError(
+                f"X402_DISCOVERY_ROUTES entry {entry} path {path!r} is not a concrete path under /v1/"
+            )
+        segments = canonical_segments(path)
+        if not any(
+            method == priced_method and _pattern_covers(pattern, segments)
+            for priced_method, pattern in priced
+        ):
+            raise ManifestError(
+                f"X402_DISCOVERY_ROUTES entry {entry} must match a ROUTE_PRICES_USD rule: no rule prices {method} {path}"
+            )
+        if (method, path) in seen:
+            raise ManifestError(
+                f"X402_DISCOVERY_ROUTES entry {entry} duplicates an earlier method/path pair"
+            )
+        seen.add((method, path))
+
+
 def load_pricing(path, manifest_routes):
     if not path.is_file():
         raise ManifestError(f"missing {path.name}")
@@ -339,7 +478,9 @@ def load_pricing(path, manifest_routes):
             if binding.error:
                 line = dotenv_line(binding.original)
                 raise ManifestError(f"invalid dotenv syntax at line {line} in {path.name}")
-            if binding.key not in PRICING_ENV or binding.value is None:
+            if binding.value is None:
+                continue
+            if binding.key not in PRICING_ENV and binding.key not in DISCOVERY_ENV:
                 continue
             if binding.key in env:
                 line = dotenv_line(binding.original)
@@ -417,6 +558,9 @@ def load_pricing(path, manifest_routes):
         if route in configured_routes:
             raise ManifestError(f"ROUTE_PRICES_USD rule {index} duplicates {route[0]} {route[1]}")
         configured_routes.add(route)
+    # `PaymentSettings::check` reads this key after it has parsed the rules, and
+    # an entry no rule prices stops the service there.
+    check_discovery_env(env, rules)
     if configured_routes != manifest_routes:
         missing = sorted(manifest_routes - configured_routes)
         extra = sorted(configured_routes - manifest_routes)
