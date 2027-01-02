@@ -951,11 +951,14 @@ the expected payment moves a reported success to `transfer_mismatch` (or
 successful volume. Use a trusted RPC endpoint with historical logs and receipts
 if the default endpoints do not cover an outage. The worker never resubmits payment.
 
-Supplied receipt-log indices must be valid JSON-RPC quantities. When the
-matching transfer provides an index, it must immediately follow the
-authorization's block-global index; array adjacency alone cannot override a
-contradiction. Omitted optional indices retain compatibility with older RPC
-responses, without implying stronger evidence for the missing fields.
+The worker and the manual reconciliation CLI validate supplied indices as
+JSON-RPC quantities. `transactionIndex` identifies the transaction's position
+in its block. Every supplied value on the authorization event, receipt and
+receipt logs must agree, even if the receipt itself omits the field.
+`logIndex` identifies a log's position in the block. When both logs provide
+it, the transfer index must immediately follow the authorization index.
+Array adjacency alone cannot override a contradiction. Older RPC responses
+may still omit optional indices.
 
 The durable query adds an `id` and these statuses:
 

@@ -495,6 +495,54 @@ class DamagedReceiptTests(ReconciliationTests):
                 receipt["logs"][0][field] = value
                 self.assert_refused(receipt)
 
+    def test_transaction_index_must_agree_even_when_the_receipt_omits_it(self):
+        self.receipt["logs"][0]["transactionIndex"] = "0x0"
+        self.receipt["logs"][1]["transactionIndex"] = "0x1"
+        for lookup in ((), ("--transaction", TX)):
+            with self.subTest(lookup=lookup):
+                status, result, errors = self.run_query(*lookup)
+                self.assertEqual((status, result), (1, None))
+                self.assertIn("transaction index", errors)
+
+    def test_transaction_index_must_match_the_receipt_even_on_unrelated_logs(self):
+        self.receipt["transactionIndex"] = "0x2"
+        self.receipt["logs"].append({"address": PAYEE, "topics": []})
+        for position in (0, 1, 2):
+            with self.subTest(position=position):
+                receipt = self.mutated()
+                receipt["logs"][position]["transactionIndex"] = "0x3"
+                self.assert_refused(receipt)
+
+    def test_scanned_transaction_index_conflict_prevents_cancellation(self):
+        self.receipt["transactionIndex"] = "0x2"
+        self.event["topics"][0] = reconcile.AUTHORIZATION_CANCELED
+        self.receipt["logs"] = [self.event.copy()]
+        self.event["transactionIndex"] = "0x3"
+        status, result, errors = self.run_query()
+        self.assertEqual((status, result), (1, None))
+        self.assertIn("transaction index", errors)
+
+    def test_invalid_transaction_index_is_a_query_error(self):
+        records = {"event": self.event, "receipt": self.receipt, "log": self.receipt["logs"][1]}
+        for source, record in records.items():
+            for value in (None, 1, "0x00", "0x8000000000000000", "private-rpc-value"):
+                with self.subTest(source=source, value=value), patch.dict(record, transactionIndex=value):
+                    status, result, errors = self.run_query()
+                    self.assertEqual((status, result), (1, None))
+                    self.assertIn("invalid quantity", errors)
+                    self.assertNotIn("private-rpc-value", errors)
+
+    def test_matching_transaction_indices_preserve_confirmation(self):
+        self.receipt["logs"][1]["logIndex"] = "0x1"
+        for index, transfer_index in (("0x0", "0x0"), ("0xa", "0xA")):
+            self.event["transactionIndex"] = index
+            self.receipt["transactionIndex"] = index
+            self.receipt["logs"][1]["transactionIndex"] = transfer_index
+            for lookup in ((), ("--transaction", TX)):
+                with self.subTest(index=index, lookup=lookup):
+                    status, result, errors = self.run_query(*lookup)
+                    self.assertEqual((status, result["status"], errors), (0, "confirmed", ""))
+
     def test_transfer_log_with_wrong_amount_does_not_confirm(self):
         changed = self.mutated()
         changed["logs"][1]["data"] = f"0x{999:064x}"
