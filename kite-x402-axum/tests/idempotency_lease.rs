@@ -13,7 +13,10 @@
 //! while that request is still running: one payment, two executions.
 //!
 //! `IdempotencyLease` carries the generation of the entry it created and
-//! compares it, the same way `PaymentNonceReservation::drop` does.
+//! compares it, the same way `PaymentNonceReservation::drop` does. The tests
+//! below exercise that comparison through the public API: a stale `release`
+//! must leave the current lease in place, a stale `complete` must not publish
+//! its result, and dropping a lease that is still current must free the key.
 
 use kite_x402_axum::{
     AcquireResult, IdempotencyCache, IdempotencyConfig, IdempotencyLease, LeaseAcquire,
@@ -30,6 +33,10 @@ use std::time::Duration;
 const LEASE_TIMEOUT: Duration = Duration::from_millis(400);
 const PAST_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Builds a cache whose in-progress leases expire after [`LEASE_TIMEOUT`].
+///
+/// The TTL and entry cap are generous so that only the lease timeout can
+/// expire an entry during these tests.
 fn cache_with_short_lease() -> IdempotencyCache {
     IdempotencyCache::with_config(IdempotencyConfig {
         ttl: Duration::from_secs(300),
@@ -38,6 +45,8 @@ fn cache_with_short_lease() -> IdempotencyCache {
     })
 }
 
+/// Acquires a lease for `key`, panicking with the observed outcome if the key
+/// is not available.
 fn lease<'a>(cache: &'a IdempotencyCache, key: &str) -> IdempotencyLease<'a> {
     match cache.acquire_lease(key) {
         LeaseAcquire::Acquired(lease) => lease,
@@ -45,6 +54,8 @@ fn lease<'a>(cache: &'a IdempotencyCache, key: &str) -> IdempotencyLease<'a> {
     }
 }
 
+/// A holder whose lease expired must not be able to release the key that a
+/// later retry has since reclaimed.
 #[test]
 fn a_release_from_an_expired_holder_keeps_the_current_lease() {
     let cache = cache_with_short_lease();
@@ -74,6 +85,8 @@ fn a_release_from_an_expired_holder_keeps_the_current_lease() {
     assert_eq!(cache.len(), 0);
 }
 
+/// A holder whose lease expired must not be able to publish a result over the
+/// response of the retry that reclaimed the key.
 #[test]
 fn a_stale_complete_does_not_overwrite_the_current_holder() {
     let cache = cache_with_short_lease();
@@ -98,6 +111,8 @@ fn a_stale_complete_does_not_overwrite_the_current_holder() {
     }
 }
 
+/// Dropping a lease that is still current releases the key, so the next caller
+/// can acquire it again instead of seeing `InProgress`.
 #[test]
 fn dropping_a_lease_releases_it_while_the_holder_still_owns_it() {
     let cache = cache_with_short_lease();
