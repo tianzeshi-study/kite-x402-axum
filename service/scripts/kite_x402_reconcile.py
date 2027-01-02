@@ -52,6 +52,15 @@ def quantity(value, method):
     raise QueryError(f"{method} returned an invalid quantity")
 
 
+def check_transaction_index(record, expected):
+    if "transactionIndex" not in record:
+        return expected
+    index = quantity(record["transactionIndex"], "RPC (transactionIndex)")
+    if expected is not None and index != expected:
+        raise QueryError("inconsistent transaction index in receipt evidence")
+    return index
+
+
 def unique_fields(pairs):
     fields = dict(pairs)
     if len(fields) != len(pairs):
@@ -145,6 +154,7 @@ def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
     canceled = [AUTHORIZATION_CANCELED, payer, args.nonce]
     transaction = args.transaction
     event = None
+    transaction_index = None
     if transaction is None:
         start = max(0, head - args.blocks + 1)
         result["searched_from_block"] = start
@@ -167,6 +177,7 @@ def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
         event_block = quantity(event.get("blockNumber"), "eth_getLogs")
         event_hash = hex_field(event.get("blockHash"), 32)
         event_index = quantity(event.get("logIndex"), "eth_getLogs")
+        transaction_index = check_transaction_index(event, transaction_index)
         if transaction is None or event_hash is None or not start <= event_block <= head:
             raise QueryError("RPC returned an invalid authorization event")
 
@@ -183,6 +194,7 @@ def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
         raise QueryError("authorization event and receipt disagree on the block")
     if receipt_block > head:
         return result
+    transaction_index = check_transaction_index(receipt, transaction_index)
     status = quantity(receipt.get("status"), "eth_getTransactionReceipt")
     if status == 0:
         return result
@@ -203,6 +215,7 @@ def reconcile(http, args, *, rpc_timeout=DEFAULT_RPC_TIMEOUT):
         # 日志可省略旧接口未提供的成员字段，但已提供的交易/区块元数据必须与所属回执一致。
         if "logIndex" in log:
             quantity(log["logIndex"], "receipt log")
+        transaction_index = check_transaction_index(log, transaction_index)
         for field, size, expected in (("transactionHash", 32, transaction), ("blockHash", 32, receipt_hash)):
             if field in log and hex_field(log[field], size) != expected:
                 raise QueryError("receipt log metadata disagrees with its containing receipt")

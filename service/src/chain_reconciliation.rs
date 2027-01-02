@@ -62,6 +62,29 @@ fn hex_field(value: &Value, bytes: usize) -> Option<String> {
     normalized_hex(value.as_str()?, bytes)
 }
 
+fn check_transaction_indices(
+    receipt: &Value,
+    event: Option<&Value>,
+) -> Result<(), SettlementStorageError> {
+    let logs = receipt["logs"]
+        .as_array()
+        .ok_or_else(|| error("Invalid receipt logs"))?;
+    // Older RPCs may omit the index on the receipt itself. Compare all supplied
+    // positions, even when the only ones available are on individual logs.
+    let mut expected = None;
+    for record in event.into_iter().chain([receipt]).chain(logs) {
+        let Some(value) = record.get("transactionIndex") else {
+            continue;
+        };
+        let index = quantity(value).ok_or_else(|| error("Invalid transaction index"))?;
+        if expected.is_some_and(|previous| previous != index) {
+            return Err(error("Inconsistent transaction index in receipt evidence"));
+        }
+        expected = Some(index);
+    }
+    Ok(())
+}
+
 fn padded_address(value: &str) -> String {
     let digits = value.trim_start_matches("0x");
     format!("0x{digits:0>64}")
@@ -207,6 +230,7 @@ impl ChainRpc {
         if block > through {
             return Ok(None);
         }
+        check_transaction_indices(&receipt, None)?;
         self.check_canonical_block(&payment.network, block, &hash)
             .await?;
         let state = match quantity(&receipt["status"]) {
@@ -279,6 +303,7 @@ impl ChainRpc {
         {
             return Err(error("Authorization receipt did not match the event"));
         }
+        check_transaction_indices(&receipt, Some(event))?;
         self.check_canonical_block(&payment.network, block, &hash)
             .await?;
         let state = receipt_state(&receipt, payment, Some((index, is_canceled)))?;
@@ -519,6 +544,8 @@ mod tests {
         let mut reverted = matching.clone();
         reverted["status"] = json!("0x0");
         reverted["logs"] = json!([]);
+        let mut invalid_revert = reverted.clone();
+        invalid_revert["transactionIndex"] = Value::Null;
         let mut canceled = matching.clone();
         canceled["logs"][0]["topics"][0] = json!(CANCELED);
         canceled["logs"].as_array_mut().unwrap().pop();
@@ -561,6 +588,7 @@ mod tests {
                 Ok(Some("transfer_mismatch")),
             ),
             (canceled, "0x11d", canonical.clone(), Ok(Some("canceled"))),
+            (invalid_revert, "0x11d", canonical.clone(), Err(())),
             (removed, "0x11d", canonical, Err(())),
         ] {
             let url = mock_rpc_with_block(None, receipt, head, block).await;
@@ -632,6 +660,61 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[tokio::test]
+    async fn transaction_index_must_agree_across_the_receipt_and_all_logs() {
+        for (receipt_index, auth_index, transfer_index, valid) in [
+            (Some("0x0"), None, "0x0", true),
+            (Some("0xA"), Some("0xa"), "0xa", true),
+            (None, None, "0x3", true),
+            (Some("0x0"), None, "0x1", false),
+            (None, Some("0x2"), "0x3", false),
+            (Some("0x01"), None, "0x1", false),
+            (None, None, "0x8000000000000000", false),
+        ] {
+            let (events, mut receipt) = payloads(false);
+            let tx = receipt["transactionHash"].as_str().unwrap().to_owned();
+            if let Some(index) = receipt_index {
+                receipt["transactionIndex"] = json!(index);
+            }
+            if let Some(index) = auth_index {
+                receipt["logs"][0]["transactionIndex"] = json!(index);
+            }
+            receipt["logs"][1]["transactionIndex"] = json!(transfer_index);
+            let url = mock_rpc_payloads(events, receipt).await;
+            let rpc = ChainRpc::new(&url, &url).unwrap();
+            let reported = rpc.check_reported(&payment(), &tx).await;
+            let scanned = rpc.scan(&payment(), 0).await;
+            if valid {
+                assert_eq!(reported.unwrap(), Some("confirmed"));
+                assert_eq!(
+                    scanned.unwrap(),
+                    ScanResult::Resolved {
+                        state: "confirmed",
+                        transaction: tx
+                    }
+                );
+            } else {
+                assert!(reported.is_err(), "reported: {reported:?}");
+                assert!(scanned.is_err(), "scanned: {scanned:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transaction_index_on_scanned_cancellation_must_match_the_receipt() {
+        let (mut events, mut receipt) = payloads(false);
+        events[0]["topics"][0] = json!(CANCELED);
+        receipt["logs"] = events.clone();
+        receipt["transactionIndex"] = json!("0x1");
+        for index in [json!("0x0"), Value::Null, json!(1)] {
+            events[0]["transactionIndex"] = index;
+            let url = mock_rpc_payloads(events.clone(), receipt.clone()).await;
+            let rpc = ChainRpc::new(&url, &url).unwrap();
+            let result = rpc.scan(&payment(), 0).await;
+            assert!(result.is_err(), "scanned: {result:?}");
+        }
     }
 
     fn indexed_receipt(index: i64, transfer_index: Option<Value>) -> Value {
