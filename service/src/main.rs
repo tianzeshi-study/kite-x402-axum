@@ -203,9 +203,12 @@ async fn run_service() {
         Duration::from_millis(facilitator_timeout_ms),
     )
     .with_retry_config(retry_cfg);
-    let clock_drift_secs =
-        parse_clock_drift_secs(env::var("PAYMENT_CLOCK_DRIFT_SECS").ok().as_deref())
-            .unwrap_or_else(|message| panic!("{message}"));
+    let clock_drift_secs = parse_clock_drift_secs(
+        env_unicode("PAYMENT_CLOCK_DRIFT_SECS")
+            .unwrap_or_else(|message| panic!("{message}"))
+            .as_deref(),
+    )
+    .unwrap_or_else(|message| panic!("{message}"));
     let expiration_guard =
         clock_drift_secs.map(|drift| kite_x402_axum::ExpirationGuardConfig::new(drift, 5));
 
@@ -230,9 +233,12 @@ async fn run_service() {
     let nonce_guard = replay_cache_size
         .map(|cap| Arc::new(kite_x402_axum::PaymentNonceReplayGuard::new(cap, 3600)));
 
-    let health_interval =
-        health::parse_interval(env::var("FACILITATOR_HEALTH_INTERVAL_SECS").ok().as_deref())
-            .unwrap_or_else(|message| panic!("{message}"));
+    let health_interval = health::parse_interval(
+        env_unicode("FACILITATOR_HEALTH_INTERVAL_SECS")
+            .unwrap_or_else(|message| panic!("{message}"))
+            .as_deref(),
+    )
+    .unwrap_or_else(|message| panic!("{message}"));
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let settlement_port =
         settlement_query::configured_port(port).unwrap_or_else(|err| panic!("{err}"));
@@ -257,9 +263,12 @@ async fn run_service() {
     // memory-constrained deployment can accept nor a history an operator may
     // want to extend. This setting is read even when queries are off, so a typo
     // fails startup instead of silently doing nothing.
-    let settlement_capacity =
-        parse_settlement_ledger_capacity(env::var("SETTLEMENT_LEDGER_CAPACITY").ok().as_deref())
-            .unwrap_or_else(|message| panic!("{message}"));
+    let settlement_capacity = parse_settlement_ledger_capacity(
+        env_unicode("SETTLEMENT_LEDGER_CAPACITY")
+            .unwrap_or_else(|message| panic!("{message}"))
+            .as_deref(),
+    )
+    .unwrap_or_else(|message| panic!("{message}"));
     let build_ledger =
         || settlement_capacity.map_or_else(SettlementLedger::default, SettlementLedger::new);
     let settlement_ledger = match &durable_store {
@@ -455,10 +464,11 @@ async fn run_service() {
             webhooks: webhook_dispatcher,
         });
 
-    let security_enabled = match env::var("SECURITY_HEADERS_ENABLED") {
-        Ok(v) => v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"),
-        Err(_) => true,
-    };
+    let security_enabled = security_headers_enabled(
+        env_unicode("SECURITY_HEADERS_ENABLED")
+            .unwrap_or_else(|message| panic!("{message}"))
+            .as_deref(),
+    );
     let security_csp = env_or("SECURITY_CSP", "default-src 'none'; frame-ancestors 'none'");
     let security_referrer_policy = env_or(
         "SECURITY_REFERRER_POLICY",
@@ -1429,9 +1439,47 @@ async fn readyz(
 }
 
 fn env_or(key: &str, fallback: &str) -> String {
-    match env::var(key) {
-        Ok(v) if !v.trim().is_empty() => v.trim().to_owned(),
+    let value = env_unicode(key).unwrap_or_else(|message| panic!("{message}"));
+    env_or_value(value.as_deref(), fallback)
+}
+
+fn env_or_value(value: Option<&str>, fallback: &str) -> String {
+    match value {
+        Some(v) if !v.trim().is_empty() => v.trim().to_owned(),
         _ => fallback.to_owned(),
+    }
+}
+
+/// Reads an environment variable, keeping "absent" apart from "not Unicode".
+///
+/// `env::var(key).ok()` maps both to `None`, so a present value that is not
+/// valid Unicode looked unset and the setting silently fell back to its
+/// default. Depending on the variable that could disable rate limiting, drop
+/// the durable settlement journal, or change the price. Only an absent
+/// variable is `Ok(None)`; a non-Unicode value is an error that names the
+/// variable and never includes its value.
+fn env_unicode(key: &str) -> Result<Option<String>, String> {
+    unicode_setting(key, env::var(key))
+}
+
+fn unicode_setting(
+    key: &str,
+    value: Result<String, env::VarError>,
+) -> Result<Option<String>, String> {
+    match value {
+        Ok(value) => Ok(Some(value)),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => Err(format!("{key} must be valid Unicode")),
+    }
+}
+
+/// Whether response security headers are enabled, from `SECURITY_HEADERS_ENABLED`.
+///
+/// Absent keeps the default (enabled); `0` and `false` (any case) disable them.
+fn security_headers_enabled(value: Option<&str>) -> bool {
+    match value {
+        Some(v) => v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"),
+        None => true,
     }
 }
 
@@ -1643,6 +1691,122 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    // ---- non-Unicode environment settings ------------------------------------
+
+    #[cfg(any(unix, windows))]
+    fn non_unicode_env_value() -> env::VarError {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = b"sensitive-env-test-value".to_vec();
+            bytes.push(0xff);
+            env::VarError::NotUnicode(std::ffi::OsString::from_vec(bytes))
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let mut units: Vec<u16> = "sensitive-env-test-value".encode_utf16().collect();
+            units.push(0xd800);
+            env::VarError::NotUnicode(std::ffi::OsString::from_wide(&units))
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn non_unicode_environment_setting_is_an_error_without_echoing_the_value() {
+        for key in [
+            "RATE_LIMIT_RPS",
+            "SETTLEMENT_DATABASE_URL",
+            "PRICE_USD",
+            "PAYMENT_CLOCK_DRIFT_SECS",
+            "SECURITY_HEADERS_ENABLED",
+        ] {
+            let error = unicode_setting(key, Err(non_unicode_env_value()))
+                .expect_err("a present non-Unicode value must not look unset");
+            assert_eq!(error, format!("{key} must be valid Unicode"));
+            assert!(!error.contains("sensitive-env-test-value"));
+        }
+    }
+
+    #[test]
+    fn unicode_setting_keeps_absent_and_unicode_values() {
+        assert_eq!(
+            unicode_setting("PRICE_USD", Err(env::VarError::NotPresent)),
+            Ok(None)
+        );
+        assert_eq!(
+            unicode_setting("PRICE_USD", Ok("  ".to_owned())),
+            Ok(Some("  ".to_owned()))
+        );
+        assert_eq!(
+            unicode_setting(
+                "SERVICE_DESCRIPTION",
+                Ok("\u{4ed8}\u{8d39}\u{63a5}\u{53e3}".to_owned())
+            ),
+            Ok(Some("\u{4ed8}\u{8d39}\u{63a5}\u{53e3}".to_owned()))
+        );
+    }
+
+    #[test]
+    fn env_or_value_keeps_fallback_blank_and_trimmed_behavior() {
+        assert_eq!(env_or_value(None, "fallback"), "fallback");
+        for blank in ["", "   ", "\t\n"] {
+            assert_eq!(env_or_value(Some(blank), "fallback"), "fallback");
+        }
+        assert_eq!(env_or_value(Some("  value \n"), "fallback"), "value");
+        assert_eq!(env_or_value(None, " padded "), " padded ");
+    }
+
+    #[test]
+    fn security_headers_enabled_keeps_its_rule() {
+        assert!(security_headers_enabled(None));
+        for on in ["1", "true", "", "yes"] {
+            assert!(security_headers_enabled(Some(on)), "{on:?}");
+        }
+        for off in ["0", "false", " FALSE ", "False"] {
+            assert!(!security_headers_enabled(Some(off)), "{off:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_environment_rejects_non_unicode_rate_limit_setting() {
+        use std::os::unix::ffi::OsStringExt;
+        const CHILD: &str = "KITE_TEST_NON_UNICODE_ENV_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            // Old behavior: env_or treated this as unset and returned "0",
+            // which disables rate limiting.
+            let value = env_or("RATE_LIMIT_RPS", "0");
+            panic!("non-Unicode RATE_LIMIT_RPS was accepted as {value:?}");
+        }
+        let mut raw = b"5".to_vec();
+        raw.push(0xff);
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::process_environment_rejects_non_unicode_rate_limit_setting",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("RATE_LIMIT_RPS", std::ffi::OsString::from_vec(raw))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            !output.status.success(),
+            "child accepted a non-Unicode RATE_LIMIT_RPS: {stdout}"
+        );
+        assert!(
+            stderr.contains("RATE_LIMIT_RPS must be valid Unicode"),
+            "unexpected child output: {stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("running 1 test"),
+            "child test did not run: {stdout}"
+        );
     }
 
     // ---- env_or -------------------------------------------------------------
