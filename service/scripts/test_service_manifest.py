@@ -954,5 +954,62 @@ class GenerateEnvSubprocessTests(unittest.TestCase):
         self.assertEqual(script.read_bytes(), SCRIPT.read_bytes())
 
 
+    def test_pricing_reads_the_discovery_routes(self):
+        routes = {("GET", "/v1/forecast"), ("GET", "/v1/reports/{id}")}
+        rules = [
+            {"method": "GET", "path": "/v1/forecast", "price": "0.001"},
+            {"method": "GET", "path": "/v1/reports/{id}", "price": "0.01"},
+        ]
+        config = (
+            "ROUTE_PRICES_REQUIRE_MATCH=true\n"
+            f"ROUTE_PRICES_USD='{json.dumps(rules)}'\n"
+        )
+        # `RoutePrices::discovery_routes` answers an absent or blank value with an
+        # empty list, and judges every other value as `QuoteTarget` values.
+        accepted = (
+            None,
+            "",
+            "[]",
+            '[{"method": "GET", "path": "/v1/forecast"}]',
+            '[{"method": "GET", "path": "/v1/reports/sample"}]',
+            '[{"method": "GET", "path": "/v1/reports/%73ample"}]',
+        )
+        rejected = (
+            ("[", "X402_DISCOVERY_ROUTES contains invalid JSON at line 1, column 2"),
+            ('{"method": "GET", "path": "/v1/forecast"}', "must be the JSON array of method/path pairs"),
+            ("[null]", 'entry 1 must be an object with "method" and "path"'),
+            (
+                '[{"method": "GET", "path": "/v1/forecast", "network": "eip155:2366"}]',
+                "entry 1 has fields the service refuses: network",
+            ),
+            ('[{"method": "get", "path": "/v1/forecast"}]', "method 'get' must be an uppercase HTTP method token"),
+            ('[{"method": "*", "path": "/v1/forecast"}]', "must be an uppercase HTTP method token, not '*'"),
+            ('[{"method": "GET"}]', "entry 1 needs a string method and path"),
+            ('[{"method": "GET", "path": "/v1/{id}"}]', "is not a concrete path under /v1/"),
+            ('[{"method": "GET", "path": "/v1/other"}]', "must match a ROUTE_PRICES_USD rule"),
+            (
+                '[{"method": "GET", "path": "/v1/forecast"}, {"method": "GET", "path": "/v1/forecast"}]',
+                "entry 2 duplicates an earlier method/path pair",
+            ),
+            (
+                '[{"method": "GET", "path": "/v1/forecast", "method": "GET"}]',
+                "contains duplicate JSON field 'method'",
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for value in accepted:
+                with self.subTest(accepted=value):
+                    line = "" if value is None else f"X402_DISCOVERY_ROUTES='{value}'\n"
+                    path.write_text(config + line, encoding="utf-8")
+                    catalog.load_pricing(path, routes)
+            for value, message in rejected:
+                with self.subTest(rejected=value):
+                    path.write_text(config + f"X402_DISCOVERY_ROUTES='{value}'\n", encoding="utf-8")
+                    with self.assertRaises(catalog.ManifestError) as caught:
+                        catalog.load_pricing(path, routes)
+                    self.assertIn(message, str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()
