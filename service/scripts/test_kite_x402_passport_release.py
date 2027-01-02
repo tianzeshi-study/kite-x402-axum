@@ -85,6 +85,21 @@ class PassportPreflightTests(unittest.TestCase):
             release.preflight(FIXTURE_URL, PAY_TO, 8402)
         self.http.assert_not_called()
 
+    def test_rejects_raw_whitespace_and_controls_before_serving_or_probing(self):
+        for origin in (
+            " https://fixture.example", "https://fix\tture.example", "https://fix\nture.example",
+            "https://fixture.example\r", "https://fix ture.example", "https://fix\u00a0ture.example",
+            "https://fix\x00ture.example", "https://fix\x7fture.example",
+        ):
+            with self.subTest(origin=origin, command="preflight"), self.assertRaises(release.AcceptanceError):
+                release.preflight(origin + FIXTURE_PATH, PAY_TO, 8402)
+            with self.subTest(origin=origin, command="serve"), patch.object(release, "address") as address:
+                with self.assertRaises(release.AcceptanceError):
+                    release.serve(SimpleNamespace(public_origin=origin, payer=PAYER, pay_to=PAY_TO))
+                address.assert_not_called()
+        self.https.assert_not_called()
+        self.http.assert_not_called()
+
     def test_rejects_non_fixture_urls_before_network_io(self):
         for url in (f"http://fixture.example{FIXTURE_PATH}", FIXTURE_URL + "?query", "https://fixture.example/"):
             with self.subTest(url=url), self.assertRaisesRegex(release.AcceptanceError, "public HTTPS fixture URL"):

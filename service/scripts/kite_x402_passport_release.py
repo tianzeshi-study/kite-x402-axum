@@ -214,8 +214,15 @@ class CaptureHandler(FixtureHandler):
             self.reply(502 if nonce else 400)
 
 
+def split_fixture_url(url):
+    # urlsplit can silently strip tabs, newlines and leading controls before validation.
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url):
+        raise AcceptanceError("fixture URL must not contain whitespace or control characters")
+    return urlsplit(url)
+
+
 def serve(args):
-    public = urlsplit(args.public_origin)
+    public = split_fixture_url(args.public_origin)
     if (
         public.scheme != "https" or not public.hostname or public.username is not None
         or public.port == 0 or public.path or public.query or public.fragment
@@ -294,7 +301,7 @@ def probe_response(target, timeout, label):
 
 def preflight(url, pay_to, axum_port):
     try:
-        public = urlsplit(url)
+        public = split_fixture_url(url)
         valid_url = (
             public.scheme == "https" and public.hostname and public.username is None
             and public.port != 0 and not public.query and not public.fragment
