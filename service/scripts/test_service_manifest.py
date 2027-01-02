@@ -775,6 +775,50 @@ class ServiceManifestTests(unittest.TestCase):
             )
             self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
 
+    def test_pricing_reads_the_default_network_and_price(self):
+        # `PaymentSettings::from_env` resolves `KITE_NETWORK` with
+        # `kite_chain_by_name` before anything else, and `check` runs
+        # `parse_price` over `PRICE_USD`. Neither is a comparison, so neither was
+        # reachable from the duplicate checks: a file naming `devnet` or `0`
+        # passed the whole check and stopped the service at startup.
+        rules = [{"method": "GET", "path": "/v1/forecast", "price": "0.001"}]
+        routes = {("GET", "/v1/forecast")}
+
+        def config(network=None, price=None):
+            lines = ["ROUTE_PRICES_REQUIRE_MATCH=true", f"ROUTE_PRICES_USD={json.dumps(rules)}"]
+            if network is not None:
+                lines.insert(0, f"KITE_NETWORK={network}")
+            if price is not None:
+                lines.insert(0, f"PRICE_USD={price}")
+            return "\n".join(lines) + "\n"
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env.example"
+            for network, price, message in (
+                # Both defaults are what the service would use, and a blank
+                # network is mainnet the way `kite_chain_by_name` reads it.
+                (None, None, None),
+                ("mainnet", "$0.001", None),
+                ("", "0.002", None),
+                ("testnet", "0.5", None),
+                # Neither of these boots: the first has no chain, the second a
+                # price `parse_price` refuses for four different reasons.
+                ("devnet", None, "KITE_NETWORK 'devnet' is neither mainnet nor testnet"),
+                ("mainnet", "", "PRICE_USD '' is not a plain decimal"),
+                ("mainnet", "1e-3", "PRICE_USD '1e-3' is not a plain decimal"),
+                ("mainnet", "0", "PRICE_USD '0' is zero"),
+                ("mainnet", "0.0000001", "PRICE_USD '0.0000001' carries 7 fractional digits, more than the 6 this chain's asset carries"),
+                ("mainnet", "1" + "0" * 78, "PRICE_USD '1000000000000000000000000000000000000000000000000000000000000000000000000000000' is above the 256-bit ceiling"),
+            ):
+                with self.subTest(network=network, price=price):
+                    path.write_text(config(network, price), encoding="utf-8")
+                    if message is None:
+                        self.assertIn("ROUTE_PRICES_USD", catalog.load_pricing(path, routes))
+                        continue
+                    with self.assertRaises(catalog.ManifestError) as error:
+                        catalog.load_pricing(path, routes)
+                    self.assertEqual(str(error.exception), message)
+
     def test_schema_rejects_numeric_prices_and_duplicate_yaml_keys(self):
         with tempfile.TemporaryDirectory() as directory:
             manifest_path = Path(directory) / "service.yaml"

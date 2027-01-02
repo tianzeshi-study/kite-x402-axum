@@ -347,29 +347,71 @@ def chain_by_name(raw):
     return KITE_CHAINS.get(name)
 
 
-def canonical_amount(network, price):
-    """The integer token units `parse_price` would charge, or `None` if it refuses.
+def price_refusal(network, price):
+    """Why `parse_price` would refuse this price on this chain, or `None`.
 
     `KiteChain::parse_price` trims the price, drops one leading `$`, accepts only
     `^\\d+(\\.\\d+)?$`, refuses more fractional digits than the asset carries, and
-    refuses zero and anything above `2**256 - 1`. A price it refuses stops the
-    service on its own with that price in the message, so it joins no duplicate
-    comparison here: `option 2 duplicates option 1` is the less useful of the two
-    answers when the real problem is the price itself.
+    refuses zero and anything above `2**256 - 1`. The reasons are the service's
+    own, in the order it checks them, so a `.env` that names a price it refuses is
+    reported with the rule that refused it rather than as a duplicate option.
     """
     text = price.strip()
     if text.startswith("$"):
         text = text[1:]
     if not PLAIN_DECIMAL.fullmatch(text):
-        return None
+        return "is not a plain decimal"
     whole, _, fraction = text.partition(".")
     decimals = ASSETS[network][1]
     if len(fraction) > decimals:
-        return None
+        return f"carries {len(fraction)} fractional digits, more than the {decimals} this chain's asset carries"
     amount = (whole + fraction.ljust(decimals, "0")).lstrip("0") or "0"
-    if amount == "0" or len(amount) > 78 or int(amount) >= 2 ** 256:
+    if amount == "0":
+        return "is zero"
+    if len(amount) > 78 or int(amount) >= 2 ** 256:
+        return "is above the 256-bit ceiling"
+    return None
+
+
+def canonical_amount(network, price):
+    """The integer token units `parse_price` would charge, or `None` if it refuses.
+
+    A price the service refuses joins no duplicate comparison here: `option 2
+    duplicates option 1` is the less useful of the two answers when the real
+    problem is the price itself, which `check_defaults` reports on its own.
+    """
+    if price_refusal(network, price) is not None:
         return None
-    return amount
+    text = price.strip()
+    if text.startswith("$"):
+        text = text[1:]
+    whole, _, fraction = text.partition(".")
+    decimals = ASSETS[network][1]
+    return (whole + fraction.ljust(decimals, "0")).lstrip("0") or "0"
+
+
+def check_defaults(env):
+    """Read `KITE_NETWORK` and `PRICE_USD` the way `PaymentSettings::from_env` does.
+
+    `from_env` resolves the network with `kite_chain_by_name` and refuses a name
+    it does not know before anything else is read, then `check` runs
+    `parse_price` over the price and refuses a price it cannot charge. Neither is
+    a comparison, so neither was reachable from the duplicate checks: a `.env`
+    naming `KITE_NETWORK=devnet` or `PRICE_USD=0` passed the whole check and
+    stopped the service at startup, with the very failure this module exists to
+    catch. A blank network still means mainnet, the way `kite_chain_by_name`
+    reads it.
+    """
+    network_name = env.get("KITE_NETWORK", "mainnet")
+    network = chain_by_name(network_name)
+    if network is None:
+        raise ManifestError(
+            f"KITE_NETWORK {network_name.strip()!r} is neither mainnet nor testnet"
+        )
+    price = env.get("PRICE_USD", "0.001")
+    refusal = price_refusal(network, price)
+    if refusal is not None:
+        raise ManifestError(f"PRICE_USD {price!r} {refusal}")
 
 
 def check_rule_options(index, rule, options, network_name):
@@ -513,6 +555,10 @@ def load_pricing(path, manifest_routes):
         # names a wallet the service refuses has to fail here, not read as
         # "the check passed and the service will not start".
         check_pay_to(env["PAY_TO"])
+    # `from_env` resolves the network before it reads any rule, and refuses a price
+    # it cannot charge before the options are compared; both are read here first
+    # so a file naming either is refused with the service's own reason.
+    check_defaults(env)
     if env.get("ROUTE_PRICES_REQUIRE_MATCH") != "true":
         raise ManifestError("set ROUTE_PRICES_REQUIRE_MATCH=true to expose exactly the listed routes")
     try:
