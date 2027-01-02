@@ -31,24 +31,18 @@ async fn rejects_base_suffix(suffix: &str) {
     );
 }
 
-#[tokio::test]
-async fn configured_query_is_rejected_before_upstream_and_settlement() {
-    rejects_base_suffix("?key=fixture-base-value").await;
-}
+const AMBIGUOUS_BASE_SUFFIXES: &[&str] = &[
+    "?key=fixture-base-value",
+    "?",
+    "#fixture-base-value",
+    "#",
+];
 
 #[tokio::test]
-async fn empty_configured_query_is_still_ambiguous() {
-    rejects_base_suffix("?").await;
-}
-
-#[tokio::test]
-async fn configured_fragment_is_rejected_before_upstream_and_settlement() {
-    rejects_base_suffix("#fixture-base-value").await;
-}
-
-#[tokio::test]
-async fn empty_configured_fragment_is_still_ambiguous() {
-    rejects_base_suffix("#").await;
+async fn ambiguous_base_suffixes_are_rejected_before_upstream_and_settlement() {
+    for suffix in AMBIGUOUS_BASE_SUFFIXES {
+        rejects_base_suffix(suffix).await;
+    }
 }
 
 async fn forwards_expected_path(base_path: &str, incoming: &str, expected: &str) {
