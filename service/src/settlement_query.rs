@@ -14,10 +14,16 @@ use crate::durable_settlement::{Attempt, DurableStore, QuerySummary, StatusCount
 use serde::{Deserialize, Serialize};
 
 pub(crate) fn configured_port(main_port: u16) -> Result<Option<u16>, String> {
-    parse_port(
-        std::env::var("SETTLEMENT_QUERY_PORT").ok().as_deref(),
-        main_port,
-    )
+    // `.ok()` would turn a present non-Unicode value into `None`, silently
+    // leaving the settlement query listener off.
+    let raw = match std::env::var("SETTLEMENT_QUERY_PORT") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err("SETTLEMENT_QUERY_PORT must be valid Unicode".to_owned());
+        }
+    };
+    parse_port(raw.as_deref(), main_port)
 }
 
 /// Read `SETTLEMENT_QUERY_PORT` against the gate's port.
